@@ -32,8 +32,8 @@ HEADERS = {
 }
 
 
-def _get(url: str) -> str:
-    r = requests.get(url, headers=HEADERS, timeout=20, allow_redirects=True)
+def _get(url: str, timeout: int = 12) -> str:
+    r = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
     r.raise_for_status()
     return r.text
 
@@ -141,43 +141,63 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
 
     performers: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for a in tree.xpath('//div[contains(@class,"castbox")]//a'):
+    for box in tree.xpath('//div[contains(@class,"castbox")]'):
+        links = box.xpath(".//a[contains(@href,'person.rme/')]")
+        if not links:
+            continue
+        a = links[0]
         pname = _clean(a.text_content())
         if not pname or pname in seen:
             continue
         seen.add(pname)
         phref = _abs_url(a.get("href", ""))
-        imgs = a.xpath(".//img/@src")
+        imgs = box.xpath(".//img/@src")
         pimg = _abs_url(imgs[0]) if imgs else ""
-        if "nophoto" in pimg.lower():
+        if "nophoto" in pimg.lower() or "no_photo" in pimg.lower():
             pimg = ""
+        # Extract "(Credited: ...)" directly from castbox as an alias
+        credited_alias = ""
+        box_txt = _clean(box.text_content())
+        cm = re.search(r"\(Credited:\s*([^)]+)\)", box_txt, re.IGNORECASE)
+        if cm:
+            credited_alias = _clean(cm.group(1))
         performers.append(
             {
                 "name": pname,
                 "role": "",
+                "aliases": credited_alias,
                 "image_url": pimg,
                 "scraper_source": "IAFD",
                 "scraper_id": phref,
             }
         )
 
-    # Enrich each cast member with birthday, country, height, aliases, and headshot from their IAFD page
+    # Enrich each cast member with birthday, country, height, gender, aliases, and headshot from their IAFD page
     def _enrich(p: dict[str, Any]) -> dict[str, Any]:
         purl = p.get("scraper_id") or ""
         if not purl.startswith("http"):
             return p
         try:
-            detail = fetch_performer(purl)
+            detail = fetch_performer(purl, timeout=8)
             if detail:
-                for k in ("born", "country", "height", "gender", "aliases", "image_url", "image_urls"):
-                    if detail.get(k) and (k != "image_url" or not p.get("image_url")):
+                for k in ("born", "country", "height", "gender", "image_urls"):
+                    if detail.get(k):
                         p[k] = detail[k]
+                if detail.get("image_url") and not p.get("image_url"):
+                    p["image_url"] = detail["image_url"]
+                # Merge credited alias with profile AKA aliases
+                alias_parts = []
+                for src in (p.get("aliases", ""), detail.get("aliases", "")):
+                    for part in [x.strip() for x in src.split(",") if x.strip()]:
+                        if part.lower() != p["name"].lower() and part.lower() not in [z.lower() for z in alias_parts]:
+                            alias_parts.append(part)
+                p["aliases"] = ", ".join(alias_parts[:8])
         except Exception:
             pass
         return p
 
     if performers:
-        with ThreadPoolExecutor(max_workers=5) as ex:
+        with ThreadPoolExecutor(max_workers=6) as ex:
             performers = list(ex.map(_enrich, performers[:18])) + performers[18:]
 
     return {
@@ -227,9 +247,9 @@ def search_performers(query: str) -> list[dict[str, Any]]:
     return results
 
 
-def fetch_performer(url: str) -> dict[str, Any] | None:
+def fetch_performer(url: str, timeout: int = 12) -> dict[str, Any] | None:
     url = _abs_url(url)
-    tree = lxml_html.fromstring(_get(url))
+    tree = lxml_html.fromstring(_get(url, timeout=timeout))
     h1_list = tree.xpath("//h1")
     name = _clean(h1_list[0].text_content()) if h1_list else ""
     bio = _bio_map(tree)

@@ -832,7 +832,7 @@ def _yaml_exec_only(path_str: str, mode: str, query: str) -> list[dict[str, Any]
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
         payload = json.dumps({"mode": mode, "query": query})
-        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=25, cwd=str(p.parent))
+        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent))
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout)
             return parsed if isinstance(parsed, list) else [parsed]

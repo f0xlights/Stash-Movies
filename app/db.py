@@ -2,15 +2,58 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import mimetypes
 import re
 import sqlite3
 import threading
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+try:
+    import requests  # type: ignore
+except ImportError:
+    requests = None
+
 _lock = threading.Lock()
+
+
+def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
+    """Download a remote performer headshot locally into /config/performers to avoid hotlink blocks."""
+    if not image_url or not image_url.startswith(("http://", "https://")) or requests is None:
+        return ""
+    try:
+        digest = hashlib.sha1(image_url.encode("utf-8")).hexdigest()[:12]
+        # Reuse already cached file if present
+        for ext in (".jpg", ".jpeg", ".png", ".webp"):
+            cand = performers_dir / f"perf_{digest}{ext}"
+            if cand.exists() and cand.stat().st_size > 0:
+                return cand.name
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            ),
+        }
+        if "iafd.com" in image_url.lower():
+            headers["Referer"] = "https://www.iafd.com/"
+        resp = requests.get(image_url, headers=headers, timeout=10, allow_redirects=True)
+        if resp.status_code != 200 or not resp.content:
+            return ""
+        ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if not ctype.startswith("image/"):
+            return ""
+        ext = mimetypes.guess_extension(ctype) or Path(urllib.parse.urlparse(image_url).path).suffix.lower()
+        if ext not in (".jpg", ".jpeg", ".png", ".webp"):
+            ext = ".jpg"
+        fname = f"perf_{digest}{ext}"
+        (performers_dir / fname).write_bytes(resp.content)
+        return fname
+    except Exception:
+        return ""
 
 
 def _natural_key(text: str) -> list[Any]:
@@ -695,6 +738,7 @@ class Database:
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
                     prow = self._find_performer_match(conn, pname, paliases)
+                    cached_pimg = _cache_performer_image(self.performers_dir, pimg) if pimg else ""
                     if prow:
                         perf_id = prow["id"]
                         merged_aliases = _merge_aliases(
@@ -707,6 +751,7 @@ class Database:
                         params: list[Any] = []
                         for col, val in (
                             ("image_url", pimg),
+                            ("image_path", cached_pimg),
                             ("born", pborn),
                             ("country", pcountry),
                             ("height", pheight),
@@ -725,10 +770,10 @@ class Database:
                     else:
                         cur = conn.execute(
                             """
-                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, scraper_source, scraper_id, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, scraper_source, scraper_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, psrc, pid_ext, now, now),
+                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, psrc, pid_ext, now, now),
                         )
                         perf_id = cur.lastrowid
                     conn.execute(
@@ -837,7 +882,7 @@ class Database:
         """Match an existing performer by name OR aliases (case-insensitive, Stash-style)."""
         # 1. Exact case-insensitive name match
         row = conn.execute(
-            "SELECT id, name, image_url, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
             (name.strip(),),
         ).fetchone()
         if row:
@@ -848,7 +893,7 @@ class Database:
         incoming_keys.discard("")
         if not incoming_keys:
             return None
-        for r in conn.execute("SELECT id, name, image_url, born, country, height, gender, aliases FROM performers").fetchall():
+        for r in conn.execute("SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers").fetchall():
             existing_keys = {(r["name"] or "").strip().lower()} | {a.lower() for a in _split_aliases(r["aliases"] or "")}
             if incoming_keys & existing_keys:
                 return r
@@ -916,6 +961,12 @@ class Database:
                 return None
             tags = data.get("tags")
             tags_json = json.dumps(tags) if isinstance(tags, list) else r["tags_json"]
+            new_img_url = data.get("image_url", r["image_url"])
+            new_img_path = data.get("image_path", r["image_path"])
+            if new_img_url and new_img_url != r["image_url"] and new_img_url.startswith(("http://", "https://")):
+                dl = _cache_performer_image(self.performers_dir, new_img_url)
+                if dl:
+                    new_img_path = dl
             conn.execute(
                 """
                 UPDATE performers
@@ -931,8 +982,8 @@ class Database:
                     data.get("gender", r["gender"]),
                     data.get("aliases", r["aliases"]),
                     data.get("bio", r["bio"]),
-                    data.get("image_url", r["image_url"]),
-                    data.get("image_path", r["image_path"]),
+                    new_img_url,
+                    new_img_path,
                     tags_json,
                     data.get("scraper_source", r["scraper_source"]),
                     data.get("scraper_id", r["scraper_id"]),

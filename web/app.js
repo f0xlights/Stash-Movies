@@ -314,6 +314,24 @@ function fmtTime(sec) {
   return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
 }
 
+function scraperLinkHtml(source, id) {
+  const s = source || "";
+  const extId = String(id || "");
+  if (!extId) return esc(s || "—");
+  let url = "";
+  if (extId.startsWith("http://") || extId.startsWith("https://")) {
+    url = extId;
+  } else if (s.toUpperCase().includes("TMDB") && /^\d+$/.test(extId)) {
+    url = `https://www.themoviedb.org/movie/${extId}`;
+  } else if (s.toUpperCase().includes("OMDB") && /^tt\d+$/i.test(extId)) {
+    url = `https://www.imdb.com/title/${extId}/`;
+  }
+  if (url) {
+    return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(s || "Link")} ↗</a>`;
+  }
+  return `<span class="mono small">${esc(s)}:${esc(extId)}</span>`;
+}
+
 function renderMovieDetailView() {
   const m = state.selectedMovie;
   if (!m) return renderMoviesView();
@@ -475,6 +493,7 @@ function renderMovieDetailView() {
                     <label class="field"><span>Runtime (min)</span><input name="runtime" type="number" class="input" value="${m.runtime || 0}" /></label>
                     <label class="field"><span>Tags (comma separated)</span><input name="tags" class="input" value="${esc(m.tags.join(", "))}" /></label>
                   </div>
+                  <label class="field"><span>Poster / Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
                   <label class="field"><span>Description</span><textarea name="summary" rows="3" class="textarea">${esc(m.summary)}</textarea></label>
                   <div class="row gap-sm">
                     <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -497,7 +516,14 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
               <div class="kv"><span class="kv-label">Best Format</span><span class="${badgeClass(st.best_format)}">${st.best_format}</span></div>
               <div class="kv"><span class="kv-label">Total Size</span><span class="mono">${st.total_size_gb.toFixed(2)} GB</span></div>
-              <div class="kv divider-top pt-md"><span class="kv-label">Scraper</span><span class="mono small">${esc(m.scraper_source || "—")}${m.scraper_id ? ":" + esc(m.scraper_id) : ""}</span></div>
+              <div class="kv divider-top pt-md"><span class="kv-label">Scraper</span><span>${scraperLinkHtml(m.scraper_source, m.scraper_id)}</span></div>
+              <form id="quickCoverForm" class="stack gap-xs divider-top pt-md">
+                <span class="kv-label small">Set Cover by URL</span>
+                <div class="row gap-xs">
+                  <input id="quickCoverUrl" class="input flex-1 mono" style="font-size:11.5px" placeholder="https://.../cover.jpg" value="${esc(m.poster_url && m.poster_url.startsWith('http') ? m.poster_url : '')}" />
+                  <button type="submit" class="btn btn-secondary" style="padding:6px 10px">Save</button>
+                </div>
+              </form>
             </div>
           </div>
         </aside>
@@ -1096,10 +1122,26 @@ function bindEvents() {
           director: fd.get("director"),
           runtime: Number(fd.get("runtime") || 0),
           summary: fd.get("summary"),
+          poster_url: fd.get("poster_url") || "",
           tags: String(fd.get("tags") || "").split(",").map((t) => t.trim()).filter(Boolean),
         }),
       });
       toast("Movie saved");
+      render();
+    } catch (err) { toast(err.message); }
+  };
+
+  const quickCoverForm = document.getElementById("quickCoverForm");
+  if (quickCoverForm) quickCoverForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const url = document.getElementById("quickCoverUrl").value.trim();
+    if (!url) return;
+    try {
+      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ poster_url: url }),
+      });
+      toast("Cover image updated");
       render();
     } catch (err) { toast(err.message); }
   };

@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -159,6 +160,25 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
                 "scraper_id": phref,
             }
         )
+
+    # Enrich each cast member with birthday, country, height, aliases, and headshot from their IAFD page
+    def _enrich(p: dict[str, Any]) -> dict[str, Any]:
+        purl = p.get("scraper_id") or ""
+        if not purl.startswith("http"):
+            return p
+        try:
+            detail = fetch_performer(purl)
+            if detail:
+                for k in ("born", "country", "height", "gender", "aliases", "image_url", "image_urls"):
+                    if detail.get(k) and (k != "image_url" or not p.get("image_url")):
+                        p[k] = detail[k]
+        except Exception:
+            pass
+        return p
+
+    if performers:
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            performers = list(ex.map(_enrich, performers[:18])) + performers[18:]
 
     return {
         "title": title,

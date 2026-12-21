@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -10,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 _lock = threading.Lock()
+
+
+def _natural_key(text: str) -> list[Any]:
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text or "")]
 
 
 def utc_now() -> str:
@@ -343,7 +348,7 @@ class Database:
             rank = lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1)
             result.sort(key=rank, reverse=True)
         else:
-            result.sort(key=lambda x: x["title"].lower())
+            result.sort(key=lambda x: _natural_key(x["title"]))
         return result
 
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
@@ -589,19 +594,31 @@ class Database:
                     prole = p.get("role", "") if isinstance(p, dict) else ""
                     pimg = p.get("image_url", "") if isinstance(p, dict) else ""
                     pborn = str(p.get("born", "")) if isinstance(p, dict) else ""
+                    pcountry = str(p.get("country", "")) if isinstance(p, dict) else ""
+                    pheight = str(p.get("height", "")) if isinstance(p, dict) else ""
+                    pgender = str(p.get("gender", "")) if isinstance(p, dict) else ""
+                    paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
-                    prow = conn.execute("SELECT id, image_url, born FROM performers WHERE name = ?", (pname,)).fetchone()
+                    prow = conn.execute(
+                        "SELECT id, image_url, born, country, height, gender, aliases FROM performers WHERE name = ?",
+                        (pname,),
+                    ).fetchone()
                     if prow:
                         perf_id = prow["id"]
                         updates = []
                         params: list[Any] = []
-                        if pimg and not prow["image_url"]:
-                            updates.append("image_url=?")
-                            params.append(pimg)
-                        if pborn and not prow["born"]:
-                            updates.append("born=?")
-                            params.append(pborn)
+                        for col, val in (
+                            ("image_url", pimg),
+                            ("born", pborn),
+                            ("country", pcountry),
+                            ("height", pheight),
+                            ("gender", pgender),
+                            ("aliases", paliases),
+                        ):
+                            if val and not prow[col]:
+                                updates.append(f"{col}=?")
+                                params.append(val)
                         if updates:
                             updates.extend(["scraper_source=?", "scraper_id=?", "updated_at=?"])
                             params.extend([psrc, pid_ext, now, perf_id])
@@ -609,10 +626,10 @@ class Database:
                     else:
                         cur = conn.execute(
                             """
-                            INSERT INTO performers (name, born, image_url, scraper_source, scraper_id, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, scraper_source, scraper_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (pname, pborn, pimg, psrc, pid_ext, now, now),
+                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, psrc, pid_ext, now, now),
                         )
                         perf_id = cur.lastrowid
                     conn.execute(

@@ -530,7 +530,7 @@ function renderMovieDetailView() {
                   <input id="quickCoverUrl" class="input flex-1 mono" style="font-size:11.5px" placeholder="https://.../cover.jpg" value="${esc(m.poster_url && m.poster_url.startsWith('http') ? m.poster_url : '')}" />
                   <button type="submit" class="btn btn-secondary" style="padding:6px 10px">Save</button>
                 </div>
-                <button type="button" id="openDdgCoverBtn" class="btn btn-secondary" style="width:100%">Search Cover (DuckDuckGo)</button>
+                <button type="button" id="openDdgCoverBtn" class="btn btn-secondary" style="width:100%">Search Cover Online</button>
               </form>
             </div>
           </div>
@@ -1160,7 +1160,7 @@ function bindEvents() {
   const openDdgBtn = document.getElementById("openDdgCoverBtn");
   if (openDdgBtn) openDdgBtn.onclick = () => {
     const m = state.selectedMovie;
-    document.getElementById("ddgQueryInput").value = `${m.title}${m.year ? " " + m.year : ""} dvd cover`;
+    document.getElementById("ddgQueryInput").value = m.title;
     document.getElementById("ddgModal").classList.remove("hidden");
     runDdgSearch();
   };
@@ -1794,12 +1794,14 @@ document.getElementById("closeRepoModal").onclick = () => document.getElementByI
 document.getElementById("repoSearchBtn").onclick = loadRepoItems;
 document.getElementById("repoSearchInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadRepoItems(); } };
 
-// ---------- DuckDuckGo Cover Search Modal ----------
+// ---------- Online Cover Search Modal (No API Key) ----------
 async function runDdgSearch() {
   const q = document.getElementById("ddgQueryInput").value.trim();
   const grid = document.getElementById("ddgResultsGrid");
+  const extLink = document.getElementById("ddgExternalLink");
+  if (extLink) extLink.href = `https://duckduckgo.com/?q=${encodeURIComponent(q + " dvd cover")}&iax=images&ia=images`;
   if (!q) return;
-  grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">Searching DuckDuckGo Images…</div>`;
+  grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">Searching DVD covers…</div>`;
   try {
     const data = await api(`/api/images/search?q=${encodeURIComponent(q)}`);
     const items = data.items || [];

@@ -1,8 +1,9 @@
-"""DuckDuckGo image search helper + local cover downloader."""
+"""No-API online DVD cover search (AdultDVDMarketplace) + local cover downloader."""
 
 from __future__ import annotations
 
 import hashlib
+import html as htmllib
 import mimetypes
 import re
 import urllib.parse
@@ -16,61 +17,56 @@ HEADERS = {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
         "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
 
 
-def search_ddg_images(query: str, limit: int = 24) -> list[dict[str, Any]]:
+def search_cover_images(query: str, limit: int = 24) -> list[dict[str, Any]]:
+    """Search real DVD front covers without any API key via AdultDVDMarketplace."""
     query = query.strip()
     if not query:
         return []
 
-    sess = requests.Session()
-    sess.headers.update(HEADERS)
-
-    # Step 1: Fetch vqd token from DuckDuckGo search page
-    r1 = sess.get("https://duckduckgo.com/", params={"q": query, "iax": "images", "ia": "images"}, timeout=15)
-    r1.raise_for_status()
-    m = re.search(r"vqd=([\d-]+)", r1.text) or re.search(r'vqd="([^"]+)"', r1.text) or re.search(r"vqd='([^']+)'", r1.text)
-    if not m:
-        raise RuntimeError("Could not obtain DuckDuckGo search token (service may have rate-limited this IP).")
-    vqd = m.group(1)
-
-    # Step 2: Query DuckDuckGo image JSON endpoint (p=-1 = safe search off for movie covers)
-    r2 = sess.get(
-        "https://duckduckgo.com/i.js",
-        params={"l": "us-en", "o": "json", "q": query, "vqd": vqd, "f": ",,,", "p": "-1"},
-        headers={"Referer": "https://duckduckgo.com/"},
+    resp = requests.get(
+        "https://www.adultdvdmarketplace.com/search",
+        params={"type": "title", "search": query},
+        headers=HEADERS,
         timeout=15,
     )
-    if r2.status_code == 202:
-        raise RuntimeError(
-            "DuckDuckGo is gating automated requests with an anti-bot challenge (HTTP 202). "
-            "Use 'Open in DuckDuckGo ↗' in your browser, copy the image URL, and paste it into Set Cover by URL."
-        )
-    r2.raise_for_status()
-    data = r2.json()
-    if isinstance(data, dict) and data.get("challenge"):
-        raise RuntimeError(
-            "DuckDuckGo is gating automated requests with an anti-bot challenge. "
-            "Use 'Open in DuckDuckGo ↗' in your browser, copy the image URL, and paste it into Set Cover by URL."
-        )
+    resp.raise_for_status()
+
     out: list[dict[str, Any]] = []
-    for item in (data.get("results") or [])[:limit]:
-        img_url = item.get("image") or ""
-        if not img_url:
+    seen: set[str] = set()
+    # Primary match: anchor linking to /dvd_view containing cover img + alt title
+    pattern = re.compile(
+        r'<a[^>]*href="([^"]*dvd_view[^"]*)"[^>]*>.*?<img[^>]+src="(https?://[^"]+)"[^>]*alt="([^"]*)"',
+        re.IGNORECASE | re.DOTALL,
+    )
+    for _href, img_url, alt in pattern.findall(resp.text):
+        low = img_url.lower()
+        if "logo" in low or "icon" in low or "no_image" in low or img_url in seen:
             continue
+        seen.add(img_url)
+        # Upgrade tiny thumbs to medium when possible
+        full_url = img_url
         out.append(
             {
-                "title": item.get("title") or "",
-                "image_url": img_url,
-                "thumbnail_url": item.get("thumbnail") or img_url,
-                "width": item.get("width") or 0,
-                "height": item.get("height") or 0,
-                "source": item.get("source") or "",
+                "title": htmllib.unescape(alt).strip() or query,
+                "image_url": full_url,
+                "thumbnail_url": img_url,
+                "width": 0,
+                "height": 0,
+                "source": "AdultDVDMarketplace",
             }
         )
+        if len(out) >= limit:
+            break
     return out
+
+
+# Backward-compatible alias
+search_ddg_images = search_cover_images
 
 
 def download_cover_image(posters_dir: Path, movie_id: int, image_url: str) -> str:

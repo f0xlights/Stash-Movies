@@ -227,25 +227,26 @@
     </div>
   </div>
 
-  <!-- DuckDuckGo Cover Search Modal -->
+  <!-- Online Cover Search Modal (No API Key Required) -->
   <div id="ddgModal" class="modal-backdrop hidden">
     <div class="modal-card" style="max-width:980px;width:95vw;max-height:90vh">
       <div class="modal-head">
         <div>
-          <h3>Search Cover (DuckDuckGo)</h3>
-          <p class="muted small">Click any image to download it into <span class="mono">/config/posters</span> and set it as the cover.</p>
+          <h3>Search Cover Online</h3>
+          <p class="muted small">Powered by AdultDVDMarketplace (no API key). Click any cover to download it into <span class="mono">/config/posters</span>.</p>
         </div>
         <button id="closeDdgModal" class="icon-btn" aria-label="Close">×</button>
       </div>
-      <div class="row gap-sm">
+      <div class="row gap-sm wrap">
         <div class="search-wrap flex-1">
           <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="11" cy="11" r="8"></circle>
             <path d="m21 21-4.3-4.3"></path>
           </svg>
-          <input id="ddgQueryInput" type="text" placeholder="Movie title dvd cover..." />
+          <input id="ddgQueryInput" type="text" placeholder="Movie title..." />
         </div>
         <button id="ddgSearchBtn" type="button" class="btn btn-primary">Search</button>
+        <a id="ddgExternalLink" class="btn btn-secondary" href="https://duckduckgo.com/" target="_blank" rel="noopener noreferrer">DuckDuckGo ↗</a>
       </div>
       <div id="ddgResultsGrid" class="poster-grid" style="grid-template-columns:repeat(auto-fill,minmax(145px,1fr));max-height:60vh;overflow-y:auto"></div>
     </div>

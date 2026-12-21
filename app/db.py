@@ -17,6 +17,24 @@ def _natural_key(text: str) -> list[Any]:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text or "")]
 
 
+def _split_aliases(raw: str) -> list[str]:
+    return [a.strip() for a in re.split(r"[,;\n|]+", raw or "") if a.strip()]
+
+
+def _merge_aliases(target_name: str, target_aliases: str, other_name: str, other_aliases: str) -> str:
+    seen: set[str] = {target_name.strip().lower()}
+    out: list[str] = []
+    for candidate in [*_split_aliases(target_aliases), other_name.strip(), *_split_aliases(other_aliases)]:
+        if not candidate:
+            continue
+        low = candidate.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(candidate)
+    return ", ".join(out)
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -600,12 +618,15 @@ class Database:
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
-                    prow = conn.execute(
-                        "SELECT id, image_url, born, country, height, gender, aliases FROM performers WHERE name = ?",
-                        (pname,),
-                    ).fetchone()
+                    prow = self._find_performer_match(conn, pname, paliases)
                     if prow:
                         perf_id = prow["id"]
+                        merged_aliases = _merge_aliases(
+                            prow["name"],
+                            prow["aliases"] or "",
+                            pname,
+                            paliases,
+                        )
                         updates = []
                         params: list[Any] = []
                         for col, val in (
@@ -614,11 +635,13 @@ class Database:
                             ("country", pcountry),
                             ("height", pheight),
                             ("gender", pgender),
-                            ("aliases", paliases),
                         ):
                             if val and not prow[col]:
                                 updates.append(f"{col}=?")
                                 params.append(val)
+                        if merged_aliases != (prow["aliases"] or ""):
+                            updates.append("aliases=?")
+                            params.append(merged_aliases)
                         if updates:
                             updates.extend(["scraper_source=?", "scraper_id=?", "updated_at=?"])
                             params.extend([psrc, pid_ext, now, perf_id])
@@ -733,6 +756,81 @@ class Database:
             "dvd5": dvd5,
             "mp4": mp4,
         }
+
+    def _find_performer_match(self, conn: sqlite3.Connection, name: str, aliases_raw: str = "") -> sqlite3.Row | None:
+        """Match an existing performer by name OR aliases (case-insensitive, Stash-style)."""
+        # 1. Exact case-insensitive name match
+        row = conn.execute(
+            "SELECT id, name, image_url, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
+            (name.strip(),),
+        ).fetchone()
+        if row:
+            return row
+
+        # 2. Alias overlap match (incoming name/aliases vs stored name/aliases)
+        incoming_keys = {name.strip().lower()} | {a.lower() for a in _split_aliases(aliases_raw)}
+        incoming_keys.discard("")
+        if not incoming_keys:
+            return None
+        for r in conn.execute("SELECT id, name, image_url, born, country, height, gender, aliases FROM performers").fetchall():
+            existing_keys = {(r["name"] or "").strip().lower()} | {a.lower() for a in _split_aliases(r["aliases"] or "")}
+            if incoming_keys & existing_keys:
+                return r
+        return None
+
+    def merge_performers(self, source_id: int, target_id: int) -> dict[str, Any] | None:
+        """Merge source performer into target performer (re-links movies, unions aliases, fills missing fields)."""
+        if source_id == target_id:
+            return self.get_performer(target_id)
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            src = conn.execute("SELECT * FROM performers WHERE id = ?", (source_id,)).fetchone()
+            tgt = conn.execute("SELECT * FROM performers WHERE id = ?", (target_id,)).fetchone()
+            if not src or not tgt:
+                return None
+
+            merged_aliases = _merge_aliases(tgt["name"], tgt["aliases"] or "", src["name"], src["aliases"] or "")
+            conn.execute(
+                """
+                UPDATE performers
+                SET born = CASE WHEN born = '' THEN ? ELSE born END,
+                    country = CASE WHEN country = '' THEN ? ELSE country END,
+                    height = CASE WHEN height = '' THEN ? ELSE height END,
+                    gender = CASE WHEN gender = '' THEN ? ELSE gender END,
+                    bio = CASE WHEN bio = '' THEN ? ELSE bio END,
+                    image_url = CASE WHEN image_url = '' THEN ? ELSE image_url END,
+                    image_path = CASE WHEN image_path = '' THEN ? ELSE image_path END,
+                    aliases = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    src["born"] or "",
+                    src["country"] or "",
+                    src["height"] or "",
+                    src["gender"] or "",
+                    src["bio"] or "",
+                    src["image_url"] or "",
+                    src["image_path"] or "",
+                    merged_aliases,
+                    now,
+                    target_id,
+                ),
+            )
+
+            # Re-link movies without violating PRIMARY KEY
+            for mp in conn.execute("SELECT movie_id, role, billing_order FROM movie_performers WHERE performer_id = ?", (source_id,)).fetchall():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO movie_performers (movie_id, performer_id, role, billing_order)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (mp["movie_id"], target_id, mp["role"], mp["billing_order"]),
+                )
+            conn.execute("DELETE FROM movie_performers WHERE performer_id = ?", (source_id,))
+            conn.execute("DELETE FROM performers WHERE id = ?", (source_id,))
+            conn.commit()
+        return self.get_performer(target_id)
 
     def update_performer(self, perf_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         now = utc_now()

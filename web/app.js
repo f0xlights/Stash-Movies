@@ -523,6 +523,7 @@ function renderMovieDetailView() {
                   <input id="quickCoverUrl" class="input flex-1 mono" style="font-size:11.5px" placeholder="https://.../cover.jpg" value="${esc(m.poster_url && m.poster_url.startsWith('http') ? m.poster_url : '')}" />
                   <button type="submit" class="btn btn-secondary" style="padding:6px 10px">Save</button>
                 </div>
+                <button type="button" id="openDdgCoverBtn" class="btn btn-secondary" style="width:100%">Search Cover (DuckDuckGo)</button>
               </form>
             </div>
           </div>
@@ -565,7 +566,10 @@ function renderPerformerDetailView() {
             <div class="muted small">${esc(p.country || "")} ${p.born ? "· Born " + esc(p.born) : ""} · ${p.movie_count} movies</div>
           </div>
         </div>
-        <button id="scrapePerformerBtn" class="btn btn-primary">Scrape with…</button>
+        <div class="row gap-sm">
+          <button id="mergePerformerBtn" class="btn btn-secondary">Merge into…</button>
+          <button id="scrapePerformerBtn" class="btn btn-primary">Scrape with…</button>
+        </div>
       </div>
 
       <div class="performer-layout">
@@ -1146,9 +1150,19 @@ function bindEvents() {
     } catch (err) { toast(err.message); }
   };
 
+  const openDdgBtn = document.getElementById("openDdgCoverBtn");
+  if (openDdgBtn) openDdgBtn.onclick = () => {
+    const m = state.selectedMovie;
+    document.getElementById("ddgQueryInput").value = `${m.title}${m.year ? " " + m.year : ""} dvd cover`;
+    document.getElementById("ddgModal").classList.remove("hidden");
+    runDdgSearch();
+  };
+
   // Performer detail controls
   const backP = document.getElementById("backPerformersBtn");
   if (backP) backP.onclick = goBack;
+  const mergePBtn = document.getElementById("mergePerformerBtn");
+  if (mergePBtn) mergePBtn.onclick = () => openMergePerformerModal();
   document.querySelectorAll("[data-perf-tab]").forEach((b) => (b.onclick = () => { state.perfDetailTab = b.dataset.perfTab; render(); }));
   const scrapePerf = () => openScrapeModal("performer", state.selectedPerformer);
   const spBtn = document.getElementById("scrapePerformerBtn");
@@ -1772,6 +1786,98 @@ async function loadRepoItems() {
 document.getElementById("closeRepoModal").onclick = () => document.getElementById("repoModal").classList.add("hidden");
 document.getElementById("repoSearchBtn").onclick = loadRepoItems;
 document.getElementById("repoSearchInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadRepoItems(); } };
+
+// ---------- DuckDuckGo Cover Search Modal ----------
+async function runDdgSearch() {
+  const q = document.getElementById("ddgQueryInput").value.trim();
+  const grid = document.getElementById("ddgResultsGrid");
+  if (!q) return;
+  grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">Searching DuckDuckGo Images…</div>`;
+  try {
+    const data = await api(`/api/images/search?q=${encodeURIComponent(q)}`);
+    const items = data.items || [];
+    if (!items.length) {
+      grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">No images found for "${esc(q)}".</div>`;
+      return;
+    }
+    grid.innerHTML = items.map((it, i) => `
+      <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}">
+        <div class="poster-box">
+          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" />
+          ${it.width && it.height ? `<span class="badge badge-dark badge-tr mono">${it.width}×${it.height}</span>` : ""}
+        </div>
+        <div class="card-body">
+          <div class="card-title" style="font-size:11.5px">${esc(it.title || it.source || "Image")}</div>
+        </div>
+      </button>`).join("");
+    grid.querySelectorAll("[data-ddg-pick]").forEach((btn) => (btn.onclick = async () => {
+      const picked = items[Number(btn.dataset.ddgPick)];
+      toast("Downloading cover image…");
+      try {
+        state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/cover-from-url`, {
+          method: "POST",
+          body: JSON.stringify({ url: picked.image_url }),
+        });
+        document.getElementById("ddgModal").classList.add("hidden");
+        toast("Cover downloaded and saved!");
+        render();
+      } catch (e) { toast(`Download failed: ${e.message}`); }
+    }));
+  } catch (e) {
+    grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;color:var(--danger-fg)">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("closeDdgModal").onclick = () => document.getElementById("ddgModal").classList.add("hidden");
+document.getElementById("ddgSearchBtn").onclick = runDdgSearch;
+document.getElementById("ddgQueryInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); runDdgSearch(); } };
+
+// ---------- Merge Performer Modal ----------
+let allPerformersCache = [];
+async function openMergePerformerModal() {
+  const src = state.selectedPerformer;
+  if (!src) return;
+  document.getElementById("mergePerfTitle").textContent = `Merge "${src.name}" into…`;
+  document.getElementById("mergePerfSearch").value = "";
+  document.getElementById("mergePerfModal").classList.remove("hidden");
+  const data = await api("/api/performers");
+  allPerformersCache = (data.items || []).filter((p) => p.id !== src.id);
+  renderMergePerfList();
+}
+
+function renderMergePerfList() {
+  const q = document.getElementById("mergePerfSearch").value.trim().toLowerCase();
+  const list = document.getElementById("mergePerfList");
+  const matches = allPerformersCache.filter((p) => !q || `${p.name} ${p.aliases}`.toLowerCase().includes(q)).slice(0, 40);
+  if (!matches.length) {
+    list.innerHTML = `<div class="muted small" style="padding:10px">No matching performers.</div>`;
+    return;
+  }
+  list.innerHTML = matches.map((p) => `
+    <button type="button" class="list-item" style="cursor:pointer;text-align:left;width:100%" data-merge-target="${p.id}">
+      <div class="stack gap-xs">
+        <strong>${esc(p.name)}</strong>
+        <span class="muted small">${p.born || "—"} ${p.country ? "· " + esc(p.country) : ""} · ${p.movie_count} movie(s)</span>
+        ${p.aliases ? `<span class="muted small">AKA: ${esc(p.aliases)}</span>` : ""}
+      </div>
+      <span class="badge">Merge</span>
+    </button>`).join("");
+  list.querySelectorAll("[data-merge-target]").forEach((btn) => (btn.onclick = async () => {
+    const src = state.selectedPerformer;
+    try {
+      state.selectedPerformer = await api("/api/performers/merge", {
+        method: "POST",
+        body: JSON.stringify({ source_id: src.id, target_id: Number(btn.dataset.mergeTarget) }),
+      });
+      document.getElementById("mergePerfModal").classList.add("hidden");
+      toast(`Merged "${src.name}" into "${state.selectedPerformer.name}"`);
+      render();
+    } catch (e) { toast(e.message); }
+  }));
+}
+
+document.getElementById("closeMergePerfModal").onclick = () => document.getElementById("mergePerfModal").classList.add("hidden");
+document.getElementById("mergePerfSearch").oninput = renderMergePerfList;
 
 // Initial load
 loadCurrentTab();

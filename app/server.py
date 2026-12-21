@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database
+from .image_search import download_cover_image, search_ddg_images
 from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
 from .repo_scrapers import (
     check_repo_updates,
@@ -367,6 +368,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/scraper-repos":
             return self._send_json({"items": self.server.db.list_scraper_repos()})
 
+        if path == "/api/images/search":
+            try:
+                items = search_ddg_images(q("q"), limit=24)
+                return self._send_json({"items": items})
+            except Exception as exc:
+                log("WARN", "image-search", f"DuckDuckGo search failed: {exc}")
+                return self._send_json({"error": str(exc)}, 502)
+
         m = re.fullmatch(r"/api/scraper-repos/(\d+)/items", path)
         if m:
             try:
@@ -536,6 +545,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": f"No scraper matched \"{perf['name']}\"{detail}"}, 404)
             updated = self.server.db.update_performer(pid, res)
             return self._send_json(updated)
+
+        if path == "/api/performers/merge":
+            try:
+                source_id = int(body.get("source_id"))
+                target_id = int(body.get("target_id"))
+                merged = self.server.db.merge_performers(source_id, target_id)
+                if not merged:
+                    return self._send_json({"error": "Performer not found"}, 404)
+                log("INFO", "performer", f"Merged performer #{source_id} into #{target_id} ({merged['name']})")
+                return self._send_json(merged)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+        m = re.fullmatch(r"/api/movies/(\d+)/cover-from-url", path)
+        if m:
+            mid = int(m.group(1))
+            img_url = str(body.get("url") or "").strip()
+            if not img_url.startswith(("http://", "https://")):
+                return self._send_json({"error": "Valid image URL required"}, 400)
+            try:
+                fname = download_cover_image(self.server.db.posters_dir, mid, img_url)
+                updated = self.server.db.update_movie(mid, {"poster_path": fname, "poster_url": img_url})
+                log("INFO", "cover", f"Downloaded cover for movie #{mid} -> {fname}")
+                return self._send_json(updated)
+            except Exception as exc:
+                log("ERROR", "cover", f"Failed downloading cover for movie #{mid}: {exc}")
+                return self._send_json({"error": str(exc)}, 502)
 
         if path == "/api/wishlist":
             if not str(body.get("title", "")).strip():

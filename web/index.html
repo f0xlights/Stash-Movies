@@ -227,6 +227,45 @@
     </div>
   </div>
 
+  <!-- DuckDuckGo Cover Search Modal -->
+  <div id="ddgModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:980px;width:95vw;max-height:90vh">
+      <div class="modal-head">
+        <div>
+          <h3>Search Cover (DuckDuckGo)</h3>
+          <p class="muted small">Click any image to download it into <span class="mono">/config/posters</span> and set it as the cover.</p>
+        </div>
+        <button id="closeDdgModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <div class="row gap-sm">
+        <div class="search-wrap flex-1">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input id="ddgQueryInput" type="text" placeholder="Movie title dvd cover..." />
+        </div>
+        <button id="ddgSearchBtn" type="button" class="btn btn-primary">Search</button>
+      </div>
+      <div id="ddgResultsGrid" class="poster-grid" style="grid-template-columns:repeat(auto-fill,minmax(145px,1fr));max-height:60vh;overflow-y:auto"></div>
+    </div>
+  </div>
+
+  <!-- Merge Performer Modal -->
+  <div id="mergePerfModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <div>
+          <h3 id="mergePerfTitle">Merge Performer</h3>
+          <p class="muted small">Select the target performer. Movies and aliases will be combined into the target.</p>
+        </div>
+        <button id="closeMergePerfModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <input id="mergePerfSearch" class="input" type="text" placeholder="Search target performer..." />
+      <div id="mergePerfList" class="stack gap-xs" style="max-height:300px;overflow-y:auto"></div>
+    </div>
+  </div>
+
   <!-- Clear Database Confirmation Modal -->
   <div id="clearDbModal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">

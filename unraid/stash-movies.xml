@@ -1,12 +1,12 @@
 <?xml version="1.0"?>
 <Container version="2">
   <Name>StashMovies-Lite</Name>
-  <Repository>ghcr.io/YOUR_GITHUB_USER/stash-movies:latest</Repository>
+  <Repository>ghcr.io/f0xlights/stash-movies:latest</Repository>
   <Registry>https://ghcr.io</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <Support>https://github.com/YOUR_GITHUB_USER/Stash-Movies</Support>
-  <Project>https://github.com/YOUR_GITHUB_USER/Stash-Movies</Project>
+  <Support>https://github.com/f0xlights/Stash-Movies</Support>
+  <Project>https://github.com/f0xlights/Stash-Movies</Project>
   <Overview>Lightweight Stash-style organizer for full movies (MP4, ISO, IMG, BIN, MDS) with automatic DVD9/DVD5 detection, multi-disc grouping, selective /media subfolder scanning, performer pages, live-search wishlist, and external YAML/Stash-Box scrapers. No sprites or animated previews.</Overview>
   <Category>MediaApp:Video</Category>
   <WebUI>http://[IP]:[PORT:9998]/</WebUI>

@@ -17,7 +17,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large collectio
 ```yaml
 services:
   stash-movies:
-    image: ghcr.io/YOUR_GITHUB_USER/stash-movies:latest
+    image: ghcr.io/f0xlights/stash-movies:latest
     container_name: stash-movies
     restart: unless-stopped
     ports:
@@ -39,6 +39,6 @@ Then open `http://localhost:9998`.
 
 ## Publishing to GitHub & GHCR
 
-1. Replace `YOUR_GITHUB_USER` in `docker-compose.yml` and `unraid/stash-movies.xml` with your GitHub username.
+1. Replace `f0xlights` in `docker-compose.yml` and `unraid/stash-movies.xml` with your GitHub username.
 2. Push this repository to GitHub on branch `main`.
 3. GitHub Actions (`.github/workflows/docker-publish.yml`) will automatically build a multi-arch (`linux/amd64`, `linux/arm64`) image and publish it to `ghcr.io/<your-user>/stash-movies:latest`.

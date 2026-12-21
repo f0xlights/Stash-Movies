@@ -1,7 +1,7 @@
 services:
   stash-movies:
     build: .
-    image: ghcr.io/YOUR_GITHUB_USER/stash-movies:latest
+    image: ghcr.io/f0xlights/stash-movies:latest
     container_name: stash-movies
     restart: unless-stopped
     ports:

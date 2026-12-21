@@ -235,6 +235,10 @@ def fetch_performer_preview(
                     "scraper_id": f"person/{pid}",
                 }, ""
         if s["type"] == "Stash-Box":
+            if external_id:
+                res = _stashbox_fetch_performer_by_id(external_id, name, s["source"], s["api_key"], s["name"])
+                if res:
+                    return res, ""
             return _stashbox_fetch_performer(name, s["source"], s["api_key"], s["name"]), ""
         if s["type"] == "YAML" and external_id.startswith("http"):
             exec_items = _yaml_exec_only(s["source"], "performer_by_url", external_id)
@@ -655,6 +659,43 @@ def _stashbox_fetch_scene_by_id(scene_id: str, fallback_title: str, endpoint: st
             for pa in (sc.get("performers") or [])
             if (pa.get("performer") or {}).get("name")
         ],
+    }
+
+
+def _stashbox_fetch_performer_by_id(perf_id: str, fallback_name: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
+    gql = """
+    query FindPerf($id: ID!) {
+      findPerformer(id: $id) {
+        id
+        name
+        birth_date
+        country
+        height
+        gender
+        aliases
+        images { url }
+      }
+    }
+    """
+    data = _stashbox_query(endpoint, api_key, gql, {"id": perf_id})
+    p = data.get("findPerformer")
+    if not p:
+        return None
+    aliases = p.get("aliases")
+    aliases_str = ", ".join(str(a) for a in aliases[:6]) if isinstance(aliases, list) else str(aliases or "")
+    height = f"{p['height']} cm" if p.get("height") else ""
+    img_urls = [im["url"] for im in (p.get("images") or []) if im.get("url")]
+    return {
+        "name": p.get("name") or fallback_name,
+        "born": str(p.get("birth_date") or ""),
+        "country": str(p.get("country") or ""),
+        "height": height,
+        "gender": str(p.get("gender") or ""),
+        "aliases": aliases_str,
+        "image_url": img_urls[0] if img_urls else "",
+        "image_urls": img_urls,
+        "scraper_source": source_label,
+        "scraper_id": str(p.get("id", perf_id)),
     }
 
 

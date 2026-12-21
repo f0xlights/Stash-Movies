@@ -1520,18 +1520,76 @@ async function previewScrapeCandidate(idx) {
     ctx.preview = res;
     document.getElementById("applyScrapeBtn").disabled = false;
     if (ctx.kind === "movie") {
+      const cur = state.selectedMovie || {};
+      const hasExistingPoster = Boolean(cur.poster_url);
+      // Default field selection (Stash-style): KEEP existing poster by default!
+      const fields = [
+        { key: "poster_url", label: "Poster / Cover", cur: cur.poster_url ? "Current cover" : "None", next: res.poster_url ? "New cover" : "None", checked: !hasExistingPoster && Boolean(res.poster_url), isImg: true },
+        { key: "title", label: "Title", cur: cur.title || "—", next: res.title || "—", checked: Boolean(res.title) },
+        { key: "year", label: "Year", cur: cur.year || "—", next: res.year || "—", checked: Boolean(res.year) },
+        { key: "studio", label: "Studio", cur: cur.studio || "—", next: res.studio || "—", checked: Boolean(res.studio) },
+        { key: "director", label: "Director", cur: cur.director || "—", next: res.director || "—", checked: Boolean(res.director) },
+        { key: "runtime", label: "Runtime", cur: cur.runtime ? cur.runtime + " min" : "—", next: res.runtime ? res.runtime + " min" : "—", checked: Boolean(res.runtime) },
+        { key: "summary", label: "Description", cur: (cur.summary || "—").slice(0, 90), next: (res.summary || "—").slice(0, 140), checked: Boolean(res.summary) },
+        { key: "tags", label: "Tags", cur: (cur.tags || []).join(", ") || "—", next: (res.tags || []).join(", ") || "—", checked: Boolean(res.tags && res.tags.length) },
+        { key: "performers", label: `Performers (${(res.performers || []).length})`, cur: `${(cur.performers || []).length} linked`, next: (res.performers || []).slice(0, 6).map((p) => p.name).join(", ") || "—", checked: Boolean(res.performers && res.performers.length) },
+      ];
+      ctx.movieFields = fields;
+
       pane.innerHTML = `
-        <div class="row wrap gap-md" style="align-items:flex-start">
-          <div class="wl-thumb" style="width:110px;height:165px">${res.poster_url ? `<img src="${esc(res.poster_url)}" alt="" />` : "No Poster"}</div>
-          <div class="stack gap-xs flex-1" style="min-width:180px">
-            <strong style="font-size:16px">${esc(res.title)} ${res.year ? "(" + res.year + ")" : ""}</strong>
-            <div class="muted small">${esc(res.studio || "—")} ${res.director ? "· " + esc(res.director) : ""} ${res.runtime ? "· " + res.runtime + " min" : ""}</div>
-            <div class="badge" style="align-self:flex-start">${esc(res.scraper_source || "")} · ${esc(res.scraper_id || "")}</div>
-            <p class="small" style="margin:6px 0">${esc(res.summary || "No description.")}</p>
-            <div class="row wrap gap-xs">${(res.tags || []).slice(0, 10).map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>
-            <div class="muted small" style="margin-top:4px">Cast (${(res.performers || []).length}): ${esc((res.performers || []).slice(0, 8).map((p) => p.name).join(", "))}</div>
+        <div class="stack gap-md">
+          <div class="row wrap justify-between gap-sm">
+            <div class="row wrap gap-xs">
+              <strong style="font-size:15px">${esc(res.title)} ${res.year ? "(" + res.year + ")" : ""}</strong>
+              <span class="badge">${esc(res.scraper_source || "")}</span>
+            </div>
+            <div class="row gap-xs">
+              <button type="button" id="smFieldsAll" class="btn-pill">All</button>
+              <button type="button" id="smFieldsMissing" class="btn-pill">Only Missing</button>
+              <button type="button" id="smFieldsNone" class="btn-pill">None</button>
+            </div>
+          </div>
+
+          <div class="row wrap gap-md" style="align-items:flex-start">
+            <div class="wl-thumb" style="width:92px;height:138px">
+              ${res.poster_url ? `<img src="${esc(res.poster_url)}" alt="" />` : "No Cover"}
+            </div>
+            ${cur.poster_url ? `
+              <div class="stack gap-xs">
+                <span class="muted small">Keeping current cover</span>
+                <div class="wl-thumb" style="width:68px;height:102px;border:1px solid var(--dvd9-bd)">
+                  <img src="${esc(cur.poster_url)}" alt="" />
+                </div>
+              </div>` : ""}
+          </div>
+
+          <div class="stack gap-xs">
+            ${fields.map((f) => `
+              <label class="list-item" style="cursor:pointer;padding:8px 10px;align-items:flex-start">
+                <div class="row gap-sm" style="flex:1;min-width:0;align-items:flex-start">
+                  <input type="checkbox" data-sm-field="${f.key}" ${f.checked ? "checked" : ""} style="margin-top:3px" />
+                  <div class="stack gap-xs" style="min-width:0;flex:1">
+                    <strong class="small">${esc(f.label)}</strong>
+                    <div class="muted small" style="word-break:break-word">Current: ${esc(f.cur)}</div>
+                    <div class="small" style="color:var(--dvd9-fg);word-break:break-word">New: ${esc(f.next)}</div>
+                  </div>
+                </div>
+              </label>`).join("")}
           </div>
         </div>`;
+
+      const setChecks = (fn) => {
+        pane.querySelectorAll("[data-sm-field]").forEach((chk) => { chk.checked = fn(chk.dataset.smField); });
+      };
+      document.getElementById("smFieldsAll").onclick = () => setChecks((k) => Boolean(res[k] && (!Array.isArray(res[k]) || res[k].length)));
+      document.getElementById("smFieldsNone").onclick = () => setChecks(() => false);
+      document.getElementById("smFieldsMissing").onclick = () => setChecks((k) => {
+        const cv = cur[k];
+        const nv = res[k];
+        const curEmpty = !cv || (Array.isArray(cv) && !cv.length) || cv === 0;
+        const nextHas = Boolean(nv) && (!Array.isArray(nv) || nv.length > 0);
+        return curEmpty && nextHas;
+      });
     } else {
       const imgs = (res.image_urls && res.image_urls.length) ? res.image_urls : (res.image_url ? [res.image_url] : []);
       if (!res.image_url && imgs.length) res.image_url = imgs[0];
@@ -1582,16 +1640,25 @@ document.getElementById("applyScrapeBtn").onclick = async () => {
   const ctx = state.scrapeCtx;
   if (!ctx || !ctx.preview) return;
   const keepExisting = document.getElementById("keepExistingPosterChk").checked;
-  const payload = { ...ctx.preview };
-  delete payload.image_urls;
   try {
     if (ctx.kind === "movie") {
-      if (keepExisting && !payload.poster_url && state.selectedMovie && state.selectedMovie.poster_url) {
-        payload.poster_url = state.selectedMovie.poster_url;
-      }
+      const checked = new Set(
+        [...document.querySelectorAll("#smPreviewPane [data-sm-field]")]
+          .filter((el) => el.checked)
+          .map((el) => el.dataset.smField)
+      );
+      const payload = {
+        scraper_source: ctx.preview.scraper_source || "",
+        scraper_id: ctx.preview.scraper_id || "",
+      };
+      checked.forEach((k) => {
+        if (k in ctx.preview) payload[k] = ctx.preview[k];
+      });
       state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(payload) });
-      toast(`Applied match "${state.selectedMovie.title}"`);
+      toast(`Applied ${checked.size} selected field(s) to "${state.selectedMovie.title}"`);
     } else {
+      const payload = { ...ctx.preview };
+      delete payload.image_urls;
       if (keepExisting && !payload.image_url && state.selectedPerformer && state.selectedPerformer.image_url) {
         payload.image_url = state.selectedPerformer.image_url;
       }

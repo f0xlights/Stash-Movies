@@ -19,6 +19,10 @@ const state = {
   scrapersDir: "/config/scrapers",
   scraperTestResult: null,
   scraperTestQuery: "Heat",
+  logs: [],
+  tasks: [],
+  logLevel: "ALL",
+  scrapeCtx: null, // { kind: "movie"|"performer", id, candidates: [], preview: null }
   selectedMovie: null,
   selectedFileIdx: 0,
   detailTab: "details",
@@ -120,6 +124,13 @@ async function loadCurrentTab() {
     } else if (state.tab === "tags") {
       const data = await api(`/api/tags?search=${encodeURIComponent(state.search)}`);
       state.tags = data.items || [];
+    } else if (state.tab === "tasks") {
+      const [t, l] = await Promise.all([
+        api("/api/tasks"),
+        api(`/api/logs?level=${encodeURIComponent(state.logLevel)}`),
+      ]);
+      state.tasks = t.items || [];
+      state.logs = l.items || [];
     } else if (state.tab === "settings") {
       const [f, s] = await Promise.all([api("/api/folders"), api("/api/scrapers")]);
       state.folders = f.items || [];
@@ -258,7 +269,7 @@ function renderMovieDetailView() {
           </div>
         </div>
         <div class="row gap-sm">
-          <button id="scrapeMovieBtn" class="btn btn-primary">Re-Scrape</button>
+          <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
           ${!st.has_dvd9 ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
         </div>
       </div>
@@ -329,7 +340,7 @@ function renderMovieDetailView() {
                             ${portraitHtml(p)}
                             <div class="card-body">
                               <div class="card-title">${esc(p.name)}</div>
-                              <div class="muted small">${esc(p.role || "Cast")}</div>
+                              <div class="muted small">${esc(p.role || "Cast")}${p.age_at_movie ? ` · <strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
                             </div>
                           </button>
                         `).join("")}
@@ -436,7 +447,7 @@ function renderPerformerDetailView() {
             <div class="muted small">${esc(p.country || "")} ${p.born ? "· Born " + esc(p.born) : ""} · ${p.movie_count} movies</div>
           </div>
         </div>
-        <button id="scrapePerformerBtn" class="btn btn-primary">Scrape Performer</button>
+        <button id="scrapePerformerBtn" class="btn btn-primary">Scrape with…</button>
       </div>
 
       <div class="performer-layout">
@@ -529,6 +540,63 @@ function renderTagsView() {
     <div class="panel stack gap-md">
       <div class="row wrap gap-sm">
         ${state.tags.map((t) => `<button class="chip" data-filter-tag="${esc(t.name)}"># ${esc(t.name)} <span class="badge">${t.count}</span></button>`).join("")}
+      </div>
+    </div>`;
+}
+
+function renderTasksView() {
+  const levels = ["ALL", "INFO", "WARN", "ERROR"];
+  return `
+    <div class="stack gap-md">
+      <div class="panel stack gap-sm">
+        <div class="row wrap justify-between gap-sm">
+          <h2 style="margin:0;font-size:16px">Tasks</h2>
+          <div class="row gap-sm">
+            <button id="tasksRefreshBtn" class="btn btn-secondary">Refresh</button>
+            <button id="tasksScanBtn" class="btn btn-primary">Scan Library</button>
+          </div>
+        </div>
+        ${state.tasks.length ? `
+          <div class="stack gap-xs">
+            ${state.tasks.map((t) => `
+              <div class="list-item">
+                <div class="stack gap-xs">
+                  <div class="row gap-xs">
+                    <strong>#${t.id} ${esc(t.name)}</strong>
+                    <span class="${t.status === "error" ? "badge badge-high" : (t.status === "running" ? "badge badge-mp4" : "badge badge-dvd9")}">${esc(t.status)}</span>
+                  </div>
+                  <div class="muted small">${esc(t.detail || "")}</div>
+                </div>
+                <span class="mono muted small">${esc(t.started_at)}</span>
+              </div>`).join("")}
+          </div>
+        ` : `<div class="muted small">No tasks executed yet.</div>`}
+      </div>
+
+      <div class="panel stack gap-sm">
+        <div class="row wrap justify-between gap-sm">
+          <h2 style="margin:0;font-size:16px">Logs (${state.logs.length})</h2>
+          <div class="row wrap gap-xs">
+            ${levels.map((lv) => `<button data-log-level="${lv}" class="btn-pill ${state.logLevel === lv ? "active" : ""}">${lv}</button>`).join("")}
+            <button id="clearLogsBtn" class="btn btn-secondary">Clear Logs</button>
+          </div>
+        </div>
+        ${state.logs.length ? `
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Time</th><th>Level</th><th>Component</th><th>Message</th></tr></thead>
+              <tbody>
+                ${state.logs.map((e) => `
+                  <tr>
+                    <td class="mono muted small" style="white-space:nowrap">${esc(e.time)}</td>
+                    <td><span class="${e.level === "ERROR" ? "badge badge-high" : (e.level === "WARN" ? "badge badge-mp4" : "badge")}">${esc(e.level)}</span></td>
+                    <td class="mono small">${esc(e.component)}</td>
+                    <td class="mono small" style="word-break:break-word">${esc(e.message)}</td>
+                  </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        ` : `<div class="muted small">No log entries.</div>`}
       </div>
     </div>`;
 }
@@ -665,6 +733,7 @@ function render() {
   else if (state.tab === "wishlist") out.innerHTML = renderWishlistView();
   else if (state.tab === "performers") out.innerHTML = renderPerformersView();
   else if (state.tab === "tags") out.innerHTML = renderTagsView();
+  else if (state.tab === "tasks") out.innerHTML = renderTasksView();
   else if (state.tab === "settings") out.innerHTML = renderSettingsView();
   bindEvents();
 }
@@ -726,13 +795,7 @@ function bindEvents() {
     navigator.clipboard?.writeText(f.path).catch(() => {});
     toast(`Copied: ${f.path}`);
   };
-  const scrapeMovie = async () => {
-    try {
-      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/scrape`, { method: "POST", body: "{}" });
-      toast("Movie metadata updated from scraper");
-      render();
-    } catch (e) { toast(e.message); }
-  };
+  const scrapeMovie = () => openScrapeModal("movie", state.selectedMovie);
   const smBtn = document.getElementById("scrapeMovieBtn");
   if (smBtn) smBtn.onclick = scrapeMovie;
   const esmBtn = document.getElementById("editScrapeBtn");
@@ -781,13 +844,7 @@ function bindEvents() {
   const backP = document.getElementById("backPerformersBtn");
   if (backP) backP.onclick = () => { state.selectedPerformer = null; state.tab = "performers"; loadCurrentTab(); };
   document.querySelectorAll("[data-perf-tab]").forEach((b) => (b.onclick = () => { state.perfDetailTab = b.dataset.perfTab; render(); }));
-  const scrapePerf = async () => {
-    try {
-      state.selectedPerformer = await api(`/api/performers/${state.selectedPerformer.id}/scrape`, { method: "POST", body: "{}" });
-      toast("Performer updated from scraper");
-      render();
-    } catch (e) { toast(e.message); }
-  };
+  const scrapePerf = () => openScrapeModal("performer", state.selectedPerformer);
   const spBtn = document.getElementById("scrapePerformerBtn");
   if (spBtn) spBtn.onclick = scrapePerf;
   const espBtn = document.getElementById("editScrapePerformerBtn");
@@ -805,6 +862,15 @@ function bindEvents() {
       render();
     } catch (err) { toast(err.message); }
   };
+
+  // Tasks & Logs controls
+  document.querySelectorAll("[data-log-level]").forEach((b) => (b.onclick = () => { state.logLevel = b.dataset.logLevel; loadCurrentTab(); }));
+  const trBtn = document.getElementById("tasksRefreshBtn");
+  if (trBtn) trBtn.onclick = loadCurrentTab;
+  const tsBtn = document.getElementById("tasksScanBtn");
+  if (tsBtn) tsBtn.onclick = () => document.getElementById("scanBtn").click();
+  const clBtn = document.getElementById("clearLogsBtn");
+  if (clBtn) clBtn.onclick = async () => { await api("/api/logs", { method: "DELETE" }); toast("Logs cleared"); loadCurrentTab(); };
 
   // Tags filter
   document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
@@ -1072,6 +1138,139 @@ document.getElementById("confirmClearDbBtn").onclick = async () => {
   } catch (e) {
     toast(e.message);
   }
+};
+
+// ---------- Stash-Style Scrape With Preview Modal ----------
+async function openScrapeModal(kind, entity) {
+  if (!state.scrapers.length) {
+    try {
+      const s = await api("/api/scrapers");
+      state.scrapers = s.items || [];
+    } catch (e) {}
+  }
+  state.scrapeCtx = { kind, id: entity.id, candidates: [], preview: null };
+  document.getElementById("scrapeModalTitle").textContent = kind === "movie" ? `Scrape Movie: ${entity.title}` : `Scrape Performer: ${entity.name}`;
+  document.getElementById("smQueryInput").value = kind === "movie" ? entity.title : entity.name;
+  const sel = document.getElementById("smScraperSelect");
+  const enabled = state.scrapers.filter((s) => s.enabled);
+  sel.innerHTML = `<option value="ALL">All Enabled Scrapers</option>` + enabled.map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(s.type)})</option>`).join("");
+  document.getElementById("smCandidates").innerHTML = `<div class="muted small" style="padding:8px">Click <strong>Search</strong> to fetch candidates.</div>`;
+  document.getElementById("smPreviewPane").innerHTML = `<div class="muted small">Select a candidate on the left to preview full details before applying.</div>`;
+  document.getElementById("applyScrapeBtn").disabled = true;
+  document.getElementById("scrapeModal").classList.remove("hidden");
+  runScrapeSearch();
+}
+
+async function runScrapeSearch() {
+  const ctx = state.scrapeCtx;
+  if (!ctx) return;
+  const q = document.getElementById("smQueryInput").value.trim();
+  const scraper = document.getElementById("smScraperSelect").value;
+  const box = document.getElementById("smCandidates");
+  if (!q) return;
+  box.innerHTML = `<div class="muted small" style="padding:8px">Searching…</div>`;
+  try {
+    const endpoint = ctx.kind === "movie" ? "/api/scrapers/search" : "/api/scrapers/search-performers";
+    const data = await api(`${endpoint}?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}`);
+    ctx.candidates = data.items || [];
+    if (!ctx.candidates.length) {
+      box.innerHTML = `<div class="muted small" style="padding:8px">No matches found for "${esc(q)}". Try editing the query or picking another scraper.</div>`;
+      return;
+    }
+    box.innerHTML = ctx.candidates.map((c, i) => `
+      <button type="button" class="wl-card" data-sm-pick="${i}">
+        <div class="wl-thumb">${(c.poster_url || c.image_url) ? `<img src="${esc(c.poster_url || c.image_url)}" alt="" />` : esc((c.title || c.name || "?").slice(0, 2).toUpperCase())}</div>
+        <div style="min-width:0;flex:1">
+          <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.title || c.name)}</div>
+          <div class="muted small">${esc(c.year || c.born || "—")} ${c.studio || c.country ? "· " + esc(c.studio || c.country) : ""}</div>
+          <span class="badge" style="margin-top:4px">${esc(c.scraper_source || "")}</span>
+        </div>
+      </button>`).join("");
+    box.querySelectorAll("[data-sm-pick]").forEach((btn) => (btn.onclick = () => previewScrapeCandidate(Number(btn.dataset.smPick))));
+  } catch (e) {
+    box.innerHTML = `<div class="muted small" style="padding:8px;color:var(--danger-fg)">${esc(e.message)}</div>`;
+  }
+}
+
+async function previewScrapeCandidate(idx) {
+  const ctx = state.scrapeCtx;
+  if (!ctx) return;
+  const cand = ctx.candidates[idx];
+  document.querySelectorAll("[data-sm-pick]").forEach((el) => el.classList.toggle("selected", Number(el.dataset.smPick) === idx));
+  const pane = document.getElementById("smPreviewPane");
+  pane.innerHTML = `<div class="muted small">Loading full preview…</div>`;
+  document.getElementById("applyScrapeBtn").disabled = true;
+  try {
+    const res = ctx.kind === "movie"
+      ? await api("/api/scrapers/preview-movie", {
+          method: "POST",
+          body: JSON.stringify({
+            scraper_db_id: cand.scraper_db_id,
+            external_id: cand.scraper_id,
+            title: cand.title,
+            year: cand.year,
+          }),
+        })
+      : await api("/api/scrapers/preview-performer", {
+          method: "POST",
+          body: JSON.stringify({
+            scraper_db_id: cand.scraper_db_id,
+            external_id: cand.scraper_id,
+            name: cand.name,
+          }),
+        });
+    ctx.preview = res;
+    document.getElementById("applyScrapeBtn").disabled = false;
+    if (ctx.kind === "movie") {
+      pane.innerHTML = `
+        <div class="row wrap gap-md" style="align-items:flex-start">
+          <div class="wl-thumb" style="width:110px;height:165px">${res.poster_url ? `<img src="${esc(res.poster_url)}" alt="" />` : "No Poster"}</div>
+          <div class="stack gap-xs flex-1" style="min-width:180px">
+            <strong style="font-size:16px">${esc(res.title)} ${res.year ? "(" + res.year + ")" : ""}</strong>
+            <div class="muted small">${esc(res.studio || "—")} ${res.director ? "· " + esc(res.director) : ""} ${res.runtime ? "· " + res.runtime + " min" : ""}</div>
+            <div class="badge" style="align-self:flex-start">${esc(res.scraper_source || "")} · ${esc(res.scraper_id || "")}</div>
+            <p class="small" style="margin:6px 0">${esc(res.summary || "No description.")}</p>
+            <div class="row wrap gap-xs">${(res.tags || []).slice(0, 10).map((t) => `<span class="badge">${esc(t)}</span>`).join("")}</div>
+            <div class="muted small" style="margin-top:4px">Cast (${(res.performers || []).length}): ${esc((res.performers || []).slice(0, 8).map((p) => p.name).join(", "))}</div>
+          </div>
+        </div>`;
+    } else {
+      pane.innerHTML = `
+        <div class="row wrap gap-md" style="align-items:flex-start">
+          <div class="wl-thumb" style="width:110px;height:146px">${res.image_url ? `<img src="${esc(res.image_url)}" alt="" />` : "No Image"}</div>
+          <div class="stack gap-xs flex-1" style="min-width:180px">
+            <strong style="font-size:16px">${esc(res.name)}</strong>
+            <div class="muted small">${esc(res.born || "Unknown birth date")} · ${esc(res.country || "—")} ${res.height ? "· " + esc(res.height) : ""}</div>
+            <div class="badge" style="align-self:flex-start">${esc(res.scraper_source || "")} · ${esc(res.scraper_id || "")}</div>
+            ${res.aliases ? `<div class="muted small">Aliases: ${esc(res.aliases)}</div>` : ""}
+            <p class="small" style="margin:6px 0">${esc(res.bio || "No biography.")}</p>
+          </div>
+        </div>`;
+    }
+  } catch (e) {
+    pane.innerHTML = `<div class="muted small" style="color:var(--danger-fg)">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("closeScrapeModal").onclick = () => document.getElementById("scrapeModal").classList.add("hidden");
+document.getElementById("cancelScrapeModal").onclick = () => document.getElementById("scrapeModal").classList.add("hidden");
+document.getElementById("smSearchBtn").onclick = runScrapeSearch;
+document.getElementById("smScraperSelect").onchange = runScrapeSearch;
+document.getElementById("smQueryInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); runScrapeSearch(); } };
+document.getElementById("applyScrapeBtn").onclick = async () => {
+  const ctx = state.scrapeCtx;
+  if (!ctx || !ctx.preview) return;
+  try {
+    if (ctx.kind === "movie") {
+      state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(ctx.preview) });
+      toast(`Applied match "${state.selectedMovie.title}"`);
+    } else {
+      state.selectedPerformer = await api(`/api/performers/${ctx.id}`, { method: "PATCH", body: JSON.stringify(ctx.preview) });
+      toast(`Applied match "${state.selectedPerformer.name}"`);
+    }
+    document.getElementById("scrapeModal").classList.add("hidden");
+    render();
+  } catch (e) { toast(e.message); }
 };
 
 // Initial load

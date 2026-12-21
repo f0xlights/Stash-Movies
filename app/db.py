@@ -282,7 +282,7 @@ class Database:
 
         perf_rows = conn.execute(
             """
-            SELECT p.id, p.name, p.image_url, p.image_path, mp.role
+            SELECT p.id, p.name, p.born, p.image_url, p.image_path, mp.role
             FROM movie_performers mp
             JOIN performers p ON p.id = mp.performer_id
             WHERE mp.movie_id = ?
@@ -290,15 +290,25 @@ class Database:
             """,
             (row["id"],),
         ).fetchall()
-        performers = [
-            {
-                "id": p["id"],
-                "name": p["name"],
-                "role": p["role"] or "",
-                "image_url": self._asset_url("performers", p["image_path"], p["image_url"]),
-            }
-            for p in perf_rows
-        ]
+        movie_year = row["year"]
+        performers = []
+        for p in perf_rows:
+            born_str = (p["born"] or "").strip()
+            age_at_movie = None
+            if movie_year and len(born_str) >= 4 and born_str[:4].isdigit():
+                calc = int(movie_year) - int(born_str[:4])
+                if 10 <= calc <= 110:
+                    age_at_movie = calc
+            performers.append(
+                {
+                    "id": p["id"],
+                    "name": p["name"],
+                    "born": born_str,
+                    "age_at_movie": age_at_movie,
+                    "role": p["role"] or "",
+                    "image_url": self._asset_url("performers", p["image_path"], p["image_url"]),
+                }
+            )
 
         has_dvd9 = any(f["disc_type"] == "DVD9" for f in files)
         has_dvd5 = any(f["disc_type"] == "DVD5" for f in files)
@@ -477,23 +487,31 @@ class Database:
                         continue
                     prole = p.get("role", "") if isinstance(p, dict) else ""
                     pimg = p.get("image_url", "") if isinstance(p, dict) else ""
+                    pborn = str(p.get("born", "")) if isinstance(p, dict) else ""
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
-                    prow = conn.execute("SELECT id, image_url FROM performers WHERE name = ?", (pname,)).fetchone()
+                    prow = conn.execute("SELECT id, image_url, born FROM performers WHERE name = ?", (pname,)).fetchone()
                     if prow:
                         perf_id = prow["id"]
+                        updates = []
+                        params: list[Any] = []
                         if pimg and not prow["image_url"]:
-                            conn.execute(
-                                "UPDATE performers SET image_url=?, scraper_source=?, scraper_id=?, updated_at=? WHERE id=?",
-                                (pimg, psrc, pid_ext, now, perf_id),
-                            )
+                            updates.append("image_url=?")
+                            params.append(pimg)
+                        if pborn and not prow["born"]:
+                            updates.append("born=?")
+                            params.append(pborn)
+                        if updates:
+                            updates.extend(["scraper_source=?", "scraper_id=?", "updated_at=?"])
+                            params.extend([psrc, pid_ext, now, perf_id])
+                            conn.execute(f"UPDATE performers SET {', '.join(updates)} WHERE id=?", params)
                     else:
                         cur = conn.execute(
                             """
-                            INSERT INTO performers (name, image_url, scraper_source, scraper_id, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?)
+                            INSERT INTO performers (name, born, image_url, scraper_source, scraper_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (pname, pimg, psrc, pid_ext, now, now),
+                            (pname, pborn, pimg, psrc, pid_ext, now, now),
                         )
                         perf_id = cur.lastrowid
                     conn.execute(

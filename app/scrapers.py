@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database
+from .logger import log
 
 try:
     import yaml  # type: ignore
@@ -67,25 +68,148 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
         target = scraper_name.lower()
         scrapers = [
             s for s in scrapers
-            if target in s["name"].lower() or target == s["type"].lower()
+            if str(s["id"]) == target or target in s["name"].lower() or target == s["type"].lower()
         ]
 
     results: list[dict[str, Any]] = []
     for s in scrapers:
         try:
+            batch: list[dict[str, Any]] = []
             if s["name"].startswith("TheMovieDB"):
-                results.extend(_tmdb_search_movie(query, s["api_key"]))
+                batch = _tmdb_search_movie(query, s["api_key"])
             elif s["name"].startswith("OMDb"):
-                results.extend(_omdb_search_movie(query, s["api_key"]))
+                batch = _omdb_search_movie(query, s["api_key"])
             elif s["type"] == "Stash-Box":
-                results.extend(_stashbox_search_movie(query, s["source"], s["api_key"], s["name"]))
+                batch = _stashbox_search_movie(query, s["source"], s["api_key"], s["name"])
             elif s["type"] == "JSON API":
-                results.extend(_json_api_search(query, s["source"], s["api_key"], s["name"]))
+                batch = _json_api_search(query, s["source"], s["api_key"], s["name"])
             elif s["type"] == "YAML":
-                results.extend(_yaml_scraper_exec(s["source"], "search", query))
-        except Exception:
+                batch = _yaml_scraper_exec(s["source"], "search", query)
+            for item in batch:
+                item.setdefault("scraper_db_id", s["id"])
+                results.append(item)
+        except Exception as exc:
+            log("WARN", "scraper", f"Search failed on {s['name']}: {exc}")
             continue
     return results[:30]
+
+
+def search_performers(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
+    query = query.strip()
+    if not query:
+        return []
+    scrapers = [s for s in db.list_scrapers() if s["enabled"]]
+    if scraper_name and scraper_name.upper() != "ALL":
+        target = scraper_name.lower()
+        scrapers = [s for s in scrapers if str(s["id"]) == target or target in s["name"].lower() or target == s["type"].lower()]
+
+    results: list[dict[str, Any]] = []
+    for s in scrapers:
+        try:
+            if s["name"].startswith("TheMovieDB") and s["api_key"]:
+                data = _http_get_json(
+                    f"https://api.themoviedb.org/3/search/person?api_key={urllib.parse.quote(s['api_key'])}&query={urllib.parse.quote(query)}"
+                )
+                for r in (data.get("results") or [])[:10]:
+                    results.append(
+                        {
+                            "name": r.get("name", ""),
+                            "country": "",
+                            "born": "",
+                            "image_url": f"https://image.tmdb.org/t/p/w300{r['profile_path']}" if r.get("profile_path") else "",
+                            "scraper_db_id": s["id"],
+                            "scraper_source": "TMDB",
+                            "scraper_id": str(r.get("id", "")),
+                        }
+                    )
+            elif s["type"] == "Stash-Box":
+                gql = """
+                query SearchPerf($term: String!, $limit: Int!) {
+                  searchPerformer(term: $term, limit: $limit) {
+                    id name birth_date country height gender aliases images { url }
+                  }
+                }
+                """
+                data = _stashbox_query(s["source"], s["api_key"], gql, {"term": query, "limit": 10})
+                for p in (data.get("searchPerformer") or []):
+                    results.append(
+                        {
+                            "name": p.get("name") or "",
+                            "country": p.get("country") or "",
+                            "born": p.get("birth_date") or "",
+                            "height": f"{p['height']} cm" if p.get("height") else "",
+                            "gender": p.get("gender") or "",
+                            "aliases": ", ".join(p["aliases"][:4]) if isinstance(p.get("aliases"), list) else str(p.get("aliases") or ""),
+                            "image_url": (p.get("images") or [{}])[0].get("url", ""),
+                            "scraper_db_id": s["id"],
+                            "scraper_source": s["name"],
+                            "scraper_id": str(p.get("id", "")),
+                        }
+                    )
+        except Exception as exc:
+            log("WARN", "scraper", f"Performer search failed on {s['name']}: {exc}")
+            continue
+    return results[:25]
+
+
+def fetch_movie_preview(
+    db: Database,
+    scraper_db_id: int | None,
+    external_id: str,
+    title: str,
+    year: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Fetch full movie details for user preview before saving."""
+    s = db.get_scraper(int(scraper_db_id)) if scraper_db_id else None
+    if not s:
+        return fetch_movie_details(db, title, year)
+    try:
+        if s["name"].startswith("TheMovieDB") and s["api_key"] and external_id.isdigit():
+            return _tmdb_fetch_movie_by_id(int(external_id), s["api_key"], title, year), ""
+        if s["name"].startswith("OMDb") and s["api_key"]:
+            return _omdb_fetch_movie(title, year, s["api_key"]), ""
+        if s["type"] == "Stash-Box" and external_id:
+            return _stashbox_fetch_scene_by_id(external_id, title, s["source"], s["api_key"], s["name"]), ""
+        if s["type"] == "JSON API":
+            return _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"]), ""
+        return fetch_movie_details(db, title, year, s["id"])
+    except Exception as exc:
+        log("ERROR", "scraper", f"Preview failed on {s['name']} ({external_id}): {exc}")
+        return None, str(exc)
+
+
+def fetch_performer_preview(
+    db: Database,
+    scraper_db_id: int | None,
+    external_id: str,
+    name: str,
+) -> tuple[dict[str, Any] | None, str]:
+    s = db.get_scraper(int(scraper_db_id)) if scraper_db_id else None
+    if not s:
+        return fetch_performer_details(db, name)
+    try:
+        if s["name"].startswith("TheMovieDB") and s["api_key"]:
+            pid = external_id.replace("person/", "").strip()
+            if pid.isdigit():
+                detail = _http_get_json(f"https://api.themoviedb.org/3/person/{pid}?api_key={urllib.parse.quote(s['api_key'])}")
+                gender_map = {1: "Female", 2: "Male", 3: "Non-binary"}
+                return {
+                    "name": detail.get("name") or name,
+                    "born": detail.get("birthday") or "",
+                    "country": detail.get("place_of_birth") or "",
+                    "gender": gender_map.get(detail.get("gender"), ""),
+                    "aliases": ", ".join((detail.get("also_known_as") or [])[:4]),
+                    "bio": detail.get("biography") or "",
+                    "image_url": f"https://image.tmdb.org/t/p/w500{detail['profile_path']}" if detail.get("profile_path") else "",
+                    "scraper_source": "TMDB",
+                    "scraper_id": f"person/{pid}",
+                }, ""
+        if s["type"] == "Stash-Box":
+            return _stashbox_fetch_performer(name, s["source"], s["api_key"], s["name"]), ""
+        return fetch_performer_details(db, name, s["id"])
+    except Exception as exc:
+        log("ERROR", "scraper", f"Performer preview failed on {s['name']}: {exc}")
+        return None, str(exc)
 
 
 def fetch_movie_details(
@@ -256,6 +380,10 @@ def _tmdb_fetch_movie(title: str, year: int | None, api_key: str) -> dict[str, A
     if not results:
         return None
     mid = results[0]["id"]
+    return _tmdb_fetch_movie_by_id(mid, api_key, title, year)
+
+
+def _tmdb_fetch_movie_by_id(mid: int, api_key: str, fallback_title: str = "", fallback_year: int | None = None) -> dict[str, Any]:
     detail = _http_get_json(
         f"https://api.themoviedb.org/3/movie/{mid}?api_key={urllib.parse.quote(api_key)}&append_to_response=credits"
     )
@@ -265,8 +393,8 @@ def _tmdb_fetch_movie(title: str, year: int | None, api_key: str) -> dict[str, A
     companies = detail.get("production_companies") or []
     yr = (detail.get("release_date") or "")[:4]
     return {
-        "title": detail.get("title") or title,
-        "year": int(yr) if yr.isdigit() else year,
+        "title": detail.get("title") or fallback_title,
+        "year": int(yr) if yr.isdigit() else fallback_year,
         "studio": companies[0]["name"] if companies else "",
         "director": ", ".join(directors[:2]),
         "runtime": int(detail.get("runtime") or 0),
@@ -438,6 +566,10 @@ def _stashbox_fetch_movie(query: str, fallback_title: str, endpoint: str, api_ke
     if not hits:
         return None
     scene_id = hits[0]["scraper_id"]
+    return _stashbox_fetch_scene_by_id(scene_id, fallback_title, endpoint, api_key, source_label)
+
+
+def _stashbox_fetch_scene_by_id(scene_id: str, fallback_title: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
     gql_detail = """
     query FindScene($id: ID!) {
       findScene(id: $id) {
@@ -455,6 +587,7 @@ def _stashbox_fetch_movie(query: str, fallback_title: str, endpoint: str, api_ke
           performer {
             id
             name
+            birth_date
             images { url }
           }
         }
@@ -485,6 +618,7 @@ def _stashbox_fetch_movie(query: str, fallback_title: str, endpoint: str, api_ke
             {
                 "name": (pa.get("performer") or {}).get("name", ""),
                 "role": pa.get("as") or "",
+                "born": str((pa.get("performer") or {}).get("birth_date") or ""),
                 "image_url": ((pa.get("performer") or {}).get("images") or [{}])[0].get("url", ""),
                 "scraper_source": source_label,
                 "scraper_id": str((pa.get("performer") or {}).get("id", "")),

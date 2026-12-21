@@ -41,6 +41,7 @@
         <button data-tab="wishlist" class="tab-btn">Wishlist</button>
         <button data-tab="performers" class="tab-btn">Performers</button>
         <button data-tab="tags" class="tab-btn">Tags</button>
+        <button data-tab="tasks" class="tab-btn">Tasks &amp; Logs</button>
         <button data-tab="settings" class="tab-btn">Scraper &amp; Scan</button>
       </nav>
     </div>
@@ -155,6 +156,43 @@
           </select>
           <button id="fbSelectBtn" type="button" class="btn btn-primary">Add This Folder</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Stash-Style Scrape With Preview Modal (Movies & Performers) -->
+  <div id="scrapeModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:920px">
+      <div class="modal-head">
+        <div>
+          <h3 id="scrapeModalTitle">Scrape with…</h3>
+          <p class="muted small">Choose a scraper, preview the matched metadata, then click <strong>Apply Match</strong>.</p>
+        </div>
+        <button id="closeScrapeModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="row gap-sm wrap">
+        <div class="search-wrap flex-1">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input id="smQueryInput" type="text" placeholder="Search title or performer..." />
+        </div>
+        <select id="smScraperSelect" class="select"></select>
+        <button id="smSearchBtn" type="button" class="btn btn-primary">Search</button>
+      </div>
+
+      <div class="grid-2" style="grid-template-columns:minmax(220px,310px) minmax(0,1fr);align-items:start">
+        <div id="smCandidates" class="stack gap-xs" style="max-height:420px;overflow-y:auto"></div>
+        <div id="smPreviewPane" class="panel" style="min-height:220px">
+          <div class="muted small">Select a candidate on the left to preview full details before applying.</div>
+        </div>
+      </div>
+
+      <div class="row justify-end gap-sm pt-md divider-top">
+        <button type="button" id="cancelScrapeModal" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="applyScrapeBtn" class="btn btn-primary" disabled>Apply Match</button>
       </div>
     </div>
   </div>

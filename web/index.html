@@ -190,9 +190,15 @@
         </div>
       </div>
 
-      <div class="row justify-end gap-sm pt-md divider-top">
-        <button type="button" id="cancelScrapeModal" class="btn btn-secondary">Cancel</button>
-        <button type="button" id="applyScrapeBtn" class="btn btn-primary" disabled>Apply Match</button>
+      <div class="row wrap justify-between gap-sm pt-md divider-top">
+        <label class="row gap-xs small muted" style="cursor:pointer" id="keepPosterWrap">
+          <input id="keepExistingPosterChk" type="checkbox" checked />
+          <span>Keep existing poster/image if match has none</span>
+        </label>
+        <div class="row gap-sm">
+          <button type="button" id="cancelScrapeModal" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="applyScrapeBtn" class="btn btn-primary" disabled>Apply Match</button>
+        </div>
       </div>
     </div>
   </div>

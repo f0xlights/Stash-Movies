@@ -1533,17 +1533,40 @@ async function previewScrapeCandidate(idx) {
           </div>
         </div>`;
     } else {
+      const imgs = (res.image_urls && res.image_urls.length) ? res.image_urls : (res.image_url ? [res.image_url] : []);
+      if (!res.image_url && imgs.length) res.image_url = imgs[0];
       pane.innerHTML = `
-        <div class="row wrap gap-md" style="align-items:flex-start">
-          <div class="wl-thumb" style="width:110px;height:146px">${res.image_url ? `<img src="${esc(res.image_url)}" alt="" />` : "No Image"}</div>
-          <div class="stack gap-xs flex-1" style="min-width:180px">
-            <strong style="font-size:16px">${esc(res.name)}</strong>
-            <div class="muted small">${esc(res.born || "Unknown birth date")} · ${esc(res.country || "—")} ${res.height ? "· " + esc(res.height) : ""}</div>
-            <div class="badge" style="align-self:flex-start">${esc(res.scraper_source || "")} · ${esc(res.scraper_id || "")}</div>
-            ${res.aliases ? `<div class="muted small">Aliases: ${esc(res.aliases)}</div>` : ""}
-            <p class="small" style="margin:6px 0">${esc(res.bio || "No biography.")}</p>
+        <div class="stack gap-md">
+          <div class="row wrap gap-md" style="align-items:flex-start">
+            <div class="wl-thumb" style="width:120px;height:160px"><img id="smPerfSelectedImg" src="${esc(res.image_url || "")}" alt="" /></div>
+            <div class="stack gap-xs flex-1" style="min-width:180px">
+              <strong style="font-size:16px">${esc(res.name)}</strong>
+              <div class="muted small">${esc(res.born || "Unknown birth date")} · ${esc(res.country || "—")} ${res.height ? "· " + esc(res.height) : ""}</div>
+              <div class="badge" style="align-self:flex-start">${esc(res.scraper_source || "")} · ${esc(res.scraper_id || "")}</div>
+              ${res.aliases ? `<div class="muted small">Aliases: ${esc(res.aliases)}</div>` : ""}
+              <p class="small" style="margin:6px 0">${esc(res.bio || "No biography.")}</p>
+            </div>
           </div>
+          ${imgs.length > 1 ? `
+            <div class="stack gap-xs divider-top pt-md">
+              <strong class="small">Choose Performer Image (${imgs.length} available)</strong>
+              <div class="row wrap gap-sm">
+                ${imgs.map((u, i) => `
+                  <button type="button" data-pick-perf-img="${i}" style="padding:0;border-radius:8px;overflow:hidden;border:2px solid ${u === res.image_url ? "var(--primary)" : "var(--border)"};cursor:pointer;background:var(--bg);width:76px;height:102px">
+                    <img src="${esc(u)}" alt="" style="width:100%;height:100%;object-fit:cover;display:block" />
+                  </button>`).join("")}
+              </div>
+            </div>` : ""}
         </div>`;
+      pane.querySelectorAll("[data-pick-perf-img]").forEach((btn) => (btn.onclick = () => {
+        const picked = imgs[Number(btn.dataset.pickPerfImg)];
+        ctx.preview.image_url = picked;
+        const mainImg = document.getElementById("smPerfSelectedImg");
+        if (mainImg) mainImg.src = picked;
+        pane.querySelectorAll("[data-pick-perf-img]").forEach((el) => {
+          el.style.borderColor = Number(el.dataset.pickPerfImg) === Number(btn.dataset.pickPerfImg) ? "var(--primary)" : "var(--border)";
+        });
+      }));
     }
   } catch (e) {
     pane.innerHTML = `<div class="muted small" style="color:var(--danger-fg)">${esc(e.message)}</div>`;
@@ -1558,12 +1581,21 @@ document.getElementById("smQueryInput").onkeydown = (e) => { if (e.key === "Ente
 document.getElementById("applyScrapeBtn").onclick = async () => {
   const ctx = state.scrapeCtx;
   if (!ctx || !ctx.preview) return;
+  const keepExisting = document.getElementById("keepExistingPosterChk").checked;
+  const payload = { ...ctx.preview };
+  delete payload.image_urls;
   try {
     if (ctx.kind === "movie") {
-      state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(ctx.preview) });
+      if (keepExisting && !payload.poster_url && state.selectedMovie && state.selectedMovie.poster_url) {
+        payload.poster_url = state.selectedMovie.poster_url;
+      }
+      state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(payload) });
       toast(`Applied match "${state.selectedMovie.title}"`);
     } else {
-      state.selectedPerformer = await api(`/api/performers/${ctx.id}`, { method: "PATCH", body: JSON.stringify(ctx.preview) });
+      if (keepExisting && !payload.image_url && state.selectedPerformer && state.selectedPerformer.image_url) {
+        payload.image_url = state.selectedPerformer.image_url;
+      }
+      state.selectedPerformer = await api(`/api/performers/${ctx.id}`, { method: "PATCH", body: JSON.stringify(payload) });
       toast(`Applied match "${state.selectedPerformer.name}"`);
     }
     document.getElementById("scrapeModal").classList.add("hidden");

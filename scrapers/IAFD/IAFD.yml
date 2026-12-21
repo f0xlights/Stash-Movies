@@ -1,0 +1,38 @@
+name: IAFD
+sceneByURL:
+  - action: scrapeXPath
+    url:
+      - iafd.com/title.rme/
+    scraper: movieScraper
+groupByURL:
+  - action: scrapeXPath
+    url:
+      - iafd.com/title.rme/
+    scraper: movieScraper
+performerByURL:
+  - action: scrapeXPath
+    url:
+      - iafd.com/person.rme/
+    scraper: performerScraper
+exec:
+  - python3
+  - iafd_scraper.py
+xPathScrapers:
+  movieScraper:
+    group:
+      Name: //h1[1]
+      Duration: //p[contains(@class,"bioheading") and normalize-space(.)="Minutes"]/following-sibling::p[@class="biodata"][1]
+      Director: //p[contains(@class,"bioheading") and normalize-space(.)="Director"]/following-sibling::p[@class="biodata"][1]//a
+      Studio:
+        Name: //p[contains(@class,"bioheading") and normalize-space(.)="Studio"]/following-sibling::p[@class="biodata"][1]//a
+      Synopsis: //div[@id="commentsection"]//li
+      Performers:
+        Name: //div[contains(@class,"castbox")]//a/text()
+  performerScraper:
+    performer:
+      Name: //h1[1]
+      Birthdate: //p[contains(@class,"bioheading") and normalize-space(.)="Birthday"]/following-sibling::p[@class="biodata"][1]
+      Birthplace: //p[contains(@class,"bioheading") and normalize-space(.)="Birthplace"]/following-sibling::p[@class="biodata"][1]
+      Gender: //p[contains(@class,"bioheading") and normalize-space(.)="Gender"]/following-sibling::p[@class="biodata"][1]
+      Height: //p[contains(@class,"bioheading") and normalize-space(.)="Height"]/following-sibling::p[@class="biodata"][1]
+      Image: //img[contains(@src,"/graphics/headshots/")]/@src

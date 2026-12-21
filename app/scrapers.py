@@ -187,6 +187,10 @@ def fetch_movie_preview(
         if s["type"] == "JSON API":
             return _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"]), ""
         if s["type"] == "YAML" and external_id.startswith("http"):
+            # Try exec-based YAML plugin first (e.g. bundled IAFD), then XPath scraper
+            exec_items = _yaml_exec_only(s["source"], "movie_by_url", external_id)
+            if exec_items:
+                return exec_items[0], ""
             return fetch_scene_by_url_yaml(s["source"], external_id, title), ""
         return fetch_movie_details(db, title, year, s["id"])
     except Exception as exc:
@@ -208,6 +212,15 @@ def fetch_performer_preview(
             pid = external_id.replace("person/", "").strip()
             if pid.isdigit():
                 detail = _http_get_json(f"https://api.themoviedb.org/3/person/{pid}?api_key={urllib.parse.quote(s['api_key'])}")
+                imgs_data = _http_get_json(f"https://api.themoviedb.org/3/person/{pid}/images?api_key={urllib.parse.quote(s['api_key'])}")
+                img_urls = [
+                    f"https://image.tmdb.org/t/p/w500{p['file_path']}"
+                    for p in (imgs_data.get("profiles") or [])[:12]
+                    if p.get("file_path")
+                ]
+                main_img = f"https://image.tmdb.org/t/p/w500{detail['profile_path']}" if detail.get("profile_path") else (img_urls[0] if img_urls else "")
+                if main_img and main_img not in img_urls:
+                    img_urls.insert(0, main_img)
                 gender_map = {1: "Female", 2: "Male", 3: "Non-binary"}
                 return {
                     "name": detail.get("name") or name,
@@ -216,12 +229,17 @@ def fetch_performer_preview(
                     "gender": gender_map.get(detail.get("gender"), ""),
                     "aliases": ", ".join((detail.get("also_known_as") or [])[:4]),
                     "bio": detail.get("biography") or "",
-                    "image_url": f"https://image.tmdb.org/t/p/w500{detail['profile_path']}" if detail.get("profile_path") else "",
+                    "image_url": main_img,
+                    "image_urls": img_urls,
                     "scraper_source": "TMDB",
                     "scraper_id": f"person/{pid}",
                 }, ""
         if s["type"] == "Stash-Box":
             return _stashbox_fetch_performer(name, s["source"], s["api_key"], s["name"]), ""
+        if s["type"] == "YAML" and external_id.startswith("http"):
+            exec_items = _yaml_exec_only(s["source"], "performer_by_url", external_id)
+            if exec_items:
+                return exec_items[0], ""
         return fetch_performer_details(db, name, s["id"])
     except Exception as exc:
         log("ERROR", "scraper", f"Performer preview failed on {s['name']}: {exc}")
@@ -666,6 +684,7 @@ def _stashbox_fetch_performer(name: str, endpoint: str, api_key: str, source_lab
     else:
         aliases_str = str(aliases or "")
     height = f"{p['height']} cm" if p.get("height") else ""
+    img_urls = [im["url"] for im in (p.get("images") or []) if im.get("url")]
     return {
         "name": p.get("name") or name,
         "born": str(p.get("birth_date") or ""),
@@ -673,7 +692,8 @@ def _stashbox_fetch_performer(name: str, endpoint: str, api_key: str, source_lab
         "height": height,
         "gender": str(p.get("gender") or ""),
         "aliases": aliases_str,
-        "image_url": (p.get("images") or [{}])[0].get("url", ""),
+        "image_url": img_urls[0] if img_urls else "",
+        "image_urls": img_urls,
         "scraper_source": source_label,
         "scraper_id": str(p.get("id", "")),
     }
@@ -763,20 +783,31 @@ def _json_api_fetch_movie(title: str, year: int | None, url_template: str, api_k
 
 
 # ---------- Stash-compatible YAML scraper ----------
+def _yaml_exec_only(path_str: str, mode: str, query: str) -> list[dict[str, Any]]:
+    p = Path(path_str)
+    if not p.exists() or yaml is None:
+        return []
+    spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    cmd = spec.get("exec")
+    if isinstance(cmd, list) and cmd:
+        payload = json.dumps({"mode": mode, "query": query})
+        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=25, cwd=str(p.parent))
+        if proc.returncode == 0 and proc.stdout.strip():
+            parsed = json.loads(proc.stdout)
+            return parsed if isinstance(parsed, list) else [parsed]
+        if proc.stderr.strip():
+            raise RuntimeError(proc.stderr.strip()[:260])
+    return []
+
+
 def _yaml_scraper_exec(path_str: str, mode: str, query: str) -> list[dict[str, Any]]:
     p = Path(path_str)
     if not p.exists() or yaml is None:
         return []
     spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     # 1. Script-based YAML scraper (`exec: [...]`)
-    cmd = spec.get("exec")
-    if isinstance(cmd, list) and cmd:
-        payload = json.dumps({"mode": mode, "query": query})
-        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=20, cwd=str(p.parent))
-        if proc.returncode == 0 and proc.stdout.strip():
-            parsed = json.loads(proc.stdout)
-            return parsed if isinstance(parsed, list) else [parsed]
-        return []
+    if isinstance(spec.get("exec"), list) and spec["exec"]:
+        return _yaml_exec_only(path_str, mode, query)
     # 2. Stash CommunityScrapers XPath YAML scraper (`scrapeXPath`)
     if mode in ("search", "movie"):
         hits = search_scenes_yaml(path_str, query)

@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY web ./web
+COPY scrapers ./scrapers
 
 RUN mkdir -p /config/posters /config/performers /config/scrapers /media
 

@@ -178,18 +178,66 @@ class Database:
             # Pre-seed StashApp CommunityScrapers repository if none exist
             repo_count = conn.execute("SELECT COUNT(*) FROM scraper_repos").fetchone()[0]
             if repo_count == 0:
-                conn.execute(
+                conn.executemany(
                     """
                     INSERT INTO scraper_repos (name, url, owner, repo, branch, subpath, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
+                    [
+                        (
+                            "StashApp CommunityScrapers",
+                            "https://github.com/stashapp/CommunityScrapers/tree/master/scrapers",
+                            "stashapp",
+                            "CommunityScrapers",
+                            "master",
+                            "scrapers",
+                            now,
+                        ),
+                        (
+                            "f0xlights Stash-Movies Scrapers (IAFD)",
+                            "https://github.com/f0xlights/Stash-Movies/tree/main/scrapers",
+                            "f0xlights",
+                            "Stash-Movies",
+                            "main",
+                            "scrapers",
+                            now,
+                        ),
+                    ],
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO scraper_repos (name, url, owner, repo, branch, subpath, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
-                        "StashApp CommunityScrapers",
-                        "https://github.com/stashapp/CommunityScrapers/tree/master/scrapers",
-                        "stashapp",
-                        "CommunityScrapers",
-                        "master",
+                        "f0xlights Stash-Movies Scrapers (IAFD)",
+                        "https://github.com/f0xlights/Stash-Movies/tree/main/scrapers",
+                        "f0xlights",
+                        "Stash-Movies",
+                        "main",
                         "scrapers",
+                        now,
+                    ),
+                )
+            # Ensure bundled IAFD scraper is registered for existing & new DBs
+            iafd_yml = Path(__file__).resolve().parent.parent / "scrapers" / "IAFD" / "IAFD.yml"
+            if iafd_yml.exists():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO scrapers (name, type, source, api_key, enabled, scope, priority, detail, builtin, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "IAFD",
+                        "YAML",
+                        str(iafd_yml),
+                        "",
+                        1,
+                        "both",
+                        3,
+                        "Bundled Stash-compatible IAFD scraper (movie details, cast, headshots, birthdays)",
+                        1,
                         now,
                     ),
                 )

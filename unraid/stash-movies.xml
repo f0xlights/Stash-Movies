@@ -14,6 +14,4 @@
   <Config Name="WebUI Port" Target="9998" Default="9998" Mode="tcp" Description="HTTP port for the StashMovies Lite web UI." Type="Port" Display="always" Required="true" Mask="false">9998</Config>
   <Config Name="Config Path" Target="/config" Default="/mnt/user/appdata/stash-movies" Mode="rw" Description="SQLite database, cached posters/performer images, and /config/scrapers YAML directory." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/stash-movies</Config>
   <Config Name="Media Root" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Root media folder. Choose which subfolders to scan inside Scraper &amp; Scan settings." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
-  <Config Name="TMDB API Key (Optional)" Target="TMDB_API_KEY" Default="" Mode="" Description="Optional default TheMovieDB API key. Can also be set in the UI." Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
-  <Config Name="OMDb API Key (Optional)" Target="OMDB_API_KEY" Default="" Mode="" Description="Optional default OMDb API key. Can also be set in the UI." Type="Variable" Display="advanced" Required="false" Mask="true"></Config>
 </Container>

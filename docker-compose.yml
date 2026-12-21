@@ -10,9 +10,6 @@ services:
       - PORT=9998
       - CONFIG_DIR=/config
       - MEDIA_DIR=/media
-      # Optional defaults (can also be configured in the web UI):
-      # - TMDB_API_KEY=your_key_here
-      # - OMDB_API_KEY=your_key_here
     volumes:
       - ./config:/config
       - /mnt/user/media:/media:ro

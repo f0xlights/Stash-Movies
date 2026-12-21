@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -165,10 +164,10 @@ class Database:
                             "TheMovieDB (TMDB)",
                             "Built-in",
                             "https://api.themoviedb.org/3",
-                            os.environ.get("TMDB_API_KEY", ""),
+                            "",
                             1,
                             1,
-                            "Posters, cast portraits, director, synopsis, genres/tags (set TMDB API key)",
+                            "Posters, cast portraits, director, synopsis, genres/tags",
                             1,
                             now,
                         ),
@@ -176,10 +175,10 @@ class Database:
                             "OMDb / IMDb ID",
                             "Built-in",
                             "https://www.omdbapi.com",
-                            os.environ.get("OMDB_API_KEY", ""),
+                            "",
                             1,
                             2,
-                            "Ratings, runtime, fallback release info (set OMDb API key)",
+                            "Ratings, runtime, fallback release info",
                             1,
                             now,
                         ),

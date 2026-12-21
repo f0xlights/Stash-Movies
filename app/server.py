@@ -1,0 +1,422 @@
+"""HTTP server & REST API for StashMovies Lite."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .db import Database
+from .scanner import scan_library
+from .scrapers import (
+    fetch_movie_details,
+    fetch_performer_details,
+    search_movies,
+    test_scraper,
+)
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+
+def _safe_child(base: Path, target: str) -> Path | None:
+    try:
+        resolved_base = base.resolve()
+        resolved = Path(target).resolve()
+        if resolved == resolved_base or resolved_base in resolved.parents:
+            return resolved
+    except OSError:
+        pass
+    return None
+
+
+class AppServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+    def __init__(self, server_address: tuple[str, int], db: Database, media_dir: Path) -> None:
+        self.db = db
+        self.media_dir = media_dir
+        super().__init__(server_address, Handler)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: AppServer
+
+    def log_message(self, fmt: str, *args: Any) -> None:  # quieter logs
+        pass
+
+    def _send_json(self, payload: Any, status: int = 200) -> None:
+        body = _json_bytes(payload)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _serve_file(self, path: Path, content_type: str | None = None, as_attachment: bool = False) -> None:
+        if not path.exists() or not path.is_file():
+            self._send_json({"error": "File not found"}, 404)
+            return
+        size = path.stat().st_size
+        ctype = content_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        range_header = self.headers.get("Range")
+
+        if range_header and not as_attachment:
+            m = re.match(r"bytes=(\d*)-(\d*)", range_header)
+            if m:
+                start = int(m.group(1)) if m.group(1) else 0
+                end = int(m.group(2)) if m.group(2) else size - 1
+                end = min(end, size - 1)
+                if start >= size or start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                chunk_len = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(chunk_len))
+                self.end_headers()
+                with open(path, "rb") as f:
+                    f.seek(start)
+                    remaining = chunk_len
+                    while remaining > 0:
+                        buf = f.read(min(65536, remaining))
+                        if not buf:
+                            break
+                        self.wfile.write(buf)
+                        remaining -= len(buf)
+                return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(size))
+        if as_attachment:
+            self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+        self.end_headers()
+        with open(path, "rb") as f:
+            while True:
+                buf = f.read(65536)
+                if not buf:
+                    break
+                self.wfile.write(buf)
+
+    def _stream_dvd_ffmpeg(self, file_path: Path) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self._send_json(
+                {"error": "FFmpeg is not installed on the host. Use Docker image or Open Full Disc (M3U/VLC)."},
+                501,
+            )
+            return
+        cmd = [
+            ffmpeg,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(file_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ]
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        try:
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    # ---------- HTTP Verbs ----------
+    def do_GET(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        q = lambda k, default="": (qs.get(k) or [default])[0]
+
+        # API routes
+        if path == "/api/health":
+            return self._send_json({"ok": True, "media_dir": str(self.server.media_dir), "ffmpeg": bool(shutil.which("ffmpeg"))})
+
+        if path == "/api/movies":
+            movies = self.server.db.list_movies(
+                search=q("search"),
+                fmt=q("format", "ALL"),
+                ext=q("ext", "ALL"),
+                tag=q("tag"),
+                performer=q("performer"),
+                sort=q("sort", "title"),
+            )
+            return self._send_json({"items": movies})
+
+        m = re.fullmatch(r"/api/movies/(\d+)", path)
+        if m:
+            movie = self.server.db.get_movie(int(m.group(1)))
+            return self._send_json(movie, 200 if movie else 404)
+
+        if path == "/api/performers":
+            return self._send_json({"items": self.server.db.list_performers(search=q("search"))})
+
+        m = re.fullmatch(r"/api/performers/(\d+)", path)
+        if m:
+            perf = self.server.db.get_performer(int(m.group(1)))
+            return self._send_json(perf, 200 if perf else 404)
+
+        if path == "/api/tags":
+            return self._send_json({"items": self.server.db.list_tags(search=q("search"))})
+
+        if path == "/api/wishlist":
+            return self._send_json({"items": self.server.db.list_wishlist(search=q("search"))})
+
+        if path == "/api/folders":
+            return self._send_json({"media_dir": str(self.server.media_dir), "items": self.server.db.list_folders()})
+
+        if path == "/api/folders/browse":
+            req_path = q("path", str(self.server.media_dir))
+            target = _safe_child(self.server.media_dir, req_path)
+            if not target or not target.exists() or not target.is_dir():
+                return self._send_json({"root": str(self.server.media_dir), "path": str(self.server.media_dir), "dirs": []})
+            dirs = []
+            try:
+                for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
+                    if entry.is_dir() and not entry.name.startswith("."):
+                        dirs.append({"name": entry.name, "path": str(entry)})
+            except OSError:
+                pass
+            return self._send_json({"root": str(self.server.media_dir), "path": str(target), "dirs": dirs})
+
+        if path == "/api/scrapers":
+            return self._send_json(
+                {
+                    "scrapers_dir": str(self.server.db.scrapers_dir),
+                    "items": self.server.db.list_scrapers(),
+                }
+            )
+
+        if path == "/api/scrapers/search":
+            items = search_movies(self.server.db, q("q"), q("scraper", "ALL"))
+            return self._send_json({"items": items})
+
+        # Media streaming / playback
+        m = re.fullmatch(r"/api/stream/(\d+)", path)
+        if m:
+            mf = self.server.db.get_media_file(int(m.group(1)))
+            if not mf:
+                return self._send_json({"error": "File not found"}, 404)
+            fp = Path(mf["path"])
+            if mf["disc_type"] == "MP4":
+                return self._serve_file(fp, content_type="video/mp4")
+            if q("mode") == "raw":
+                return self._serve_file(fp, content_type="application/octet-stream")
+            return self._stream_dvd_ffmpeg(fp)
+
+        m = re.fullmatch(r"/api/files/(\d+)/playlist\.m3u", path)
+        if m:
+            mf = self.server.db.get_media_file(int(m.group(1)))
+            if not mf:
+                return self._send_json({"error": "File not found"}, 404)
+            host = self.headers.get("Host", "localhost:9998")
+            scheme = "https" if self.headers.get("X-Forwarded-Proto") == "https" else "http"
+            stream_url = f"{scheme}://{host}/api/stream/{mf['id']}?mode=raw"
+            title = Path(mf["path"]).stem
+            m3u = f"#EXTM3U\n#EXTINF:-1,{title}\n{stream_url}\n".encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "audio/x-mpegurl; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{title}.m3u"')
+            self.send_header("Content-Length", str(len(m3u)))
+            self.end_headers()
+            self.wfile.write(m3u)
+            return
+
+        # Cached local images
+        m = re.fullmatch(r"/assets/(posters|performers)/([^/]+)", path)
+        if m:
+            bucket = self.server.db.posters_dir if m.group(1) == "posters" else self.server.db.performers_dir
+            fp = _safe_child(bucket, str(bucket / m.group(2)))
+            if fp and fp.exists():
+                return self._serve_file(fp)
+            return self._send_json({"error": "Not found"}, 404)
+
+        # Static SPA assets
+        if path == "/":
+            return self._serve_file(STATIC_DIR / "index.html", content_type="text/html; charset=utf-8")
+        candidate = _safe_child(STATIC_DIR, str(STATIC_DIR / path.lstrip("/")))
+        if candidate and candidate.exists() and candidate.is_file():
+            return self._serve_file(candidate)
+        return self._serve_file(STATIC_DIR / "index.html", content_type="text/html; charset=utf-8")
+
+    def do_POST(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self._read_json()
+        except Exception:
+            return self._send_json({"error": "Invalid JSON body"}, 400)
+
+        if path == "/api/scan":
+            return self._send_json(scan_library(self.server.db))
+
+        m = re.fullmatch(r"/api/movies/(\d+)/scrape", path)
+        if m:
+            mid = int(m.group(1))
+            movie = self.server.db.get_movie(mid)
+            if not movie:
+                return self._send_json({"error": "Movie not found"}, 404)
+            res = fetch_movie_details(self.server.db, movie["title"], movie["year"], body.get("scraper_id"))
+            if not res:
+                return self._send_json({"error": "No scraper matched this movie (check API keys or external YAML scrapers)."}, 404)
+            updated = self.server.db.update_movie(mid, res)
+            return self._send_json(updated)
+
+        m = re.fullmatch(r"/api/performers/(\d+)/scrape", path)
+        if m:
+            pid = int(m.group(1))
+            perf = self.server.db.get_performer(pid)
+            if not perf:
+                return self._send_json({"error": "Performer not found"}, 404)
+            res = fetch_performer_details(self.server.db, perf["name"], body.get("scraper_id"))
+            if not res:
+                return self._send_json({"error": "No scraper matched this performer."}, 404)
+            updated = self.server.db.update_performer(pid, res)
+            return self._send_json(updated)
+
+        if path == "/api/wishlist":
+            if not str(body.get("title", "")).strip():
+                return self._send_json({"error": "Title is required"}, 400)
+            return self._send_json(self.server.db.add_wishlist(body), 201)
+
+        if path == "/api/folders":
+            raw = str(body.get("path", "")).strip()
+            if not raw:
+                return self._send_json({"error": "Folder path is required"}, 400)
+            media_str = str(self.server.media_dir)
+            normalized = raw if raw.startswith("/") else os.path.join(media_str, raw)
+            folder = self.server.db.add_folder(
+                path=normalized,
+                label=body.get("label", "Mixed"),
+                recursive=bool(body.get("recursive", True)),
+            )
+            return self._send_json(folder, 201)
+
+        if path == "/api/scrapers":
+            if not str(body.get("name", "")).strip() or not str(body.get("source", "")).strip():
+                return self._send_json({"error": "Name and source are required"}, 400)
+            try:
+                created = self.server.db.add_scraper(body)
+                return self._send_json(created, 201)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+        m = re.fullmatch(r"/api/scrapers/(\d+)/test", path)
+        if m:
+            res = test_scraper(self.server.db, int(m.group(1)), body.get("query", "Heat"))
+            return self._send_json(res, 200 if res.get("ok") else 400)
+
+        return self._send_json({"error": "Endpoint not found"}, 404)
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            body = self._read_json()
+        except Exception:
+            return self._send_json({"error": "Invalid JSON body"}, 400)
+
+        m = re.fullmatch(r"/api/movies/(\d+)", path)
+        if m:
+            updated = self.server.db.update_movie(int(m.group(1)), body)
+            return self._send_json(updated, 200 if updated else 404)
+
+        m = re.fullmatch(r"/api/performers/(\d+)", path)
+        if m:
+            updated = self.server.db.update_performer(int(m.group(1)), body)
+            return self._send_json(updated, 200 if updated else 404)
+
+        m = re.fullmatch(r"/api/folders/(\d+)", path)
+        if m:
+            updated = self.server.db.update_folder(
+                int(m.group(1)),
+                enabled=body.get("enabled"),
+                label=body.get("label"),
+            )
+            return self._send_json(updated, 200 if updated else 404)
+
+        m = re.fullmatch(r"/api/scrapers/(\d+)", path)
+        if m:
+            updated = self.server.db.update_scraper(int(m.group(1)), body)
+            return self._send_json(updated, 200 if updated else 404)
+
+        return self._send_json({"error": "Endpoint not found"}, 404)
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        m = re.fullmatch(r"/api/wishlist/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_wishlist(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
+
+        m = re.fullmatch(r"/api/folders/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_folder(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
+
+        m = re.fullmatch(r"/api/scrapers/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_scraper(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
+
+        return self._send_json({"error": "Endpoint not found"}, 404)

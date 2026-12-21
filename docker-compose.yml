@@ -1,0 +1,18 @@
+services:
+  stash-movies:
+    build: .
+    image: ghcr.io/YOUR_GITHUB_USER/stash-movies:latest
+    container_name: stash-movies
+    restart: unless-stopped
+    ports:
+      - "9998:9998"
+    environment:
+      - PORT=9998
+      - CONFIG_DIR=/config
+      - MEDIA_DIR=/media
+      # Optional defaults (can also be configured in the web UI):
+      # - TMDB_API_KEY=your_key_here
+      # - OMDB_API_KEY=your_key_here
+    volumes:
+      - ./config:/config
+      - /mnt/user/media:/media:ro

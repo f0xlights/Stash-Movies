@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StashMovies Lite</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand" id="brandHome" role="button" tabindex="0">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"></circle>
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path>
+          </svg>
+        </div>
+        <span class="brand-name">StashMovies</span>
+        <span class="badge-lite">LITE</span>
+      </div>
+
+      <div class="search-wrap desktop-only">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input id="searchInput" type="text" placeholder="Search movies, performers, studios, tags, filename..." />
+      </div>
+
+      <div class="header-actions">
+        <button id="addWishlistBtn" class="btn btn-secondary">+ Add Wishlist</button>
+        <button id="scanBtn" class="btn btn-primary">Scan</button>
+      </div>
+    </div>
+
+    <div class="container nav-scroll">
+      <nav class="nav-tabs" id="navTabs">
+        <button data-tab="movies" class="tab-btn active">Movies</button>
+        <button data-tab="wishlist" class="tab-btn">Wishlist</button>
+        <button data-tab="performers" class="tab-btn">Performers</button>
+        <button data-tab="tags" class="tab-btn">Tags</button>
+        <button data-tab="settings" class="tab-btn">Scraper &amp; Scan</button>
+      </nav>
+    </div>
+  </header>
+
+  <div class="container mobile-only mobile-search">
+    <div class="search-wrap">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="11" cy="11" r="8"></circle>
+        <path d="m21 21-4.3-4.3"></path>
+      </svg>
+      <input id="searchInputMobile" type="text" placeholder="Search movies, performers, tags..." />
+    </div>
+  </div>
+
+  <main class="container main">
+    <section id="tabContent"></section>
+  </main>
+
+  <!-- Add Wishlist Modal (Scraper-Powered Live Search) -->
+  <div id="wishlistModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Add Movie to Wishlist</h3>
+          <p class="muted small">Search using your enabled scrapers for live poster, year, and studio preview.</p>
+        </div>
+        <button id="closeWishlistModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="row gap-sm wrap">
+        <div class="search-wrap flex-1">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input id="wlSearchInput" type="text" placeholder="Search movie title..." />
+        </div>
+        <select id="wlScraperSelect" class="select">
+          <option value="ALL">All Scrapers</option>
+          <option value="TMDB">TMDB</option>
+          <option value="OMDb">OMDb / IMDb</option>
+          <option value="Stash-Box">Stash-Box</option>
+          <option value="YAML">Custom YAML</option>
+        </select>
+        <button id="wlSearchBtn" type="button" class="btn btn-secondary">Search</button>
+      </div>
+
+      <div id="wlSearchResults" class="wl-results"></div>
+
+      <form id="wishlistForm" class="stack gap-md divider-top pt-md">
+        <div id="wlSelectedPreview" class="wl-selected hidden"></div>
+
+        <div class="grid-3 gap-sm">
+          <label class="field">
+            <span>Target Format</span>
+            <select id="wlTarget" class="select">
+              <option value="DVD9">DVD9 (Dual Layer)</option>
+              <option value="DVD5">DVD5 (Single Layer)</option>
+              <option value="Any DVD">Any Full DVD</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Priority</span>
+            <select id="wlPriority" class="select">
+              <option value="High">High</option>
+              <option value="Medium" selected>Medium</option>
+              <option value="Low">Low</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Notes</span>
+            <input id="wlNotes" class="input" type="text" placeholder="e.g. Collector ISO" />
+          </label>
+        </div>
+
+        <details class="manual-fallback">
+          <summary>Can't find it? Enter details manually</summary>
+          <div class="grid-3 gap-sm mt-sm">
+            <input id="wlTitle" class="input" type="text" placeholder="Movie Title" />
+            <input id="wlYear" class="input" type="number" min="1900" max="2035" placeholder="Year" />
+            <input id="wlStudio" class="input" type="text" placeholder="Studio" />
+          </div>
+        </details>
+
+        <div class="row justify-end gap-sm">
+          <button type="button" id="cancelWishlistModal" class="btn btn-secondary">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save to Wishlist</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Folder Browser Modal (/media) -->
+  <div id="folderBrowserModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <div>
+          <h3>Browse <span class="mono">/media</span></h3>
+          <p id="fbCurrentPath" class="muted small mono"></p>
+        </div>
+        <button id="closeFolderBrowser" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <div id="fbList" class="stack gap-xs fb-list"></div>
+      <div class="row justify-between gap-sm pt-md divider-top">
+        <button id="fbUpBtn" type="button" class="btn btn-secondary">↑ Parent</button>
+        <div class="row gap-sm">
+          <select id="fbLabel" class="select">
+            <option value="Mixed">Mixed</option>
+            <option value="DVD Images">DVD Images</option>
+            <option value="MP4">MP4</option>
+          </select>
+          <button id="fbSelectBtn" type="button" class="btn btn-primary">Add This Folder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

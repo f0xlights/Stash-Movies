@@ -1,0 +1,1 @@
+"""StashMovies Lite package."""

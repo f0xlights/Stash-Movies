@@ -197,6 +197,30 @@
     </div>
   </div>
 
+  <!-- GitHub Scraper Repository Browser Modal -->
+  <div id="repoModal" class="modal-backdrop hidden">
+    <div class="modal-card" style="max-width:760px">
+      <div class="modal-head">
+        <div>
+          <h3 id="repoModalTitle">Browse GitHub Scrapers</h3>
+          <p class="muted small">Install or update scrapers directly into <span class="mono">/config/scrapers</span>.</p>
+        </div>
+        <button id="closeRepoModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <div class="row gap-sm">
+        <div class="search-wrap flex-1">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input id="repoSearchInput" type="text" placeholder="Filter scrapers (e.g. StashDB, TPDB, IMDb)..." />
+        </div>
+        <button id="repoSearchBtn" type="button" class="btn btn-secondary">Filter</button>
+      </div>
+      <div id="repoItemsList" class="stack gap-xs" style="max-height:380px;overflow-y:auto"></div>
+    </div>
+  </div>
+
   <!-- Clear Database Confirmation Modal -->
   <div id="clearDbModal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">

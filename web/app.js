@@ -16,6 +16,8 @@ const state = {
   folders: [],
   mediaDir: "/media",
   scrapers: [],
+  scraperRepos: [],
+  activeRepoId: null,
   scrapersDir: "/config/scrapers",
   scraperTestResult: null,
   scraperTestQuery: "Heat",
@@ -27,6 +29,7 @@ const state = {
   selectedFileIdx: 0,
   detailTab: "details",
   streamDvdActive: false,
+  dvdSeekSec: 0,
   selectedPerformer: null,
   perfDetailTab: "movies",
   wlResults: [],
@@ -132,11 +135,12 @@ async function loadCurrentTab() {
       state.tasks = t.items || [];
       state.logs = l.items || [];
     } else if (state.tab === "settings") {
-      const [f, s] = await Promise.all([api("/api/folders"), api("/api/scrapers")]);
+      const [f, s, r] = await Promise.all([api("/api/folders"), api("/api/scrapers"), api("/api/scraper-repos")]);
       state.folders = f.items || [];
       state.mediaDir = f.media_dir || "/media";
       state.scrapers = s.items || [];
       state.scrapersDir = s.scrapers_dir || "/config/scrapers";
+      state.scraperRepos = r.items || [];
     }
   } catch (err) {
     toast(`Error: ${err.message}`);
@@ -153,7 +157,7 @@ function renderMoviesView() {
     ["MP4_ONLY", "MP4 Only"],
     ["BOTH", "DVD + MP4"],
   ];
-  const exts = ["ALL", "ISO", "IMG", "BIN", "MDS", "MP4"];
+  const exts = ["ALL", "ISO", "IMG", "BIN", "MP4"];
 
   const chips = [];
   if (state.tagFilter) chips.push({ k: "tag", label: `Tag: ${state.tagFilter}` });
@@ -245,6 +249,15 @@ function renderMoviesView() {
   return html;
 }
 
+function fmtTime(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  const p = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${p(m)}:${p(r)}` : `${p(m)}:${p(r)}`;
+}
+
 function renderMovieDetailView() {
   const m = state.selectedMovie;
   if (!m) return renderMoviesView();
@@ -252,6 +265,7 @@ function renderMovieDetailView() {
   const idx = Math.min(state.selectedFileIdx, Math.max(0, m.files.length - 1));
   const f = m.files[idx];
   const isMp4 = f && f.disc_type === "MP4";
+  const dvdDurSec = (m.runtime && m.runtime > 0 ? m.runtime * 60 : 5400);
 
   return `
     <div class="stack gap-md">
@@ -289,8 +303,27 @@ function renderMovieDetailView() {
             </div>
 
             <div class="player-shell">
-              ${isMp4 || state.streamDvdActive ? `
+              ${isMp4 ? `
                 <video controls preload="metadata" src="/api/stream/${f.id}"></video>
+              ` : state.streamDvdActive ? `
+                <video id="dvdVideoEl" controls autoplay src="/api/stream/${f.id}?start=${Math.floor(state.dvdSeekSec)}&duration=${dvdDurSec}"></video>
+                <div class="panel" style="border:none;border-top:1px solid var(--border);border-radius:0;padding:10px 14px">
+                  <div class="stack gap-xs">
+                    <div class="row justify-between small">
+                      <span class="muted">DVD Seek: <strong id="dvdSeekReadout" class="mono" style="color:var(--fg)">${fmtTime(state.dvdSeekSec)}</strong> / <span class="mono">${fmtTime(dvdDurSec)}</span></span>
+                      <span class="muted small">${m.runtime ? "" : "Est. 90m (scrape for exact runtime)"}</span>
+                    </div>
+                    <input id="dvdSeekRange" type="range" min="0" max="${dvdDurSec}" value="${Math.floor(state.dvdSeekSec)}" style="width:100%;accent-color:var(--primary);cursor:pointer" />
+                    <div class="row wrap gap-xs">
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="-300">−5m</button>
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="-30">−30s</button>
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="-10">−10s</button>
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="10">+10s</button>
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="30">+30s</button>
+                      <button type="button" class="btn btn-secondary" data-dvd-jump="300">+5m</button>
+                    </div>
+                  </div>
+                </div>
               ` : `
                 <div class="disc-player">
                   <div class="disc-icon">
@@ -710,6 +743,44 @@ function renderSettingsView() {
         </form>
       </div>
 
+      <!-- GitHub Scraper Repositories -->
+      <div class="panel stack gap-md" style="grid-column: 1 / -1">
+        <div class="row wrap justify-between gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px">GitHub Scraper Repositories</h2>
+            <p class="muted small" style="margin:2px 0 0">Browse, install, and update YAML scrapers from GitHub repositories directly into <span class="mono">${esc(state.scrapersDir)}</span>.</p>
+          </div>
+        </div>
+
+        <div class="stack gap-xs">
+          ${state.scraperRepos.map((r) => `
+            <div class="list-item">
+              <div class="stack gap-xs" style="min-width:0;flex:1">
+                <div class="row wrap gap-xs">
+                  <strong>${esc(r.name)}</strong>
+                  ${r.update_available ? `<span class="badge badge-mp4">Update available</span>` : (r.remote_commit ? `<span class="badge badge-dvd9">Up to date</span>` : "")}
+                </div>
+                <div class="mono muted small" style="word-break:break-all">${esc(r.url)}</div>
+                <div class="muted small">
+                  Branch: <span class="mono">${esc(r.branch)}</span>
+                  ${r.local_commit ? ` · Installed: <span class="mono">${esc(r.local_commit)}</span>` : ""}
+                  ${r.remote_commit ? ` · Latest: <span class="mono">${esc(r.remote_commit)}</span>` : ""}
+                </div>
+              </div>
+              <div class="row wrap gap-xs">
+                <button type="button" class="btn btn-secondary" data-check-repo="${r.id}">Check Updates</button>
+                <button type="button" class="btn btn-primary" data-browse-repo="${r.id}">Browse &amp; Install</button>
+                <button type="button" class="icon-btn" data-del-repo="${r.id}" title="Remove repository">×</button>
+              </div>
+            </div>`).join("")}
+        </div>
+
+        <form id="addRepoForm" class="row wrap gap-sm divider-top pt-md">
+          <input id="newRepoUrl" class="input flex-1 mono" required placeholder="https://github.com/stashapp/CommunityScrapers/tree/master/scrapers" />
+          <button type="submit" class="btn btn-secondary">+ Add Repository</button>
+        </form>
+      </div>
+
       <!-- Danger Zone: Clear Database -->
       <div class="panel stack gap-sm" style="grid-column: 1 / -1; border-color: var(--danger-bd)">
         <div class="row wrap justify-between gap-sm">
@@ -763,6 +834,7 @@ function bindEvents() {
       state.selectedFileIdx = 0;
       state.detailTab = "details";
       state.streamDvdActive = false;
+      state.dvdSeekSec = 0;
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) { toast(e.message); }
@@ -784,11 +856,29 @@ function bindEvents() {
   document.querySelectorAll("[data-select-file]").forEach((b) => (b.onclick = () => {
     state.selectedFileIdx = Number(b.dataset.selectFile);
     state.streamDvdActive = false;
+    state.dvdSeekSec = 0;
     render();
   }));
   document.querySelectorAll("[data-detail-tab]").forEach((b) => (b.onclick = () => { state.detailTab = b.dataset.detailTab; render(); }));
   const streamDvd = document.getElementById("streamDvdBtn");
-  if (streamDvd) streamDvd.onclick = () => { state.streamDvdActive = true; render(); };
+  if (streamDvd) streamDvd.onclick = () => { state.streamDvdActive = true; state.dvdSeekSec = 0; render(); };
+  const dvdSeekRange = document.getElementById("dvdSeekRange");
+  if (dvdSeekRange) {
+    dvdSeekRange.oninput = (e) => {
+      const readout = document.getElementById("dvdSeekReadout");
+      if (readout) readout.textContent = fmtTime(Number(e.target.value));
+    };
+    dvdSeekRange.onchange = (e) => {
+      state.dvdSeekSec = Number(e.target.value);
+      render();
+    };
+  }
+  document.querySelectorAll("[data-dvd-jump]").forEach((btn) => (btn.onclick = () => {
+    const m = state.selectedMovie;
+    const maxDur = (m && m.runtime > 0 ? m.runtime * 60 : 5400);
+    state.dvdSeekSec = Math.max(0, Math.min(maxDur - 5, state.dvdSeekSec + Number(btn.dataset.dvdJump)));
+    render();
+  }));
   const copyPath = document.getElementById("copyPathBtn");
   if (copyPath) copyPath.onclick = () => {
     const f = state.selectedMovie.files[state.selectedFileIdx];
@@ -933,6 +1023,30 @@ function bindEvents() {
     }
     render();
   }));
+  // Settings: GitHub scraper repositories
+  document.querySelectorAll("[data-check-repo]").forEach((btn) => (btn.onclick = async () => {
+    try {
+      const res = await api(`/api/scraper-repos/${btn.dataset.checkRepo}/check`, { method: "POST", body: "{}" });
+      toast(res.update_available ? `Update available (${res.remote_commit})` : `Checked: latest commit ${res.remote_commit || "ok"}`);
+      loadCurrentTab();
+    } catch (e) { toast(e.message); }
+  }));
+  document.querySelectorAll("[data-browse-repo]").forEach((btn) => (btn.onclick = () => openRepoModal(Number(btn.dataset.browseRepo))));
+  document.querySelectorAll("[data-del-repo]").forEach((btn) => (btn.onclick = async () => {
+    await api(`/api/scraper-repos/${btn.dataset.delRepo}`, { method: "DELETE" });
+    toast("Repository removed");
+    loadCurrentTab();
+  }));
+  const addRepoForm = document.getElementById("addRepoForm");
+  if (addRepoForm) addRepoForm.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/scraper-repos", { method: "POST", body: JSON.stringify({ url: document.getElementById("newRepoUrl").value.trim() }) });
+      toast("GitHub repository added");
+      loadCurrentTab();
+    } catch (err) { toast(err.message); }
+  };
+
   const openClearDb = document.getElementById("openClearDbBtn");
   if (openClearDb) openClearDb.onclick = () => {
     document.getElementById("clearIncludeConfig").checked = false;
@@ -1272,6 +1386,67 @@ document.getElementById("applyScrapeBtn").onclick = async () => {
     render();
   } catch (e) { toast(e.message); }
 };
+
+// ---------- GitHub Scraper Repository Browser Modal ----------
+async function openRepoModal(repoId) {
+  state.activeRepoId = repoId;
+  const repo = state.scraperRepos.find((r) => r.id === repoId);
+  document.getElementById("repoModalTitle").textContent = repo ? `Scrapers: ${repo.name}` : "Browse GitHub Scrapers";
+  document.getElementById("repoSearchInput").value = "";
+  document.getElementById("repoModal").classList.remove("hidden");
+  loadRepoItems();
+}
+
+async function loadRepoItems() {
+  const repoId = state.activeRepoId;
+  if (!repoId) return;
+  const q = document.getElementById("repoSearchInput").value.trim();
+  const box = document.getElementById("repoItemsList");
+  box.innerHTML = `<div class="muted small" style="padding:12px">Loading repository contents from GitHub…</div>`;
+  try {
+    const data = await api(`/api/scraper-repos/${repoId}/items?q=${encodeURIComponent(q)}`);
+    const items = data.items || [];
+    if (!items.length) {
+      box.innerHTML = `<div class="muted small" style="padding:12px">No scrapers match "${esc(q)}".</div>`;
+      return;
+    }
+    box.innerHTML = items.map((it) => `
+      <div class="list-item">
+        <div class="stack gap-xs" style="min-width:0">
+          <div class="row wrap gap-xs">
+            <strong>${esc(it.name)}</strong>
+            <span class="badge">${it.kind === "dir" ? "Folder" : "YAML"}</span>
+            ${it.installed ? `<span class="badge badge-dvd9">Installed</span>` : ""}
+          </div>
+          <span class="mono muted small">${esc(it.path)}</span>
+        </div>
+        <button type="button" class="btn ${it.installed ? "btn-secondary" : "btn-primary"}" data-install-repo-item='${esc(JSON.stringify({ path: it.path, name: it.name, kind: it.kind }))}'>
+          ${it.installed ? "Update" : "Install"}
+        </button>
+      </div>`).join("");
+    box.querySelectorAll("[data-install-repo-item]").forEach((btn) => (btn.onclick = async () => {
+      const payload = JSON.parse(btn.dataset.installRepoItem);
+      btn.disabled = true;
+      btn.textContent = "Installing…";
+      try {
+        await api(`/api/scraper-repos/${repoId}/install`, { method: "POST", body: JSON.stringify(payload) });
+        toast(`${payload.name} installed into /config/scrapers`);
+        await loadRepoItems();
+        loadCurrentTab();
+      } catch (e) {
+        btn.disabled = false;
+        btn.textContent = "Install";
+        toast(e.message);
+      }
+    }));
+  } catch (e) {
+    box.innerHTML = `<div class="muted small" style="padding:12px;color:var(--danger-fg)">${esc(e.message)}</div>`;
+  }
+}
+
+document.getElementById("closeRepoModal").onclick = () => document.getElementById("repoModal").classList.add("hidden");
+document.getElementById("repoSearchBtn").onclick = loadRepoItems;
+document.getElementById("repoSearchInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadRepoItems(); } };
 
 // Initial load
 loadCurrentTab();

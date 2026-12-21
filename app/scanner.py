@@ -9,8 +9,8 @@ from typing import Any
 
 from .db import Database
 
-SUPPORTED_EXTS = {".mp4", ".iso", ".img", ".bin", ".mds"}
-DVD_EXTS = {".iso", ".img", ".bin", ".mds"}
+SUPPORTED_EXTS = {".mp4", ".iso", ".img", ".bin"}
+DVD_EXTS = {".iso", ".img", ".bin"}
 
 # Exact single-layer DVD-5 decimal capacity threshold: 4.70 GB (4,700,000,000 bytes)
 DVD5_MAX_BYTES = 4_700_000_000
@@ -64,14 +64,10 @@ def parse_filename(path: Path) -> tuple[str, int | None, str]:
 
 
 def find_paired_file(path: Path) -> tuple[Path | None, int]:
-    """Find companion file (.mdf for .mds, .cue for .bin) and total payload bytes."""
+    """Find companion file (.cue for .bin) and total payload bytes."""
     ext = path.suffix.lower()
     size = path.stat().st_size if path.exists() else 0
-    if ext == ".mds":
-        for cand in (path.with_suffix(".mdf"), path.with_suffix(".MDF")):
-            if cand.exists():
-                return cand, size + cand.stat().st_size
-    elif ext == ".bin":
+    if ext == ".bin":
         for cand in (path.with_suffix(".cue"), path.with_suffix(".CUE")):
             if cand.exists():
                 return cand, size
@@ -103,11 +99,6 @@ def classify_disc(path: Path, total_bytes: int) -> tuple[str, str]:
         return "MP4", "Container MP4"
 
     gb = total_bytes / 1_000_000_000
-    if ext == ".mds":
-        if total_bytes > DVD5_MAX_BYTES:
-            return "DVD9", f"MDS/MDF payload ({gb:.2f} GB > 4.70 GB)"
-        return "DVD5", f"MDS/MDF payload ({gb:.2f} GB <= 4.70 GB)"
-
     fs_sig = inspect_iso_udf_label(path) if ext in (".iso", ".img") else "Raw BIN"
     if total_bytes > DVD5_MAX_BYTES:
         return "DVD9", f"{fs_sig} + size ({gb:.2f} GB > 4.70 GB)"
@@ -116,6 +107,9 @@ def classify_disc(path: Path, total_bytes: int) -> tuple[str, str]:
 
 def scan_library(db: Database) -> dict[str, Any]:
     """Scan ONLY enabled folders registered in library_folders (never scans all of /media)."""
+    # Clean up any previously indexed .mds descriptor files (they are link files, not discs)
+    db.remove_mds_files()
+
     folders = [f for f in db.list_folders() if f["enabled"]]
     summary = {
         "folders_scanned": 0,

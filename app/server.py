@@ -16,6 +16,12 @@ from typing import Any
 
 from .db import Database
 from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
+from .repo_scrapers import (
+    check_repo_updates,
+    install_repo_scraper,
+    list_repo_scrapers,
+    parse_github_repo_url,
+)
 from .scanner import scan_library
 from .scrapers import (
     fetch_movie_details,
@@ -127,15 +133,15 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(buf)
 
-    def _find_main_vobs_in_iso(self, iso_path: Path) -> list[str]:
-        """Inspect a DVD ISO/IMG with 7z and return ordered main-feature VTS_XX_1..N.VOB entries."""
+    def _find_main_vobs_in_iso(self, iso_path: Path) -> tuple[list[str], int]:
+        """Inspect a DVD ISO/IMG with 7z and return (ordered VTS_XX_1..N.VOB entries, total bytes)."""
         seven_z = shutil.which("7z")
         if not seven_z:
-            return []
+            return [], 0
         proc = subprocess.run([seven_z, "l", "-slt", str(iso_path)], text=True, capture_output=True, timeout=20)
         if proc.returncode != 0:
             log("ERROR", "dvd-stream", f"7z could not list {iso_path.name}: {proc.stderr.strip()[:240]}")
-            return []
+            return [], 0
         groups: dict[str, list[tuple[str, int]]] = {}
         cur_path = ""
         cur_size = 0
@@ -151,11 +157,13 @@ class Handler(BaseHTTPRequestHandler):
                 if m:
                     groups.setdefault(m.group(2), []).append((cur_path, cur_size))
         if not groups:
-            return []
+            return [], 0
         best_ts = max(groups.keys(), key=lambda ts: sum(sz for _, sz in groups[ts]))
-        return [p for p, _ in sorted(groups[best_ts], key=lambda x: x[0])]
+        ordered = sorted(groups[best_ts], key=lambda x: x[0])
+        total_bytes = sum(sz for _, sz in ordered)
+        return [p for p, _ in ordered], total_bytes
 
-    def _stream_dvd_ffmpeg(self, file_path: Path) -> None:
+    def _stream_dvd_ffmpeg(self, file_path: Path, start_sec: float = 0.0, duration_sec: float = 0.0) -> None:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             msg = "FFmpeg is not installed. Use the Docker image or Open Full Disc (M3U/VLC)."
@@ -166,26 +174,36 @@ class Handler(BaseHTTPRequestHandler):
         ext = file_path.suffix.lower()
         seven_z = shutil.which("7z")
         vobs: list[str] = []
+        total_vob_bytes = 0
         if ext in (".iso", ".img") and seven_z:
-            vobs = self._find_main_vobs_in_iso(file_path)
+            vobs, total_vob_bytes = self._find_main_vobs_in_iso(file_path)
             if not vobs:
                 msg = f"No playable VIDEO_TS/VTS_XX_1.VOB found inside {file_path.name}. Try Open Full Disc (VLC / M3U)."
                 log("ERROR", "dvd-stream", msg)
                 self._send_json({"error": msg}, 422)
                 return
-        elif ext in (".iso", ".img", ".bin", ".mds"):
+        elif ext in (".iso", ".img", ".bin"):
             msg = f"In-browser DVD streaming requires 7z (p7zip-full) for {ext} images. Use Open Full Disc (VLC / M3U)."
             log("ERROR", "dvd-stream", msg)
             self._send_json({"error": msg}, 501)
             return
 
-        log("INFO", "dvd-stream", f"Streaming {file_path.name} ({', '.join(vobs)}) via 7z | ffmpeg")
+        # Fast byte-offset seeking aligned to 2048-byte MPEG-2 DVD packs
+        skip_bytes = 0
+        if start_sec > 0 and total_vob_bytes > 0:
+            est_duration = duration_sec if duration_sec > 0 else 5400.0
+            ratio = max(0.0, min(0.98, start_sec / est_duration))
+            skip_bytes = (int(total_vob_bytes * ratio) // 2048) * 2048
+
+        log("INFO", "dvd-stream", f"Streaming {file_path.name} ({', '.join(vobs)}) start={int(start_sec)}s skip={skip_bytes // (1024*1024)}MB")
         extractor = subprocess.Popen([seven_z, "e", "-so", str(file_path), *vobs], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         cmd = [
             ffmpeg,
             "-hide_banner",
             "-loglevel",
             "error",
+            "-fflags",
+            "+genpts",
             "-i",
             "pipe:0",
             "-map",
@@ -212,9 +230,35 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "video/mp4")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        proc = subprocess.Popen(cmd, stdin=extractor.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if extractor.stdout:
-            extractor.stdout.close()
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def _feeder() -> None:
+            try:
+                assert extractor.stdout is not None and proc.stdin is not None
+                rem = skip_bytes
+                while rem > 0:
+                    skipped = extractor.stdout.read(min(1024 * 1024, rem))
+                    if not skipped:
+                        break
+                    rem -= len(skipped)
+                while True:
+                    buf = extractor.stdout.read(65536)
+                    if not buf:
+                        break
+                    proc.stdin.write(buf)
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+            finally:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+
+        import threading as _t
+        feeder = _t.Thread(target=_feeder, daemon=True)
+        feeder.start()
         try:
             assert proc.stdout is not None
             while True:
@@ -319,6 +363,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tasks":
             return self._send_json({"items": get_tasks(limit=30)})
 
+        if path == "/api/scraper-repos":
+            return self._send_json({"items": self.server.db.list_scraper_repos()})
+
+        m = re.fullmatch(r"/api/scraper-repos/(\d+)/items", path)
+        if m:
+            try:
+                items = list_repo_scrapers(self.server.db, int(m.group(1)), search=q("q"))
+                return self._send_json({"items": items})
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
         # Media streaming / playback
         m = re.fullmatch(r"/api/stream/(\d+)", path)
         if m:
@@ -330,7 +385,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._serve_file(fp, content_type="video/mp4")
             if q("mode") == "raw":
                 return self._serve_file(fp, content_type="application/octet-stream")
-            return self._stream_dvd_ffmpeg(fp)
+            try:
+                start_sec = float(q("start", "0") or 0)
+            except ValueError:
+                start_sec = 0.0
+            try:
+                duration_sec = float(q("duration", "0") or 0)
+            except ValueError:
+                duration_sec = 0.0
+            return self._stream_dvd_ffmpeg(fp, start_sec=start_sec, duration_sec=duration_sec)
 
         m = re.fullmatch(r"/api/files/(\d+)/playlist\.m3u", path)
         if m:
@@ -472,6 +535,38 @@ class Handler(BaseHTTPRequestHandler):
             res = test_scraper(self.server.db, int(m.group(1)), str(body.get("query") or "Heat"))
             return self._send_json(res, 200 if res.get("ok") else 400)
 
+        if path == "/api/scraper-repos":
+            try:
+                parsed_repo = parse_github_repo_url(str(body.get("url") or ""))
+                if body.get("name"):
+                    parsed_repo["name"] = str(body["name"]).strip()
+                created = self.server.db.add_scraper_repo(parsed_repo)
+                return self._send_json(created, 201)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+        m = re.fullmatch(r"/api/scraper-repos/(\d+)/check", path)
+        if m:
+            try:
+                res = check_repo_updates(self.server.db, int(m.group(1)))
+                return self._send_json(res)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
+        m = re.fullmatch(r"/api/scraper-repos/(\d+)/install", path)
+        if m:
+            try:
+                res = install_repo_scraper(
+                    self.server.db,
+                    int(m.group(1)),
+                    str(body.get("path") or ""),
+                    str(body.get("name") or ""),
+                    str(body.get("kind") or "file"),
+                )
+                return self._send_json(res, 201)
+            except Exception as exc:
+                return self._send_json({"error": str(exc)}, 400)
+
         return self._send_json({"error": "Endpoint not found"}, 404)
 
     def do_PATCH(self) -> None:  # noqa: N802
@@ -529,6 +624,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/scrapers/(\d+)", path)
         if m:
             ok = self.server.db.delete_scraper(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
+
+        m = re.fullmatch(r"/api/scraper-repos/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_scraper_repo(int(m.group(1)))
             return self._send_json({"deleted": ok}, 200 if ok else 404)
 
         return self._send_json({"error": "Endpoint not found"}, 404)

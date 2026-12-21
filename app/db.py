@@ -148,9 +148,43 @@ class Database:
                     builtin INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS scraper_repos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    owner TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT 'master',
+                    subpath TEXT NOT NULL DEFAULT '',
+                    local_commit TEXT DEFAULT '',
+                    remote_commit TEXT DEFAULT '',
+                    last_checked TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             now = utc_now()
+            # Pre-seed StashApp CommunityScrapers repository if none exist
+            repo_count = conn.execute("SELECT COUNT(*) FROM scraper_repos").fetchone()[0]
+            if repo_count == 0:
+                conn.execute(
+                    """
+                    INSERT INTO scraper_repos (name, url, owner, repo, branch, subpath, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "StashApp CommunityScrapers",
+                        "https://github.com/stashapp/CommunityScrapers/tree/master/scrapers",
+                        "stashapp",
+                        "CommunityScrapers",
+                        "master",
+                        "scrapers",
+                        now,
+                    ),
+                )
+            # Remove any previously indexed .mds descriptor files
+            conn.execute("DELETE FROM media_files WHERE lower(ext) = 'mds' OR lower(path) LIKE '%.mds'")
             # Seed default built-in scrapers if table is empty
             count = conn.execute("SELECT COUNT(*) FROM scrapers").fetchone()[0]
             if count == 0:
@@ -851,3 +885,65 @@ class Database:
             "wishlist_removed": wl_n,
             "cached_files_removed": removed_files,
         }
+
+    def remove_mds_files(self) -> int:
+        with _lock, self.connect() as conn:
+            cur = conn.execute("DELETE FROM media_files WHERE lower(ext) = 'mds' OR lower(path) LIKE '%.mds'")
+            conn.commit()
+            return cur.rowcount
+
+    # ---------- GitHub Scraper Repositories ----------
+    def list_scraper_repos(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM scraper_repos ORDER BY id ASC").fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["update_available"] = bool(d["remote_commit"] and d["local_commit"] and d["remote_commit"] != d["local_commit"])
+                out.append(d)
+            return out
+
+    def get_scraper_repo(self, repo_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM scraper_repos WHERE id = ?", (repo_id,)).fetchone()
+            return dict(row) if row else None
+
+    def add_scraper_repo(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scraper_repos (name, url, owner, repo, branch, subpath, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(url) DO UPDATE SET name=excluded.name, branch=excluded.branch, subpath=excluded.subpath
+                """,
+                (data["name"], data["url"], data["owner"], data["repo"], data["branch"], data["subpath"], now),
+            )
+            conn.commit()
+            return dict(conn.execute("SELECT * FROM scraper_repos WHERE url = ?", (data["url"],)).fetchone())
+
+    def update_scraper_repo(self, repo_id: int, local_commit: str | None = None, remote_commit: str | None = None) -> dict[str, Any] | None:
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            row = conn.execute("SELECT * FROM scraper_repos WHERE id = ?", (repo_id,)).fetchone()
+            if not row:
+                return None
+            conn.execute(
+                "UPDATE scraper_repos SET local_commit=?, remote_commit=?, last_checked=? WHERE id=?",
+                (
+                    row["local_commit"] if local_commit is None else local_commit,
+                    row["remote_commit"] if remote_commit is None else remote_commit,
+                    now,
+                    repo_id,
+                ),
+            )
+            conn.commit()
+            d = dict(conn.execute("SELECT * FROM scraper_repos WHERE id = ?", (repo_id,)).fetchone())
+            d["update_available"] = bool(d["remote_commit"] and d["local_commit"] and d["remote_commit"] != d["local_commit"])
+            return d
+
+    def delete_scraper_repo(self, repo_id: int) -> bool:
+        with _lock, self.connect() as conn:
+            cur = conn.execute("DELETE FROM scraper_repos WHERE id = ?", (repo_id,))
+            conn.commit()
+            return cur.rowcount > 0

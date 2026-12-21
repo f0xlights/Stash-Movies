@@ -1831,7 +1831,14 @@ async function runDdgSearch() {
       } catch (e) { toast(`Download failed: ${e.message}`); }
     }));
   } catch (e) {
-    grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;color:var(--danger-fg)">${esc(e.message)}</div>`;
+    const ddgUrl = `https://duckduckgo.com/?q=${encodeURIComponent(q)}&iax=images&ia=images`;
+    grid.innerHTML = `
+      <div class="stack gap-sm" style="grid-column:1/-1;padding:16px">
+        <div class="small" style="color:var(--danger-fg)">${esc(e.message)}</div>
+        <div>
+          <a class="btn btn-primary" href="${esc(ddgUrl)}" target="_blank" rel="noopener noreferrer">Open in DuckDuckGo ↗</a>
+        </div>
+      </div>`;
   }
 }
 

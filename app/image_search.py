@@ -43,8 +43,18 @@ def search_ddg_images(query: str, limit: int = 24) -> list[dict[str, Any]]:
         headers={"Referer": "https://duckduckgo.com/"},
         timeout=15,
     )
+    if r2.status_code == 202:
+        raise RuntimeError(
+            "DuckDuckGo is gating automated requests with an anti-bot challenge (HTTP 202). "
+            "Use 'Open in DuckDuckGo ↗' in your browser, copy the image URL, and paste it into Set Cover by URL."
+        )
     r2.raise_for_status()
     data = r2.json()
+    if isinstance(data, dict) and data.get("challenge"):
+        raise RuntimeError(
+            "DuckDuckGo is gating automated requests with an anti-bot challenge. "
+            "Use 'Open in DuckDuckGo ↗' in your browser, copy the image URL, and paste it into Set Cover by URL."
+        )
     out: list[dict[str, Any]] = []
     for item in (data.get("results") or [])[:limit]:
         img_url = item.get("image") or ""

@@ -1642,7 +1642,7 @@ async function previewScrapeCandidate(idx) {
               <strong>Select Cover Online</strong>
               <button type="button" id="smCloseInlineCovers" class="icon-btn" style="font-size:16px">×</button>
             </div>
-            <div id="smInlineCoversGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;align-content:start;max-height:260px;overflow-y:auto"></div>
+            <div id="smInlineCoversGrid" style="display:flex;flex-wrap:nowrap;gap:12px;overflow-x:auto;padding-bottom:8px;align-items:stretch"></div>
           </div>
 
           <div class="stack gap-xs">
@@ -1687,12 +1687,12 @@ async function previewScrapeCandidate(idx) {
             grid.innerHTML = `<div class="muted small" style="grid-column:1/-1">No covers found for "${esc(q)}".</div>`;
             return;
           }
-          grid.innerHTML = items.slice(0, 12).map((it, i) => `
-            <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;width:100%">
-              <div style="width:100%;height:190px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
-                <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
+          grid.innerHTML = items.slice(0, 14).map((it, i) => `
+            <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;flex:0 0 180px;width:180px">
+              <div style="width:180px;height:260px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
+                <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block" />
               </div>
-              <div style="padding:6px 8px;font-size:11px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}</div>
+              <div style="padding:6px 8px;font-size:11.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}</div>
             </button>`).join("");
           grid.querySelectorAll("[data-sm-cover-pick]").forEach((btn) => (btn.onclick = () => {
             const picked = items[Number(btn.dataset.smCoverPick)];

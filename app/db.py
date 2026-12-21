@@ -669,7 +669,13 @@ class Database:
             rating = data.get("rating", row["rating"])
             summary = data.get("summary", row["summary"])
             poster_url = data.get("poster_url", row["poster_url"])
-            poster_path = data.get("poster_path", row["poster_path"])
+            if "poster_path" in data:
+                poster_path = data["poster_path"]
+            elif "poster_url" in data and data["poster_url"] != row["poster_url"]:
+                # New cover URL provided without a local file -> clear stale cached poster_path
+                poster_path = ""
+            else:
+                poster_path = row["poster_path"]
             scraper_source = data.get("scraper_source", row["scraper_source"])
             scraper_id = data.get("scraper_id", row["scraper_id"])
             tags = data.get("tags")
@@ -962,11 +968,14 @@ class Database:
             tags = data.get("tags")
             tags_json = json.dumps(tags) if isinstance(tags, list) else r["tags_json"]
             new_img_url = data.get("image_url", r["image_url"])
-            new_img_path = data.get("image_path", r["image_path"])
-            if new_img_url and new_img_url != r["image_url"] and new_img_url.startswith(("http://", "https://")):
-                dl = _cache_performer_image(self.performers_dir, new_img_url)
-                if dl:
-                    new_img_path = dl
+            if "image_path" in data:
+                new_img_path = data["image_path"]
+            elif "image_url" in data and new_img_url != r["image_url"]:
+                dl = _cache_performer_image(self.performers_dir, new_img_url) if new_img_url.startswith(("http://", "https://")) else ""
+                # Clear stale cached image_path even if download fails so the new image_url renders immediately
+                new_img_path = dl
+            else:
+                new_img_path = r["image_path"]
             conn.execute(
                 """
                 UPDATE performers

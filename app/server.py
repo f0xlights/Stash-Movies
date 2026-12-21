@@ -301,6 +301,7 @@ class Handler(BaseHTTPRequestHandler):
                 ext=q("ext", "ALL"),
                 tag=q("tag"),
                 performer=q("performer"),
+                organized=q("organized", "ALL"),
                 sort=q("sort", "title"),
             )
             return self._send_json({"items": movies})
@@ -447,6 +448,39 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 finish_task(tid, "error", str(exc))
                 return self._send_json({"error": str(exc)}, 500)
+
+        if path == "/api/movies/bulk-organized":
+            ids = [int(i) for i in (body.get("ids") or [])]
+            count = self.server.db.bulk_set_organized(ids, bool(body.get("organized", True)))
+            return self._send_json({"updated": count})
+
+        if path == "/api/movies/identify":
+            ids = [int(i) for i in (body.get("ids") or [])]
+            scraper_id = body.get("scraper_id")
+            if not ids:
+                return self._send_json({"error": "No movies selected"}, 400)
+            tid = start_task("Identify Movies", f"Scraping {len(ids)} selected movie(s)")
+
+            def _run_identify() -> None:
+                matched = 0
+                missed = 0
+                for mid in ids:
+                    mv = self.server.db.get_movie(mid)
+                    if not mv:
+                        continue
+                    res, err = fetch_movie_details(self.server.db, mv["title"], mv["year"], scraper_id)
+                    if res:
+                        self.server.db.update_movie(mid, res)
+                        matched += 1
+                        log("INFO", "identify", f"Matched '{mv['title']}' via {res.get('scraper_source', '?')}")
+                    else:
+                        missed += 1
+                        log("WARN", "identify", f"No match for '{mv['title']}'" + (f" ({err})" if err else ""))
+                finish_task(tid, "done", f"Matched {matched}/{len(ids)}, missed {missed}")
+
+            import threading as _t
+            _t.Thread(target=_run_identify, daemon=True).start()
+            return self._send_json({"task_id": tid, "queued": len(ids)}, 202)
 
         if path == "/api/database/clear":
             tid = start_task("Clear Database", "Deleting records and cached images")

@@ -5,7 +5,13 @@ const state = {
   search: "",
   format: "ALL",
   ext: "ALL",
+  organized: "ALL",
   sort: "title",
+  page: 1,
+  perPage: 40,
+  selectMode: false,
+  selectedIds: new Set(),
+  navHistory: [], // stack of { view: "tab"|"movie"|"performer", tab, id }
   viewMode: "grid",
   tagFilter: "",
   performerFilter: "",
@@ -112,12 +118,15 @@ async function loadCurrentTab() {
         search: state.search,
         format: state.format,
         ext: state.ext,
+        organized: state.organized,
         sort: state.sort,
         tag: state.tagFilter,
         performer: state.performerFilter,
       });
       const data = await api(`/api/movies?${qs}`);
       state.movies = data.items || [];
+      const maxPage = Math.max(1, Math.ceil(state.movies.length / state.perPage));
+      if (state.page > maxPage) state.page = maxPage;
     } else if (state.tab === "wishlist") {
       const data = await api(`/api/wishlist?search=${encodeURIComponent(state.search)}`);
       state.wishlist = data.items || [];
@@ -163,6 +172,14 @@ function renderMoviesView() {
   if (state.tagFilter) chips.push({ k: "tag", label: `Tag: ${state.tagFilter}` });
   if (state.performerFilter) chips.push({ k: "performer", label: `Performer: ${state.performerFilter}` });
 
+  const total = state.movies.length;
+  const perPage = state.perPage;
+  const totalPages = Math.max(1, Math.ceil(total / perPage));
+  const curPage = Math.min(state.page, totalPages);
+  const startIdx = (curPage - 1) * perPage;
+  const pageMovies = state.movies.slice(startIdx, startIdx + perPage);
+  const selCount = state.selectedIds.size;
+
   let html = `
     <div class="stack gap-md">
       <div class="toolbar">
@@ -170,6 +187,11 @@ function renderMoviesView() {
           ${pills.map(([k, lbl]) => `<button data-fmt="${k}" class="btn-pill ${state.format === k ? "active" : ""}">${lbl}</button>`).join("")}
         </div>
         <div class="row wrap gap-sm">
+          <select id="orgSelect" class="select">
+            <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Organized: All</option>
+            <option value="YES" ${state.organized === "YES" ? "selected" : ""}>Organized: Yes</option>
+            <option value="NO" ${state.organized === "NO" ? "selected" : ""}>Organized: No</option>
+          </select>
           <select id="extSelect" class="select">
             ${exts.map((e) => `<option value="${e}" ${state.ext === e ? "selected" : ""}>${e === "ALL" ? "All Extensions" : "." + e}</option>`).join("")}
           </select>
@@ -179,10 +201,37 @@ function renderMoviesView() {
             <option value="size" ${state.sort === "size" ? "selected" : ""}>Sort: File Size</option>
             <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>
           </select>
+          <button id="toggleSelectModeBtn" class="btn-pill ${state.selectMode ? "active" : ""}">${state.selectMode ? "Cancel Select" : "Select"}</button>
           <div class="row gap-xs">
             <button id="viewGridBtn" class="btn-pill ${state.viewMode === "grid" ? "active" : ""}">Grid</button>
             <button id="viewTableBtn" class="btn-pill ${state.viewMode === "table" ? "active" : ""}">Table</button>
           </div>
+        </div>
+      </div>
+
+      ${state.selectMode ? `
+        <div class="toolbar" style="border-color:var(--primary)">
+          <div class="row wrap gap-sm">
+            <strong>${selCount} selected</strong>
+            <button id="selAllPageBtn" class="btn btn-secondary">Select Page (${pageMovies.length})</button>
+            <button id="selClearBtn" class="btn btn-secondary">Clear</button>
+          </div>
+          <div class="row wrap gap-sm">
+            <button id="bulkIdentifyBtn" class="btn btn-primary" ${selCount ? "" : "disabled"}>Identify Selected</button>
+            <button id="bulkOrgYesBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Organized</button>
+            <button id="bulkOrgNoBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Unorganized</button>
+          </div>
+        </div>` : ""}
+
+      <div class="row wrap justify-between gap-sm small muted">
+        <span>${total ? `Showing ${startIdx + 1}–${Math.min(startIdx + perPage, total)} of ${total} movie(s)` : "0 movies"}</span>
+        <div class="row gap-xs">
+          <select id="perPageSelect" class="select" style="min-width:86px;padding:4px 8px">
+            ${[20, 40, 80, 500].map((n) => `<option value="${n}" ${perPage === n ? "selected" : ""}>${n === 500 ? "All" : n + " / page"}</option>`).join("")}
+          </select>
+          <button id="prevPageBtn" class="btn-pill" ${curPage <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <span class="mono" style="padding:0 6px">${curPage} / ${totalPages}</span>
+          <button id="nextPageBtn" class="btn-pill" ${curPage >= totalPages ? "disabled" : ""}>Next ›</button>
         </div>
       </div>
 
@@ -192,7 +241,7 @@ function renderMoviesView() {
         </div>` : ""}
   `;
 
-  if (!state.movies.length) {
+  if (!total) {
     html += `
       <div class="empty">
         <h3>No movies in library yet</h3>
@@ -203,17 +252,20 @@ function renderMoviesView() {
 
   if (state.viewMode === "grid") {
     html += `<div class="poster-grid">
-      ${state.movies.map((m) => {
+      ${pageMovies.map((m) => {
         const st = m.status;
         const primary = m.files[0] || { ext: "" };
+        const isSel = state.selectedIds.has(m.id);
         return `
-          <button class="movie-card" data-open-movie="${m.id}">
+          <button class="movie-card" style="${isSel ? "border-color:var(--primary);box-shadow:0 0 0 2px var(--primary)" : ""}" data-open-movie="${m.id}">
             <div style="position:relative">
               ${posterHtml(m)}
               <div class="badges-tl">
+                ${state.selectMode ? `<span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span>` : ""}
                 <span class="${badgeClass(st.best_format)}">${st.best_format}</span>
                 ${st.dvd_count > 1 ? `<span class="badge badge-dark">${st.dvd_count} Discs</span>` : ""}
                 ${st.has_both ? `<span class="badge badge-dark">+MP4</span>` : ""}
+                ${m.organized ? `<span class="badge badge-dvd9" title="Organized">✓</span>` : ""}
               </div>
               <span class="badge badge-dark badge-tr mono">${esc(primary.ext)}</span>
             </div>
@@ -230,18 +282,22 @@ function renderMoviesView() {
     </div>`;
   } else {
     html += `<div class="table-wrap"><table>
-      <thead><tr><th>Title</th><th>Year</th><th>Studio</th><th>Format</th><th>Files</th><th class="right">Size</th><th class="right">Scraper</th></tr></thead>
+      <thead><tr>${state.selectMode ? "<th></th>" : ""}<th>Title</th><th>Year</th><th>Studio</th><th>Format</th><th>Organized</th><th class="right">Size</th><th class="right">Scraper</th></tr></thead>
       <tbody>
-        ${state.movies.map((m) => `
+        ${pageMovies.map((m) => {
+          const isSel = state.selectedIds.has(m.id);
+          return `
           <tr class="clickable" data-open-movie="${m.id}">
+            ${state.selectMode ? `<td>${isSel ? "☑" : "☐"}</td>` : ""}
             <td><strong>${esc(m.title)}</strong></td>
             <td class="muted">${m.year || "—"}</td>
             <td class="muted">${esc(m.studio || "—")}</td>
             <td><span class="${badgeClass(m.status.best_format)}">${m.status.best_format}</span>${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
-            <td class="mono small muted">${m.files.map((f) => "." + f.ext).join(", ")}</td>
+            <td>${m.organized ? `<span class="badge badge-dvd9">✓ Yes</span>` : `<span class="muted small">No</span>`}</td>
             <td class="right mono small">${m.status.total_size_gb.toFixed(2)} GB</td>
             <td class="right muted small">${esc(m.scraper_source || "—")}</td>
-          </tr>`).join("")}
+          </tr>`;
+        }).join("")}
       </tbody>
     </table></div>`;
   }
@@ -271,7 +327,7 @@ function renderMovieDetailView() {
     <div class="stack gap-md">
       <div class="row wrap justify-between gap-sm divider-bottom">
         <div class="row wrap gap-sm">
-          <button id="backMoviesBtn" class="btn btn-secondary">← Back to Library</button>
+          <button id="backMoviesBtn" class="btn btn-secondary">← Back</button>
           <div>
             <div class="row wrap gap-xs">
               <h1 style="margin:0;font-size:20px">${esc(m.title)}</h1>
@@ -282,7 +338,10 @@ function renderMovieDetailView() {
             <div class="muted small">${esc(m.studio || "Unknown Studio")} ${m.director ? "· Directed by " + esc(m.director) : ""} ${m.runtime ? "· " + m.runtime + " min" : ""}</div>
           </div>
         </div>
-        <div class="row gap-sm">
+        <div class="row wrap gap-sm">
+          <button id="toggleOrganizedBtn" class="btn ${m.organized ? "btn-secondary" : "btn-secondary"}" style="${m.organized ? "border-color:var(--dvd9-bd);color:var(--dvd9-fg)" : ""}">
+            ${m.organized ? "✓ Organized" : "Mark Organized"}
+          </button>
           <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
           ${!st.has_dvd9 ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
         </div>
@@ -474,7 +533,7 @@ function renderPerformerDetailView() {
     <div class="stack gap-md">
       <div class="row wrap justify-between gap-sm divider-bottom">
         <div class="row gap-sm">
-          <button id="backPerformersBtn" class="btn btn-secondary">← Back to Performers</button>
+          <button id="backPerformersBtn" class="btn btn-secondary">← Back</button>
           <div>
             <h1 style="margin:0;font-size:20px">${esc(p.name)}</h1>
             <div class="muted small">${esc(p.country || "")} ${p.born ? "· Born " + esc(p.born) : ""} · ${p.movie_count} movies</div>
@@ -696,6 +755,11 @@ function renderSettingsView() {
                   <input type="checkbox" data-toggle-scraper="${s.id}" ${s.enabled ? "checked" : ""} />
                   <strong>${esc(s.name)}</strong>
                   <span class="badge">${esc(s.type)}</span>
+                  <select class="select" data-scraper-scope="${s.id}" style="min-width:110px;padding:3px 6px;font-size:11.5px" title="Scraper scope">
+                    <option value="both" ${(s.scope || "both") === "both" ? "selected" : ""}>Movies + Performers</option>
+                    <option value="movies" ${s.scope === "movies" ? "selected" : ""}>Movies only</option>
+                    <option value="performers" ${s.scope === "performers" ? "selected" : ""}>Performers only</option>
+                  </select>
                 </div>
                 <div class="mono muted small" style="word-break:break-all">${esc(s.source)}</div>
                 ${s.builtin ? `
@@ -810,12 +874,64 @@ function render() {
 }
 
 function bindEvents() {
-  // Movies filters
-  document.querySelectorAll("[data-fmt]").forEach((b) => (b.onclick = () => { state.format = b.dataset.fmt; loadCurrentTab(); }));
+  // Movies filters, pagination & multi-select
+  document.querySelectorAll("[data-fmt]").forEach((b) => (b.onclick = () => { state.format = b.dataset.fmt; state.page = 1; loadCurrentTab(); }));
+  const orgSel = document.getElementById("orgSelect");
+  if (orgSel) orgSel.onchange = (e) => { state.organized = e.target.value; state.page = 1; loadCurrentTab(); };
   const extSel = document.getElementById("extSelect");
-  if (extSel) extSel.onchange = (e) => { state.ext = e.target.value; loadCurrentTab(); };
+  if (extSel) extSel.onchange = (e) => { state.ext = e.target.value; state.page = 1; loadCurrentTab(); };
   const sortSel = document.getElementById("sortSelect");
-  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; loadCurrentTab(); };
+  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.page = 1; loadCurrentTab(); };
+  const perPageSel = document.getElementById("perPageSelect");
+  if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; render(); };
+  const prevBtn = document.getElementById("prevPageBtn");
+  if (prevBtn) prevBtn.onclick = () => { if (state.page > 1) { state.page--; render(); window.scrollTo({ top: 0, behavior: "smooth" }); } };
+  const nextBtn = document.getElementById("nextPageBtn");
+  if (nextBtn) nextBtn.onclick = () => {
+    const maxP = Math.max(1, Math.ceil(state.movies.length / state.perPage));
+    if (state.page < maxP) { state.page++; render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
+  };
+  const toggleSelMode = document.getElementById("toggleSelectModeBtn");
+  if (toggleSelMode) toggleSelMode.onclick = () => {
+    state.selectMode = !state.selectMode;
+    if (!state.selectMode) state.selectedIds.clear();
+    render();
+  };
+  const selAllPage = document.getElementById("selAllPageBtn");
+  if (selAllPage) selAllPage.onclick = () => {
+    const startIdx = (state.page - 1) * state.perPage;
+    state.movies.slice(startIdx, startIdx + state.perPage).forEach((m) => state.selectedIds.add(m.id));
+    render();
+  };
+  const selClear = document.getElementById("selClearBtn");
+  if (selClear) selClear.onclick = () => { state.selectedIds.clear(); render(); };
+  const bulkOrg = async (val) => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    try {
+      await api("/api/movies/bulk-organized", { method: "POST", body: JSON.stringify({ ids, organized: val }) });
+      toast(`${ids.length} movie(s) marked ${val ? "Organized" : "Unorganized"}`);
+      state.selectedIds.clear();
+      loadCurrentTab();
+    } catch (e) { toast(e.message); }
+  };
+  const bulkOrgYes = document.getElementById("bulkOrgYesBtn");
+  if (bulkOrgYes) bulkOrgYes.onclick = () => bulkOrg(true);
+  const bulkOrgNo = document.getElementById("bulkOrgNoBtn");
+  if (bulkOrgNo) bulkOrgNo.onclick = () => bulkOrg(false);
+  const bulkIdentify = document.getElementById("bulkIdentifyBtn");
+  if (bulkIdentify) bulkIdentify.onclick = async () => {
+    const ids = [...state.selectedIds];
+    if (!ids.length) return;
+    try {
+      const res = await api("/api/movies/identify", { method: "POST", body: JSON.stringify({ ids }) });
+      toast(`Identify started for ${res.queued} movie(s) — check Tasks & Logs`);
+      state.selectMode = false;
+      state.selectedIds.clear();
+      render();
+    } catch (e) { toast(e.message); }
+  };
+
   const vg = document.getElementById("viewGridBtn");
   if (vg) vg.onclick = () => { state.viewMode = "grid"; render(); };
   const vt = document.getElementById("viewTableBtn");
@@ -823,14 +939,60 @@ function bindEvents() {
   document.querySelectorAll("[data-clear]").forEach((b) => (b.onclick = () => {
     if (b.dataset.clear === "tag") state.tagFilter = "";
     if (b.dataset.clear === "performer") state.performerFilter = "";
+    state.page = 1;
     loadCurrentTab();
   }));
 
-  // Open Movie / Performer
-  document.querySelectorAll("[data-open-movie]").forEach((el) => (el.onclick = async () => {
-    try {
+  const pushHistory = () => {
+    if (state.selectedMovie) {
+      state.navHistory.push({ view: "movie", id: state.selectedMovie.id, detailTab: state.detailTab });
+    } else if (state.selectedPerformer) {
+      state.navHistory.push({ view: "performer", id: state.selectedPerformer.id, perfDetailTab: state.perfDetailTab });
+    } else {
+      state.navHistory.push({ view: "tab", tab: state.tab });
+    }
+  };
+
+  const goBack = async () => {
+    const prev = state.navHistory.pop();
+    if (!prev || prev.view === "tab") {
+      state.selectedMovie = null;
       state.selectedPerformer = null;
-      state.selectedMovie = await api(`/api/movies/${el.dataset.openMovie}`);
+      state.tab = (prev && prev.tab) || state.tab || "movies";
+      await loadCurrentTab();
+      return;
+    }
+    try {
+      if (prev.view === "movie") {
+        state.selectedPerformer = null;
+        state.selectedMovie = await api(`/api/movies/${prev.id}`);
+        state.detailTab = prev.detailTab || "details";
+      } else if (prev.view === "performer") {
+        state.selectedMovie = null;
+        state.selectedPerformer = await api(`/api/performers/${prev.id}`);
+        state.perfDetailTab = prev.perfDetailTab || "movies";
+      }
+      render();
+    } catch (e) {
+      state.selectedMovie = null;
+      state.selectedPerformer = null;
+      loadCurrentTab();
+    }
+  };
+
+  // Open Movie / Performer (respects multi-select mode in Movies grid)
+  document.querySelectorAll("[data-open-movie]").forEach((el) => (el.onclick = async () => {
+    const mid = Number(el.dataset.openMovie);
+    if (state.selectMode && !state.selectedMovie && !state.selectedPerformer && state.tab === "movies") {
+      if (state.selectedIds.has(mid)) state.selectedIds.delete(mid);
+      else state.selectedIds.add(mid);
+      render();
+      return;
+    }
+    try {
+      pushHistory();
+      state.selectedPerformer = null;
+      state.selectedMovie = await api(`/api/movies/${mid}`);
       state.selectedFileIdx = 0;
       state.detailTab = "details";
       state.streamDvdActive = false;
@@ -841,10 +1003,10 @@ function bindEvents() {
   }));
   document.querySelectorAll("[data-open-performer]").forEach((el) => (el.onclick = async () => {
     try {
+      pushHistory();
       state.selectedMovie = null;
       state.selectedPerformer = await api(`/api/performers/${el.dataset.openPerformer}`);
       state.perfDetailTab = "movies";
-      state.tab = "performers";
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) { toast(e.message); }
@@ -852,7 +1014,19 @@ function bindEvents() {
 
   // Movie detail controls
   const backM = document.getElementById("backMoviesBtn");
-  if (backM) backM.onclick = () => { state.selectedMovie = null; state.tab = "movies"; loadCurrentTab(); };
+  if (backM) backM.onclick = goBack;
+  const toggleOrgBtn = document.getElementById("toggleOrganizedBtn");
+  if (toggleOrgBtn) toggleOrgBtn.onclick = async () => {
+    const next = !state.selectedMovie.organized;
+    try {
+      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ organized: next }),
+      });
+      toast(next ? "Marked as Organized" : "Marked as Unorganized");
+      render();
+    } catch (e) { toast(e.message); }
+  };
   document.querySelectorAll("[data-select-file]").forEach((b) => (b.onclick = () => {
     state.selectedFileIdx = Number(b.dataset.selectFile);
     state.streamDvdActive = false;
@@ -932,7 +1106,7 @@ function bindEvents() {
 
   // Performer detail controls
   const backP = document.getElementById("backPerformersBtn");
-  if (backP) backP.onclick = () => { state.selectedPerformer = null; state.tab = "performers"; loadCurrentTab(); };
+  if (backP) backP.onclick = goBack;
   document.querySelectorAll("[data-perf-tab]").forEach((b) => (b.onclick = () => { state.perfDetailTab = b.dataset.perfTab; render(); }));
   const scrapePerf = () => openScrapeModal("performer", state.selectedPerformer);
   const spBtn = document.getElementById("scrapePerformerBtn");
@@ -1003,6 +1177,11 @@ function bindEvents() {
   // Settings: scrapers
   document.querySelectorAll("[data-toggle-scraper]").forEach((chk) => (chk.onchange = async () => {
     await api(`/api/scrapers/${chk.dataset.toggleScraper}`, { method: "PATCH", body: JSON.stringify({ enabled: chk.checked }) });
+    loadCurrentTab();
+  }));
+  document.querySelectorAll("[data-scraper-scope]").forEach((sel) => (sel.onchange = async () => {
+    await api(`/api/scrapers/${sel.dataset.scraperScope}`, { method: "PATCH", body: JSON.stringify({ scope: sel.value }) });
+    toast(`Scraper scope set to: ${sel.value}`);
     loadCurrentTab();
   }));
   document.querySelectorAll("[data-save-key]").forEach((btn) => (btn.onclick = async () => {
@@ -1145,8 +1324,9 @@ async function openFolderBrowser(path) {
 }
 
 // ---------- Global Listeners ----------
-document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; state.tab = "movies"; loadCurrentTab(); };
+document.getElementById("brandHome").onclick = () => { state.navHistory = []; state.selectedMovie = null; state.selectedPerformer = null; state.tab = "movies"; loadCurrentTab(); };
 document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () => {
+  state.navHistory = [];
   state.selectedMovie = null;
   state.selectedPerformer = null;
   state.tab = b.dataset.tab;
@@ -1266,7 +1446,11 @@ async function openScrapeModal(kind, entity) {
   document.getElementById("scrapeModalTitle").textContent = kind === "movie" ? `Scrape Movie: ${entity.title}` : `Scrape Performer: ${entity.name}`;
   document.getElementById("smQueryInput").value = kind === "movie" ? entity.title : entity.name;
   const sel = document.getElementById("smScraperSelect");
-  const enabled = state.scrapers.filter((s) => s.enabled);
+  const enabled = state.scrapers.filter((s) => {
+    if (!s.enabled) return false;
+    const sc = (s.scope || "both").toLowerCase();
+    return sc === "both" || (kind === "movie" ? sc === "movies" : sc === "performers");
+  });
   sel.innerHTML = `<option value="ALL">All Enabled Scrapers</option>` + enabled.map((s) => `<option value="${s.id}">${esc(s.name)} (${esc(s.type)})</option>`).join("");
   document.getElementById("smCandidates").innerHTML = `<div class="muted small" style="padding:8px">Click <strong>Search</strong> to fetch candidates.</div>`;
   document.getElementById("smPreviewPane").innerHTML = `<div class="muted small">Select a candidate on the left to preview full details before applying.</div>`;

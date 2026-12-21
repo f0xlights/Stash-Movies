@@ -162,7 +162,7 @@
 
   <!-- Stash-Style Scrape With Preview Modal (Movies & Performers) -->
   <div id="scrapeModal" class="modal-backdrop hidden">
-    <div class="modal-card" style="max-width:920px">
+    <div class="modal-card" style="max-width:1180px;width:96vw;max-height:92vh;min-height:74vh">
       <div class="modal-head">
         <div>
           <h3 id="scrapeModalTitle">Scrape with…</h3>
@@ -183,9 +183,9 @@
         <button id="smSearchBtn" type="button" class="btn btn-primary">Search</button>
       </div>
 
-      <div class="grid-2" style="grid-template-columns:minmax(220px,310px) minmax(0,1fr);align-items:start">
-        <div id="smCandidates" class="stack gap-xs" style="max-height:420px;overflow-y:auto"></div>
-        <div id="smPreviewPane" class="panel" style="min-height:220px">
+      <div class="grid-2 flex-1" style="grid-template-columns:minmax(260px,360px) minmax(0,1fr);align-items:start;min-height:0">
+        <div id="smCandidates" class="stack gap-xs" style="max-height:60vh;overflow-y:auto;padding-right:4px"></div>
+        <div id="smPreviewPane" class="panel" style="min-height:360px;max-height:60vh;overflow-y:auto">
           <div class="muted small">Select a candidate on the left to preview full details before applying.</div>
         </div>
       </div>

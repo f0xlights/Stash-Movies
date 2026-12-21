@@ -59,6 +59,7 @@ class Database:
                     scraper_source TEXT DEFAULT '',
                     scraper_id TEXT DEFAULT '',
                     tags_json TEXT DEFAULT '[]',
+                    organized INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -143,6 +144,7 @@ class Database:
                     source TEXT NOT NULL,
                     api_key TEXT DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
+                    scope TEXT NOT NULL DEFAULT 'both',  -- both | movies | performers
                     priority INTEGER NOT NULL DEFAULT 10,
                     detail TEXT DEFAULT '',
                     builtin INTEGER NOT NULL DEFAULT 0,
@@ -164,6 +166,14 @@ class Database:
                 );
                 """
             )
+            # Safe migrations for existing Unraid SQLite databases
+            movie_cols = {r[1] for r in conn.execute("PRAGMA table_info(movies)").fetchall()}
+            if "organized" not in movie_cols:
+                conn.execute("ALTER TABLE movies ADD COLUMN organized INTEGER NOT NULL DEFAULT 0")
+            scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
+            if "scope" not in scraper_cols:
+                conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
+
             now = utc_now()
             # Pre-seed StashApp CommunityScrapers repository if none exist
             repo_count = conn.execute("SELECT COUNT(*) FROM scraper_repos").fetchone()[0]
@@ -228,6 +238,7 @@ class Database:
         ext: str = "ALL",
         tag: str = "",
         performer: str = "",
+        organized: str = "ALL",
         sort: str = "title",
     ) -> list[dict[str, Any]]:
         with self.connect() as conn:
@@ -237,6 +248,7 @@ class Database:
         q = search.strip().lower()
         fmt = fmt.upper()
         ext = ext.upper()
+        org = organized.upper()
 
         result = []
         for m in movies:
@@ -250,6 +262,10 @@ class Database:
             if fmt == "BOTH" and not st["has_both"]:
                 continue
             if ext != "ALL" and not any(f["ext"].upper() == ext for f in m["files"]):
+                continue
+            if org == "YES" and not m["organized"]:
+                continue
+            if org == "NO" and m["organized"]:
                 continue
             if tag and tag not in m["tags"]:
                 continue
@@ -370,6 +386,7 @@ class Database:
             "scraper_source": row["scraper_source"] or "",
             "scraper_id": row["scraper_id"] or "",
             "tags": tags,
+            "organized": bool(row["organized"]) if "organized" in row.keys() else False,
             "files": files,
             "performers": performers,
             "status": {
@@ -485,13 +502,14 @@ class Database:
             scraper_id = data.get("scraper_id", row["scraper_id"])
             tags = data.get("tags")
             tags_json = json.dumps(tags) if isinstance(tags, list) else row["tags_json"]
+            organized = row["organized"] if "organized" not in data else (1 if data["organized"] else 0)
 
             conn.execute(
                 """
                 UPDATE movies
                 SET title=?, sort_title=?, year=?, studio=?, director=?, runtime=?, rating=?,
                     summary=?, poster_url=?, poster_path=?, scraper_source=?, scraper_id=?,
-                    tags_json=?, updated_at=?
+                    tags_json=?, organized=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -508,6 +526,7 @@ class Database:
                     scraper_source,
                     scraper_id,
                     tags_json,
+                    organized,
                     now,
                     movie_id,
                 ),
@@ -834,12 +853,28 @@ class Database:
             enabled = row["enabled"] if "enabled" not in data else (1 if data["enabled"] else 0)
             api_key = row["api_key"] if "api_key" not in data else str(data["api_key"]).strip()
             source = row["source"] if "source" not in data else str(data["source"]).strip()
+            scope = row["scope"] if "scope" not in data else str(data["scope"]).strip().lower()
+            if scope not in ("both", "movies", "performers"):
+                scope = "both"
             conn.execute(
-                "UPDATE scrapers SET enabled=?, api_key=?, source=? WHERE id=?",
-                (enabled, api_key, source, scraper_id),
+                "UPDATE scrapers SET enabled=?, api_key=?, source=?, scope=? WHERE id=?",
+                (enabled, api_key, source, scope, scraper_id),
             )
             conn.commit()
             return dict(conn.execute("SELECT * FROM scrapers WHERE id = ?", (scraper_id,)).fetchone())
+
+    def bulk_set_organized(self, movie_ids: list[int], organized: bool) -> int:
+        if not movie_ids:
+            return 0
+        now = utc_now()
+        placeholders = ",".join("?" for _ in movie_ids)
+        with _lock, self.connect() as conn:
+            cur = conn.execute(
+                f"UPDATE movies SET organized=?, updated_at=? WHERE id IN ({placeholders})",
+                [1 if organized else 0, now, *[int(i) for i in movie_ids]],
+            )
+            conn.commit()
+            return cur.rowcount
 
     def delete_scraper(self, scraper_id: int) -> bool:
         with _lock, self.connect() as conn:

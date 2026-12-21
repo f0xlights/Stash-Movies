@@ -63,12 +63,17 @@ def _stashbox_headers(endpoint: str, api_key: str) -> dict[str, str]:
     return headers
 
 
+def _scraper_allows(s: dict[str, Any], target: str) -> bool:
+    scope = (s.get("scope") or "both").lower()
+    return scope == "both" or scope == target
+
+
 def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
     query = query.strip()
     if not query:
         return []
 
-    scrapers = [s for s in db.list_scrapers() if s["enabled"]]
+    scrapers = [s for s in db.list_scrapers() if s["enabled"] and _scraper_allows(s, "movies")]
     if scraper_name and scraper_name.upper() != "ALL":
         target = scraper_name.lower()
         scrapers = [
@@ -103,7 +108,7 @@ def search_performers(db: Database, query: str, scraper_name: str = "ALL") -> li
     query = query.strip()
     if not query:
         return []
-    scrapers = [s for s in db.list_scrapers() if s["enabled"]]
+    scrapers = [s for s in db.list_scrapers() if s["enabled"] and _scraper_allows(s, "performers")]
     if scraper_name and scraper_name.upper() != "ALL":
         target = scraper_name.lower()
         scrapers = [s for s in scrapers if str(s["id"]) == target or target in s["name"].lower() or target == s["type"].lower()]
@@ -230,7 +235,7 @@ def fetch_movie_details(
     scraper_id: int | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Return (movie_data, last_error)."""
-    scrapers = [s for s in db.list_scrapers() if s["enabled"]]
+    scrapers = [s for s in db.list_scrapers() if s["enabled"] and _scraper_allows(s, "movies")]
     if scraper_id is not None:
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []
@@ -274,7 +279,7 @@ def fetch_performer_details(
     name: str,
     scraper_id: int | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    scrapers = [s for s in db.list_scrapers() if s["enabled"]]
+    scrapers = [s for s in db.list_scrapers() if s["enabled"] and _scraper_allows(s, "performers")]
     if scraper_id is not None:
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []

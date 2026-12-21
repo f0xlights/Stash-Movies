@@ -24,7 +24,8 @@ HEADERS = {
 
 def search_cover_images(query: str, limit: int = 24) -> list[dict[str, Any]]:
     """Search real DVD front covers without any API key via AdultDVDMarketplace."""
-    query = query.strip()
+    query = re.sub(r"[#:!?\"'()\[\]{}*^~`|\\/]+", " ", query or "")
+    query = re.sub(r"\s{2,}", " ", query).strip()
     if not query:
         return []
 

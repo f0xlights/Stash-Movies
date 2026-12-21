@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 import urllib.error
@@ -68,8 +69,15 @@ def _scraper_allows(s: dict[str, Any], target: str) -> bool:
     return scope == "both" or scope == target
 
 
+def _sanitize_query(query: str) -> str:
+    """Strip special characters like #, :, !, ?, quotes, brackets before searching scrapers."""
+    q = re.sub(r"[#:!?\"'()\[\]{}*^~`|\\/]+", " ", query or "")
+    q = re.sub(r"\s{2,}", " ", q).strip()
+    return q or (query or "").strip()
+
+
 def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
-    query = query.strip()
+    query = _sanitize_query(query)
     if not query:
         return []
 
@@ -105,7 +113,7 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
 
 
 def search_performers(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
-    query = query.strip()
+    query = _sanitize_query(query)
     if not query:
         return []
     scrapers = [s for s in db.list_scrapers() if s["enabled"] and _scraper_allows(s, "performers")]
@@ -262,7 +270,7 @@ def fetch_movie_details(
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []
 
-    query = f"{title} {year}" if year else title
+    query = _sanitize_query(f"{title} {year}" if year else title)
     last_error = ""
     for s in scrapers:
         try:

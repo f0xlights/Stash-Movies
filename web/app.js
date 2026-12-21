@@ -1157,10 +1157,12 @@ function bindEvents() {
     } catch (err) { toast(err.message); }
   };
 
+const sanitizeQuery = (s) => String(s || "").replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ").replace(/\s{2,}/g, " ").trim();
+
   const openDdgBtn = document.getElementById("openDdgCoverBtn");
   if (openDdgBtn) openDdgBtn.onclick = () => {
     const m = state.selectedMovie;
-    document.getElementById("ddgQueryInput").value = m.title;
+    document.getElementById("ddgQueryInput").value = sanitizeQuery(m.title);
     document.getElementById("ddgModal").classList.remove("hidden");
     runDdgSearch();
   };
@@ -1507,7 +1509,7 @@ async function openScrapeModal(kind, entity) {
   }
   state.scrapeCtx = { kind, id: entity.id, candidates: [], preview: null };
   document.getElementById("scrapeModalTitle").textContent = kind === "movie" ? `Scrape Movie: ${entity.title}` : `Scrape Performer: ${entity.name}`;
-  document.getElementById("smQueryInput").value = kind === "movie" ? entity.title : entity.name;
+  document.getElementById("smQueryInput").value = String(kind === "movie" ? entity.title : entity.name).replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ").replace(/\s{2,}/g, " ").trim();
   const sel = document.getElementById("smScraperSelect");
   const enabled = state.scrapers.filter((s) => {
     if (!s.enabled) return false;
@@ -1811,12 +1813,11 @@ async function runDdgSearch() {
     }
     grid.innerHTML = items.map((it, i) => `
       <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}">
-        <div class="poster-box">
-          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" />
-          ${it.width && it.height ? `<span class="badge badge-dark badge-tr mono">${it.width}×${it.height}</span>` : ""}
+        <div class="poster-box" style="aspect-ratio:2/3;background:#0a0e16">
+          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="object-fit:contain;width:100%;height:100%" />
         </div>
         <div class="card-body">
-          <div class="card-title" style="font-size:11.5px">${esc(it.title || it.source || "Image")}</div>
+          <div class="card-title" style="font-size:12.5px;white-space:normal;line-height:1.3">${esc(it.title || it.source || "Image")}</div>
         </div>
       </button>`).join("");
     grid.querySelectorAll("[data-ddg-pick]").forEach((btn) => (btn.onclick = async () => {

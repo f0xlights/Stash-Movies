@@ -159,6 +159,29 @@
     </div>
   </div>
 
+  <!-- Clear Database Confirmation Modal -->
+  <div id="clearDbModal" class="modal-backdrop hidden">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <div>
+          <h3>Clear Database &amp; Downloaded Files?</h3>
+          <p class="muted small">This permanently deletes all movies, media file records, performers, wishlist entries, and cached poster/performer images.</p>
+        </div>
+        <button id="closeClearDbModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+
+      <label class="row gap-sm" style="cursor:pointer;font-size:13px">
+        <input id="clearIncludeConfig" type="checkbox" />
+        <span>Also reset configured <span class="mono">/media</span> folders &amp; external scrapers</span>
+      </label>
+
+      <div class="row justify-end gap-sm pt-md divider-top">
+        <button id="cancelClearDbBtn" type="button" class="btn btn-secondary">Cancel</button>
+        <button id="confirmClearDbBtn" type="button" class="btn btn-danger">Clear Database</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <script src="/app.js"></script>

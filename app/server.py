@@ -308,15 +308,20 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/scan":
             return self._send_json(scan_library(self.server.db))
 
+        if path == "/api/database/clear":
+            res = self.server.db.clear_database(include_config=bool(body.get("include_config", False)))
+            return self._send_json(res)
+
         m = re.fullmatch(r"/api/movies/(\d+)/scrape", path)
         if m:
             mid = int(m.group(1))
             movie = self.server.db.get_movie(mid)
             if not movie:
                 return self._send_json({"error": "Movie not found"}, 404)
-            res = fetch_movie_details(self.server.db, movie["title"], movie["year"], body.get("scraper_id"))
+            res, err = fetch_movie_details(self.server.db, movie["title"], movie["year"], body.get("scraper_id"))
             if not res:
-                return self._send_json({"error": "No scraper matched this movie (check API keys or external YAML scrapers)."}, 404)
+                detail = f" ({err})" if err else ""
+                return self._send_json({"error": f"No scraper matched \"{movie['title']}\"{detail}"}, 404)
             updated = self.server.db.update_movie(mid, res)
             return self._send_json(updated)
 
@@ -326,9 +331,10 @@ class Handler(BaseHTTPRequestHandler):
             perf = self.server.db.get_performer(pid)
             if not perf:
                 return self._send_json({"error": "Performer not found"}, 404)
-            res = fetch_performer_details(self.server.db, perf["name"], body.get("scraper_id"))
+            res, err = fetch_performer_details(self.server.db, perf["name"], body.get("scraper_id"))
             if not res:
-                return self._send_json({"error": "No scraper matched this performer."}, 404)
+                detail = f" ({err})" if err else ""
+                return self._send_json({"error": f"No scraper matched \"{perf['name']}\"{detail}"}, 404)
             updated = self.server.db.update_performer(pid, res)
             return self._send_json(updated)
 
@@ -361,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/scrapers/(\d+)/test", path)
         if m:
-            res = test_scraper(self.server.db, int(m.group(1)), body.get("query", "Heat"))
+            res = test_scraper(self.server.db, int(m.group(1)), str(body.get("query") or "Heat"))
             return self._send_json(res, 200 if res.get("ok") else 400)
 
         return self._send_json({"error": "Endpoint not found"}, 404)

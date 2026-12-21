@@ -794,3 +794,42 @@ class Database:
             cur = conn.execute("DELETE FROM scrapers WHERE id = ? AND builtin = 0", (scraper_id,))
             conn.commit()
             return cur.rowcount > 0
+
+    def clear_database(self, include_config: bool = False) -> dict[str, int]:
+        """Delete all library rows and cached poster/performer files."""
+        removed_files = 0
+        for folder in (self.posters_dir, self.performers_dir):
+            if folder.exists():
+                for item in folder.iterdir():
+                    if item.is_file():
+                        try:
+                            item.unlink()
+                            removed_files += 1
+                        except OSError:
+                            pass
+
+        with _lock, self.connect() as conn:
+            movies_n = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
+            files_n = conn.execute("SELECT COUNT(*) FROM media_files").fetchone()[0]
+            perfs_n = conn.execute("SELECT COUNT(*) FROM performers").fetchone()[0]
+            wl_n = conn.execute("SELECT COUNT(*) FROM wishlist").fetchone()[0]
+
+            conn.execute("DELETE FROM movie_performers")
+            conn.execute("DELETE FROM media_files")
+            conn.execute("DELETE FROM movies")
+            conn.execute("DELETE FROM performers")
+            conn.execute("DELETE FROM wishlist")
+
+            if include_config:
+                conn.execute("DELETE FROM library_folders")
+                conn.execute("DELETE FROM scrapers WHERE builtin = 0")
+
+            conn.commit()
+
+        return {
+            "movies_removed": movies_n,
+            "media_files_removed": files_n,
+            "performers_removed": perfs_n,
+            "wishlist_removed": wl_n,
+            "cached_files_removed": removed_files,
+        }

@@ -18,6 +18,7 @@ const state = {
   scrapers: [],
   scrapersDir: "/config/scrapers",
   scraperTestResult: null,
+  scraperTestQuery: "Heat",
   selectedMovie: null,
   selectedFileIdx: 0,
   detailTab: "details",
@@ -582,6 +583,10 @@ function renderSettingsView() {
           <span class="badge">${state.scrapers.filter((s) => s.enabled).length} enabled</span>
         </div>
 
+        <div class="row gap-sm">
+          <input id="scraperTestQueryInput" class="input flex-1" type="text" value="${esc(state.scraperTestQuery)}" placeholder="Test query (e.g. 5 guy cream pie 10)" />
+        </div>
+
         <div class="stack gap-xs">
           ${state.scrapers.map((s) => `
             <div class="list-item">
@@ -635,6 +640,17 @@ function renderSettingsView() {
             <button type="submit" class="btn btn-primary">+ Add</button>
           </div>
         </form>
+      </div>
+
+      <!-- Danger Zone: Clear Database -->
+      <div class="panel stack gap-sm" style="grid-column: 1 / -1; border-color: var(--danger-bd)">
+        <div class="row wrap justify-between gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px;color:var(--danger-fg)">Clear Database</h2>
+            <p class="muted small" style="margin:2px 0 0">Delete all movies, performers, wishlist items, and downloaded images in <span class="mono">/config/posters</span> and <span class="mono">/config/performers</span>.</p>
+          </div>
+          <button type="button" id="openClearDbBtn" class="btn btn-danger">Clear Database</button>
+        </div>
       </div>
     </div>`;
 }
@@ -840,14 +856,22 @@ function bindEvents() {
     toast("API key saved");
     loadCurrentTab();
   }));
+  const testQueryInp = document.getElementById("scraperTestQueryInput");
+  if (testQueryInp) testQueryInp.oninput = (e) => { state.scraperTestQuery = e.target.value; };
   document.querySelectorAll("[data-test-scraper]").forEach((btn) => (btn.onclick = async () => {
+    const q = (state.scraperTestQuery || "Heat").trim() || "Heat";
     try {
-      state.scraperTestResult = await api(`/api/scrapers/${btn.dataset.testScraper}/test`, { method: "POST", body: JSON.stringify({ query: "Heat" }) });
+      state.scraperTestResult = await api(`/api/scrapers/${btn.dataset.testScraper}/test`, { method: "POST", body: JSON.stringify({ query: q }) });
     } catch (e) {
       state.scraperTestResult = { ok: false, error: e.message };
     }
     render();
   }));
+  const openClearDb = document.getElementById("openClearDbBtn");
+  if (openClearDb) openClearDb.onclick = () => {
+    document.getElementById("clearIncludeConfig").checked = false;
+    document.getElementById("clearDbModal").classList.remove("hidden");
+  };
   const clearTest = document.getElementById("clearTestBtn");
   if (clearTest) clearTest.onclick = () => { state.scraperTestResult = null; render(); };
   document.querySelectorAll("[data-del-scraper]").forEach((btn) => (btn.onclick = async () => {
@@ -1027,6 +1051,27 @@ document.getElementById("fbSelectBtn").onclick = async () => {
   document.getElementById("folderBrowserModal").classList.add("hidden");
   toast(`Added ${state.fbCurrentPath}`);
   loadCurrentTab();
+};
+
+const closeClearDb = () => document.getElementById("clearDbModal").classList.add("hidden");
+document.getElementById("closeClearDbModal").onclick = closeClearDb;
+document.getElementById("cancelClearDbBtn").onclick = closeClearDb;
+document.getElementById("confirmClearDbBtn").onclick = async () => {
+  const includeConfig = document.getElementById("clearIncludeConfig").checked;
+  try {
+    const res = await api("/api/database/clear", {
+      method: "POST",
+      body: JSON.stringify({ include_config: includeConfig }),
+    });
+    closeClearDb();
+    state.selectedMovie = null;
+    state.selectedPerformer = null;
+    state.scraperTestResult = null;
+    toast(`Cleared: ${res.movies_removed} movies, ${res.performers_removed} performers, ${res.cached_files_removed} cached files`);
+    loadCurrentTab();
+  } catch (e) {
+    toast(e.message);
+  }
 };
 
 // Initial load

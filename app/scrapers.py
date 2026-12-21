@@ -1,4 +1,4 @@
-"""Scraper engine: built-in TMDB & OMDb, Stash-Box GraphQL, External YAML & CLI scrapers."""
+"""Scraper engine: built-in TMDB & OMDb, Stash-Box GraphQL (StashDB / TPDB), External YAML, JSON API & CLI."""
 
 from __future__ import annotations
 
@@ -19,13 +19,13 @@ except ImportError:
     yaml = None
 
 
-def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 12) -> Any:
+def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": "StashMoviesLite/1.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 12) -> Any:
+def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -33,12 +33,28 @@ def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] |
         method="POST",
         headers={
             "Content-Type": "application/json",
+            "Accept": "application/json",
             "User-Agent": "StashMoviesLite/1.0",
             **(headers or {}),
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:400]
+        raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
+
+
+def _stashbox_headers(endpoint: str, api_key: str) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if not api_key:
+        return headers
+    # StashDB uses ApiKey; some TPDB / proxy endpoints also accept Authorization: Bearer
+    headers["ApiKey"] = api_key
+    if "theporndb" in endpoint.lower() or "metadataapi" in endpoint.lower():
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
 
 
 def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
@@ -48,7 +64,11 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
 
     scrapers = [s for s in db.list_scrapers() if s["enabled"]]
     if scraper_name and scraper_name.upper() != "ALL":
-        scrapers = [s for s in scrapers if scraper_name.lower() in s["name"].lower() or scraper_name.lower() == s["type"].lower()]
+        target = scraper_name.lower()
+        scrapers = [
+            s for s in scrapers
+            if target in s["name"].lower() or target == s["type"].lower()
+        ]
 
     results: list[dict[str, Any]] = []
     for s in scrapers:
@@ -58,68 +78,95 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
             elif s["name"].startswith("OMDb"):
                 results.extend(_omdb_search_movie(query, s["api_key"]))
             elif s["type"] == "Stash-Box":
-                results.extend(_stashbox_search_movie(query, s["source"], s["api_key"]))
+                results.extend(_stashbox_search_movie(query, s["source"], s["api_key"], s["name"]))
             elif s["type"] == "JSON API":
-                results.extend(_json_api_search(query, s["source"], s["api_key"]))
+                results.extend(_json_api_search(query, s["source"], s["api_key"], s["name"]))
             elif s["type"] == "YAML":
                 results.extend(_yaml_scraper_exec(s["source"], "search", query))
         except Exception:
             continue
-    return results[:24]
+    return results[:30]
 
 
-def fetch_movie_details(db: Database, title: str, year: int | None = None, scraper_id: int | None = None) -> dict[str, Any] | None:
+def fetch_movie_details(
+    db: Database,
+    title: str,
+    year: int | None = None,
+    scraper_id: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Return (movie_data, last_error)."""
     scrapers = [s for s in db.list_scrapers() if s["enabled"]]
     if scraper_id is not None:
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []
 
+    query = f"{title} {year}" if year else title
+    last_error = ""
     for s in scrapers:
         try:
             if s["name"].startswith("TheMovieDB") and s["api_key"]:
                 res = _tmdb_fetch_movie(title, year, s["api_key"])
                 if res:
-                    return res
+                    return res, ""
             elif s["name"].startswith("OMDb") and s["api_key"]:
                 res = _omdb_fetch_movie(title, year, s["api_key"])
                 if res:
-                    return res
+                    return res, ""
+            elif s["type"] == "Stash-Box":
+                res = _stashbox_fetch_movie(query, title, s["source"], s["api_key"], s["name"])
+                if res:
+                    return res, ""
+            elif s["type"] == "JSON API":
+                res = _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"])
+                if res:
+                    return res, ""
             elif s["type"] == "YAML":
-                items = _yaml_scraper_exec(s["source"], "movie", f"{title} {year or ''}".strip())
+                items = _yaml_scraper_exec(s["source"], "movie", query)
                 if items:
-                    return items[0]
+                    return items[0], ""
             elif s["type"] == "External CLI":
                 res = _cli_scraper_exec(s["source"], "movie", title, year)
                 if res:
-                    return res
-        except Exception:
+                    return res, ""
+        except Exception as exc:
+            last_error = f"{s['name']}: {exc}"
             continue
-    return None
+    return None, last_error
 
 
-def fetch_performer_details(db: Database, name: str, scraper_id: int | None = None) -> dict[str, Any] | None:
+def fetch_performer_details(
+    db: Database,
+    name: str,
+    scraper_id: int | None = None,
+) -> tuple[dict[str, Any] | None, str]:
     scrapers = [s for s in db.list_scrapers() if s["enabled"]]
     if scraper_id is not None:
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []
 
+    last_error = ""
     for s in scrapers:
         try:
             if s["name"].startswith("TheMovieDB") and s["api_key"]:
                 res = _tmdb_fetch_person(name, s["api_key"])
                 if res:
-                    return res
+                    return res, ""
+            elif s["type"] == "Stash-Box":
+                res = _stashbox_fetch_performer(name, s["source"], s["api_key"], s["name"])
+                if res:
+                    return res, ""
             elif s["type"] == "YAML":
                 items = _yaml_scraper_exec(s["source"], "performer", name)
                 if items:
-                    return items[0]
+                    return items[0], ""
             elif s["type"] == "External CLI":
                 res = _cli_scraper_exec(s["source"], "performer", name, None)
                 if res:
-                    return res
-        except Exception:
+                    return res, ""
+        except Exception as exc:
+            last_error = f"{s['name']}: {exc}"
             continue
-    return None
+    return None, last_error
 
 
 def test_scraper(db: Database, scraper_id: int, query: str = "Heat") -> dict[str, Any]:
@@ -130,38 +177,48 @@ def test_scraper(db: Database, scraper_id: int, query: str = "Heat") -> dict[str
     try:
         if s["name"].startswith("TheMovieDB"):
             if not s["api_key"]:
-                return {"ok": False, "error": "Missing TMDB API key (set in scraper settings or TMDB_API_KEY env)."}
+                return {"ok": False, "error": "Missing TMDB API key."}
             items = _tmdb_search_movie(query, s["api_key"])
         elif s["name"].startswith("OMDb"):
             if not s["api_key"]:
-                return {"ok": False, "error": "Missing OMDb API key (set in scraper settings or OMDB_API_KEY env)."}
+                return {"ok": False, "error": "Missing OMDb API key."}
             items = _omdb_search_movie(query, s["api_key"])
         elif s["type"] == "Stash-Box":
-            items = _stashbox_search_movie(query, s["source"], s["api_key"])
+            items = _stashbox_search_movie(query, s["source"], s["api_key"], s["name"])
         elif s["type"] == "YAML":
             p = Path(s["source"])
             if not p.exists():
                 return {"ok": False, "error": f"YAML scraper file not found at {s['source']}"}
             items = _yaml_scraper_exec(s["source"], "search", query)
             if not items:
-                return {"ok": True, "elapsed_ms": int((time.monotonic() - t0) * 1000), "match": f"Loaded YAML scraper: {p.name}", "details": "Valid file ready in /config/scrapers"}
+                return {
+                    "ok": True,
+                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                    "match": f"Loaded YAML scraper: {p.name}",
+                    "details": "Valid file ready in /config/scrapers",
+                }
         elif s["type"] == "JSON API":
-            items = _json_api_search(query, s["source"], s["api_key"])
+            items = _json_api_search(query, s["source"], s["api_key"], s["name"])
         else:
             p = Path(s["source"])
             if not p.exists():
                 return {"ok": False, "error": f"External CLI script not found: {s['source']}"}
-            return {"ok": True, "elapsed_ms": int((time.monotonic() - t0) * 1000), "match": f"Executable found: {p.name}", "details": "Ready to run on scrape requests"}
+            return {
+                "ok": True,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+                "match": f"Executable found: {p.name}",
+                "details": "Ready to run on scrape requests",
+            }
 
         ms = int((time.monotonic() - t0) * 1000)
         if not items:
-            return {"ok": False, "elapsed_ms": ms, "error": f'No results returned for "{query}"'}
+            return {"ok": False, "elapsed_ms": ms, "error": f'Connected, but 0 results returned for "{query}"'}
         top = items[0]
         return {
             "ok": True,
             "elapsed_ms": ms,
             "match": f'Matched: "{top["title"]}" ({top.get("year") or "?"}) — id: {top.get("scraper_id", "")}',
-            "details": f'Source: {top.get("scraper_source", s["name"])} · Studio: {top.get("studio") or "—"} · Poster: {"OK" if top.get("poster_url") else "none"}',
+            "details": f'Source: {top.get("scraper_source", s["name"])} · Studio: {top.get("studio") or "—"} · Poster: {"OK" if top.get("poster_url") else "none"} · ({len(items)} results)',
         }
     except Exception as exc:
         return {"ok": False, "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": str(exc)}
@@ -174,7 +231,7 @@ def _tmdb_search_movie(query: str, api_key: str) -> list[dict[str, Any]]:
     url = f"https://api.themoviedb.org/3/search/movie?api_key={urllib.parse.quote(api_key)}&query={urllib.parse.quote(query)}"
     data = _http_get_json(url)
     out = []
-    for r in (data.get("results") or [])[:8]:
+    for r in (data.get("results") or [])[:10]:
         yr = r.get("release_date", "")[:4]
         out.append(
             {
@@ -262,7 +319,7 @@ def _omdb_search_movie(query: str, api_key: str) -> list[dict[str, Any]]:
     url = f"https://www.omdbapi.com/?apikey={urllib.parse.quote(api_key)}&type=movie&s={urllib.parse.quote(query)}"
     data = _http_get_json(url)
     out = []
-    for r in (data.get("Search") or [])[:8]:
+    for r in (data.get("Search") or [])[:10]:
         yr = str(r.get("Year", ""))[:4]
         poster = r.get("Poster", "")
         out.append(
@@ -314,68 +371,258 @@ def _omdb_fetch_movie(title: str, year: int | None, api_key: str) -> dict[str, A
     }
 
 
-# ---------- Stash-Box GraphQL ----------
-def _stashbox_search_movie(query: str, endpoint: str, api_key: str) -> list[dict[str, Any]]:
-    headers = {"ApiKey": api_key} if api_key else {}
+# ---------- Stash-Box GraphQL (StashDB / ThePornDB / compatible) ----------
+def _stashbox_query(endpoint: str, api_key: str, query: str, variables: dict[str, Any]) -> dict[str, Any]:
+    headers = _stashbox_headers(endpoint, api_key)
+    data = _http_post_json(endpoint, {"query": query, "variables": variables}, headers=headers)
+    if data.get("errors"):
+        msg = "; ".join(str(e.get("message", e)) for e in data["errors"][:3])
+        raise RuntimeError(f"GraphQL error: {msg}")
+    return data.get("data") or {}
+
+
+def _stashbox_search_movie(query: str, endpoint: str, api_key: str, source_label: str = "Stash-Box") -> list[dict[str, Any]]:
+    # Note: Stash-Box schema uses `date` (not `release_date`) on Scene.
     gql = """
-    query Search($term: String!) {
-      searchScene(term: $term, limit: 8) {
-        id title release_date
+    query SearchScenes($term: String!, $limit: Int!) {
+      searchScene(term: $term, limit: $limit) {
+        id
+        title
+        date
+        release_date
+        director
         studio { name }
         images { url }
       }
     }
     """
-    data = _http_post_json(endpoint, {"query": gql, "variables": {"term": query}}, headers=headers)
-    items = (data.get("data") or {}).get("searchScene") or []
+    try:
+        data = _stashbox_query(endpoint, api_key, gql, {"term": query, "limit": 12})
+    except RuntimeError:
+        # Fallback for strict StashDB schema without `release_date`
+        gql_minimal = """
+        query SearchScenes($term: String!, $limit: Int!) {
+          searchScene(term: $term, limit: $limit) {
+            id
+            title
+            date
+            director
+            studio { name }
+            images { url }
+          }
+        }
+        """
+        data = _stashbox_query(endpoint, api_key, gql_minimal, {"term": query, "limit": 12})
+
+    items = data.get("searchScene") or []
     out = []
     for r in items:
-        yr = (r.get("release_date") or "")[:4]
+        raw_date = r.get("date") or r.get("release_date") or ""
+        yr = str(raw_date)[:4]
         out.append(
             {
-                "title": r.get("title", ""),
+                "title": r.get("title") or "",
                 "year": int(yr) if yr.isdigit() else None,
                 "studio": (r.get("studio") or {}).get("name", ""),
-                "director": "",
+                "director": r.get("director") or "",
                 "poster_url": (r.get("images") or [{}])[0].get("url", ""),
-                "scraper_source": "Stash-Box",
+                "scraper_source": source_label,
                 "scraper_id": str(r.get("id", "")),
             }
         )
     return out
 
 
-# ---------- Generic HTTP JSON API ----------
-def _json_api_search(query: str, url_template: str, api_key: str) -> list[dict[str, Any]]:
-    url = url_template.replace("{query}", urllib.parse.quote(query))
+def _stashbox_fetch_movie(query: str, fallback_title: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
+    hits = _stashbox_search_movie(query, endpoint, api_key, source_label)
+    if not hits:
+        return None
+    scene_id = hits[0]["scraper_id"]
+    gql_detail = """
+    query FindScene($id: ID!) {
+      findScene(id: $id) {
+        id
+        title
+        details
+        date
+        duration
+        director
+        studio { name }
+        tags { name }
+        images { url }
+        performers {
+          as
+          performer {
+            id
+            name
+            images { url }
+          }
+        }
+      }
+    }
+    """
+    data = _stashbox_query(endpoint, api_key, gql_detail, {"id": scene_id})
+    sc = data.get("findScene")
+    if not sc:
+        return None
+    raw_date = sc.get("date") or ""
+    yr = str(raw_date)[:4]
+    duration_sec = int(sc.get("duration") or 0)
+    runtime_min = round(duration_sec / 60) if duration_sec > 0 else 0
+    return {
+        "title": sc.get("title") or fallback_title,
+        "year": int(yr) if yr.isdigit() else None,
+        "studio": (sc.get("studio") or {}).get("name", ""),
+        "director": sc.get("director") or "",
+        "runtime": runtime_min,
+        "rating": 0.0,
+        "summary": sc.get("details") or "",
+        "poster_url": (sc.get("images") or [{}])[0].get("url", ""),
+        "tags": [t["name"] for t in (sc.get("tags") or []) if t.get("name")],
+        "scraper_source": source_label,
+        "scraper_id": str(sc.get("id", scene_id)),
+        "performers": [
+            {
+                "name": (pa.get("performer") or {}).get("name", ""),
+                "role": pa.get("as") or "",
+                "image_url": ((pa.get("performer") or {}).get("images") or [{}])[0].get("url", ""),
+                "scraper_source": source_label,
+                "scraper_id": str((pa.get("performer") or {}).get("id", "")),
+            }
+            for pa in (sc.get("performers") or [])
+            if (pa.get("performer") or {}).get("name")
+        ],
+    }
+
+
+def _stashbox_fetch_performer(name: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
+    gql = """
+    query SearchPerf($term: String!, $limit: Int!) {
+      searchPerformer(term: $term, limit: $limit) {
+        id
+        name
+        birth_date
+        country
+        height
+        gender
+        aliases
+        images { url }
+      }
+    }
+    """
+    data = _stashbox_query(endpoint, api_key, gql, {"term": name, "limit": 5})
+    items = data.get("searchPerformer") or []
+    if not items:
+        return None
+    p = items[0]
+    aliases = p.get("aliases")
+    if isinstance(aliases, list):
+        aliases_str = ", ".join(str(a) for a in aliases[:5])
+    else:
+        aliases_str = str(aliases or "")
+    height = f"{p['height']} cm" if p.get("height") else ""
+    return {
+        "name": p.get("name") or name,
+        "born": str(p.get("birth_date") or ""),
+        "country": str(p.get("country") or ""),
+        "height": height,
+        "gender": str(p.get("gender") or ""),
+        "aliases": aliases_str,
+        "image_url": (p.get("images") or [{}])[0].get("url", ""),
+        "scraper_source": source_label,
+        "scraper_id": str(p.get("id", "")),
+    }
+
+
+# ---------- Generic HTTP JSON API (incl. ThePornDB REST /movies or /scenes) ----------
+def _json_api_search(query: str, url_template: str, api_key: str, source_label: str = "JSON API") -> list[dict[str, Any]]:
+    if "{query}" in url_template:
+        url = url_template.replace("{query}", urllib.parse.quote(query))
+    else:
+        sep = "&" if "?" in url_template else "?"
+        url = f"{url_template}{sep}q={urllib.parse.quote(query)}"
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     data = _http_get_json(url, headers=headers)
-    items = data if isinstance(data, list) else (data.get("results") or [])
+    items = data if isinstance(data, list) else (data.get("data") or data.get("results") or [])
     out = []
-    for r in items[:8]:
+    for r in items[:12]:
+        raw_date = str(r.get("date") or r.get("release_date") or r.get("year") or "")
+        yr = raw_date[:4]
+        site = r.get("site")
+        studio = r.get("studio") or (site.get("name") if isinstance(site, dict) else "") or ""
+        poster = r.get("poster_url") or r.get("poster") or r.get("image") or ""
         out.append(
             {
                 "title": r.get("title") or r.get("name") or "",
-                "year": r.get("year"),
-                "studio": r.get("studio", ""),
-                "director": r.get("director", ""),
-                "poster_url": r.get("poster_url") or r.get("poster") or "",
-                "scraper_source": "JSON API",
+                "year": int(yr) if yr.isdigit() else None,
+                "studio": studio,
+                "director": r.get("director") or "",
+                "poster_url": poster,
+                "scraper_source": source_label,
                 "scraper_id": str(r.get("id", "")),
             }
         )
     return out
+
+
+def _json_api_fetch_movie(title: str, year: int | None, url_template: str, api_key: str, source_label: str) -> dict[str, Any] | None:
+    query = f"{title} {year}" if year else title
+    if "{query}" in url_template:
+        url = url_template.replace("{query}", urllib.parse.quote(query))
+    else:
+        sep = "&" if "?" in url_template else "?"
+        url = f"{url_template}{sep}q={urllib.parse.quote(query)}"
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    data = _http_get_json(url, headers=headers)
+    items = data if isinstance(data, list) else (data.get("data") or data.get("results") or [])
+    if not items:
+        return None
+    r = items[0]
+    raw_date = str(r.get("date") or r.get("release_date") or r.get("year") or "")
+    yr = raw_date[:4]
+    site = r.get("site")
+    studio = r.get("studio") or (site.get("name") if isinstance(site, dict) else "") or ""
+    duration_sec = int(r.get("duration") or 0)
+    runtime_min = round(duration_sec / 60) if duration_sec > 180 else duration_sec
+    raw_tags = r.get("tags") or r.get("genres") or []
+    tags = [t["name"] if isinstance(t, dict) else str(t) for t in raw_tags if t]
+    raw_perfs = r.get("performers") or []
+    performers = []
+    for p in raw_perfs:
+        if isinstance(p, dict):
+            pname = p.get("name") or ""
+            if pname:
+                performers.append(
+                    {
+                        "name": pname,
+                        "role": p.get("role") or "",
+                        "image_url": p.get("image") or p.get("image_url") or "",
+                        "scraper_source": source_label,
+                        "scraper_id": str(p.get("id", "")),
+                    }
+                )
+    return {
+        "title": r.get("title") or title,
+        "year": int(yr) if yr.isdigit() else year,
+        "studio": studio,
+        "director": r.get("director") or "",
+        "runtime": runtime_min,
+        "rating": 0.0,
+        "summary": r.get("description") or r.get("details") or r.get("summary") or "",
+        "poster_url": r.get("poster_url") or r.get("poster") or r.get("image") or "",
+        "tags": tags,
+        "scraper_source": source_label,
+        "scraper_id": str(r.get("id", "")),
+        "performers": performers,
+    }
 
 
 # ---------- Stash-compatible YAML scraper ----------
 def _yaml_scraper_exec(path_str: str, mode: str, query: str) -> list[dict[str, Any]]:
     p = Path(path_str)
-    if not p.exists():
-        return []
-    if yaml is None:
+    if not p.exists() or yaml is None:
         return []
     spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-    # If YAML defines a script command, execute it with JSON over stdin/stdout (Stash convention)
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
         payload = json.dumps({"mode": mode, "query": query})

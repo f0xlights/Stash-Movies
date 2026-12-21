@@ -516,7 +516,14 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
               <div class="kv"><span class="kv-label">Best Format</span><span class="${badgeClass(st.best_format)}">${st.best_format}</span></div>
               <div class="kv"><span class="kv-label">Total Size</span><span class="mono">${st.total_size_gb.toFixed(2)} GB</span></div>
-              <div class="kv divider-top pt-md"><span class="kv-label">Scraper</span><span>${scraperLinkHtml(m.scraper_source, m.scraper_id)}</span></div>
+              <div class="kv divider-top pt-md" style="align-items:flex-start">
+                <span class="kv-label">Sources</span>
+                <div class="row wrap gap-xs" style="justify-content:flex-end">
+                  ${(m.urls && m.urls.length)
+                    ? m.urls.map((u) => `<a class="badge" href="${esc(u.url)}" target="_blank" rel="noopener noreferrer" title="${esc(u.url)}">${esc(u.label)} ↗</a>`).join("")
+                    : scraperLinkHtml(m.scraper_source, m.scraper_id)}
+                </div>
+              </div>
               <form id="quickCoverForm" class="stack gap-xs divider-top pt-md">
                 <span class="kv-label small">Set Cover by URL</span>
                 <div class="row gap-xs">

@@ -17,6 +17,53 @@ def _natural_key(text: str) -> list[Any]:
     return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text or "")]
 
 
+def _build_source_url(source: str, ext_id: str) -> str:
+    s = (source or "").lower()
+    eid = str(ext_id or "").strip()
+    if not eid:
+        return ""
+    if eid.startswith(("http://", "https://")):
+        return eid
+    if "tmdb" in s and eid.isdigit():
+        return f"https://www.themoviedb.org/movie/{eid}"
+    if "omdb" in s and eid.lower().startswith("tt"):
+        return f"https://www.imdb.com/title/{eid}/"
+    if "stashdb" in s:
+        return f"https://stashdb.org/scenes/{eid}"
+    if "tpdb" in s or "theporndb" in s:
+        return f"https://theporndb.net/scenes/{eid}"
+    return ""
+
+
+def _short_source_label(source: str, url: str) -> str:
+    low = f"{source} {url}".lower()
+    if "iafd" in low:
+        return "IAFD"
+    if "theporndb" in low or "tpdb" in low or "metadataapi" in low:
+        return "TPDB"
+    if "stashdb" in low:
+        return "StashDB"
+    if "themoviedb" in low or "tmdb" in low:
+        return "TMDB"
+    if "imdb" in low or "omdb" in low:
+        return "IMDb"
+    if "adultempire" in low:
+        return "AdultEmpire"
+    if "adultdvdmarketplace" in low:
+        return "ADMP"
+    return (source or "Link").strip()
+
+
+def _merge_source_urls(existing: list[dict[str, str]], new_source: str, new_url: str) -> list[dict[str, str]]:
+    out = [dict(x) for x in existing if isinstance(x, dict) and x.get("url")]
+    if not new_url:
+        return out
+    seen = {x["url"] for x in out}
+    if new_url not in seen:
+        out.append({"label": _short_source_label(new_source, new_url), "url": new_url})
+    return out
+
+
 def _split_aliases(raw: str) -> list[str]:
     return [a.strip() for a in re.split(r"[,;\n|]+", raw or "") if a.strip()]
 
@@ -193,6 +240,8 @@ class Database:
             movie_cols = {r[1] for r in conn.execute("PRAGMA table_info(movies)").fetchall()}
             if "organized" not in movie_cols:
                 conn.execute("ALTER TABLE movies ADD COLUMN organized INTEGER NOT NULL DEFAULT 0")
+            if "urls_json" not in movie_cols:
+                conn.execute("ALTER TABLE movies ADD COLUMN urls_json TEXT DEFAULT '[]'")
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
@@ -444,6 +493,14 @@ class Database:
         except json.JSONDecodeError:
             tags = []
 
+        try:
+            urls = json.loads(row["urls_json"] or "[]") if "urls_json" in row.keys() else []
+        except json.JSONDecodeError:
+            urls = []
+        # Always include current scraper source/id link if not yet present
+        cur_url = _build_source_url(row["scraper_source"] or "", row["scraper_id"] or "")
+        urls = _merge_source_urls(urls, row["scraper_source"] or "", cur_url)
+
         return {
             "id": row["id"],
             "title": row["title"],
@@ -456,6 +513,7 @@ class Database:
             "poster_url": self._asset_url("posters", row["poster_path"], row["poster_url"]),
             "scraper_source": row["scraper_source"] or "",
             "scraper_id": row["scraper_id"] or "",
+            "urls": urls,
             "tags": tags,
             "organized": bool(row["organized"]) if "organized" in row.keys() else False,
             "files": files,
@@ -575,12 +633,29 @@ class Database:
             tags_json = json.dumps(tags) if isinstance(tags, list) else row["tags_json"]
             organized = row["organized"] if "organized" not in data else (1 if data["organized"] else 0)
 
+            try:
+                existing_urls = json.loads(row["urls_json"] or "[]") if "urls_json" in row.keys() else []
+            except json.JSONDecodeError:
+                existing_urls = []
+            # Preserve prior scraper URL (e.g. IAFD) before merging new one (e.g. TPDB / StashDB)
+            old_url = _build_source_url(row["scraper_source"] or "", row["scraper_id"] or "")
+            existing_urls = _merge_source_urls(existing_urls, row["scraper_source"] or "", old_url)
+            new_url = _build_source_url(scraper_source or "", scraper_id or "")
+            merged_urls = _merge_source_urls(existing_urls, scraper_source or "", new_url)
+            if isinstance(data.get("urls"), list):
+                for u in data["urls"]:
+                    if isinstance(u, dict) and u.get("url"):
+                        merged_urls = _merge_source_urls(merged_urls, u.get("label", ""), u["url"])
+                    elif isinstance(u, str) and u.startswith(("http://", "https://")):
+                        merged_urls = _merge_source_urls(merged_urls, "", u)
+            urls_json = json.dumps(merged_urls)
+
             conn.execute(
                 """
                 UPDATE movies
                 SET title=?, sort_title=?, year=?, studio=?, director=?, runtime=?, rating=?,
                     summary=?, poster_url=?, poster_path=?, scraper_source=?, scraper_id=?,
-                    tags_json=?, organized=?, updated_at=?
+                    tags_json=?, organized=?, urls_json=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -598,6 +673,7 @@ class Database:
                     scraper_id,
                     tags_json,
                     organized,
+                    urls_json,
                     now,
                     movie_id,
                 ),

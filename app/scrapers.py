@@ -13,6 +13,11 @@ from typing import Any
 
 from .db import Database
 from .logger import log
+from .xpath_scraper import (
+    fetch_scene_by_url_yaml,
+    search_performers_yaml,
+    search_scenes_yaml,
+)
 
 try:
     import yaml  # type: ignore
@@ -146,6 +151,10 @@ def search_performers(db: Database, query: str, scraper_name: str = "ALL") -> li
                             "scraper_id": str(p.get("id", "")),
                         }
                     )
+            elif s["type"] == "YAML":
+                for p in search_performers_yaml(s["source"], query):
+                    p["scraper_db_id"] = s["id"]
+                    results.append(p)
         except Exception as exc:
             log("WARN", "scraper", f"Performer search failed on {s['name']}: {exc}")
             continue
@@ -172,6 +181,8 @@ def fetch_movie_preview(
             return _stashbox_fetch_scene_by_id(external_id, title, s["source"], s["api_key"], s["name"]), ""
         if s["type"] == "JSON API":
             return _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"]), ""
+        if s["type"] == "YAML" and external_id.startswith("http"):
+            return fetch_scene_by_url_yaml(s["source"], external_id, title), ""
         return fetch_movie_details(db, title, year, s["id"])
     except Exception as exc:
         log("ERROR", "scraper", f"Preview failed on {s['name']} ({external_id}): {exc}")
@@ -315,12 +326,7 @@ def test_scraper(db: Database, scraper_id: int, query: str = "Heat") -> dict[str
                 return {"ok": False, "error": f"YAML scraper file not found at {s['source']}"}
             items = _yaml_scraper_exec(s["source"], "search", query)
             if not items:
-                return {
-                    "ok": True,
-                    "elapsed_ms": int((time.monotonic() - t0) * 1000),
-                    "match": f"Loaded YAML scraper: {p.name}",
-                    "details": "Valid file ready in /config/scrapers",
-                }
+                return {"ok": False, "elapsed_ms": int((time.monotonic() - t0) * 1000), "error": f'YAML scraper "{p.name}" returned 0 results for "{query}".'}
         elif s["type"] == "JSON API":
             items = _json_api_search(query, s["source"], s["api_key"], s["name"])
         else:
@@ -757,6 +763,7 @@ def _yaml_scraper_exec(path_str: str, mode: str, query: str) -> list[dict[str, A
     if not p.exists() or yaml is None:
         return []
     spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    # 1. Script-based YAML scraper (`exec: [...]`)
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
         payload = json.dumps({"mode": mode, "query": query})
@@ -764,6 +771,16 @@ def _yaml_scraper_exec(path_str: str, mode: str, query: str) -> list[dict[str, A
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout)
             return parsed if isinstance(parsed, list) else [parsed]
+        return []
+    # 2. Stash CommunityScrapers XPath YAML scraper (`scrapeXPath`)
+    if mode in ("search", "movie"):
+        hits = search_scenes_yaml(path_str, query)
+        if mode == "movie" and hits and hits[0].get("scraper_id", "").startswith("http"):
+            detail = fetch_scene_by_url_yaml(path_str, hits[0]["scraper_id"], hits[0]["title"])
+            return [detail] if detail else hits
+        return hits
+    if mode == "performer":
+        return search_performers_yaml(path_str, query)
     return []
 
 

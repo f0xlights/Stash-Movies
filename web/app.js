@@ -51,6 +51,12 @@ const esc = (s) =>
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
 
+const sanitizeQuery = (s) =>
+  String(s || "")
+    .replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+
 function badgeClass(type) {
   if (type === "DVD9") return "badge badge-dvd9";
   if (type === "DVD5") return "badge badge-dvd5";
@@ -1156,8 +1162,6 @@ function bindEvents() {
       render();
     } catch (err) { toast(err.message); }
   };
-
-const sanitizeQuery = (s) => String(s || "").replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ").replace(/\s{2,}/g, " ").trim();
 
   const openDdgBtn = document.getElementById("openDdgCoverBtn");
   if (openDdgBtn) openDdgBtn.onclick = () => {

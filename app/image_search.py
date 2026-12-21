@@ -49,13 +49,12 @@ def search_cover_images(query: str, limit: int = 24) -> list[dict[str, Any]]:
         if "logo" in low or "icon" in low or "no_image" in low or img_url in seen:
             continue
         seen.add(img_url)
-        # Upgrade tiny thumbs to medium when possible
         full_url = img_url
         out.append(
             {
                 "title": htmllib.unescape(alt).strip() or query,
                 "image_url": full_url,
-                "thumbnail_url": img_url,
+                "thumbnail_url": full_url,
                 "width": 0,
                 "height": 0,
                 "source": "AdultDVDMarketplace",

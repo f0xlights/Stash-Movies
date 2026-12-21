@@ -1812,11 +1812,11 @@ async function runDdgSearch() {
       return;
     }
     grid.innerHTML = items.map((it, i) => `
-      <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}">
-        <div class="poster-box" style="aspect-ratio:2/3;background:#0a0e16">
-          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="object-fit:contain;width:100%;height:100%" />
+      <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}" style="display:block;width:100%">
+        <div style="width:100%;height:300px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
+          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
         </div>
-        <div class="card-body">
+        <div class="card-body" style="min-height:48px">
           <div class="card-title" style="font-size:12.5px;white-space:normal;line-height:1.3">${esc(it.title || it.source || "Image")}</div>
         </div>
       </button>`).join("");

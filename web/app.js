@@ -633,6 +633,7 @@ function renderPerformerDetailView() {
                 <label class="field"><span>Height</span><input name="height" class="input" value="${esc(p.height)}" /></label>
                 <label class="field"><span>Gender</span><input name="gender" class="input" value="${esc(p.gender)}" /></label>
               </div>
+              <label class="field"><span>Image URL</span><input name="image_url" class="input mono" placeholder="https://..." value="${esc(p.image_url)}" /></label>
               <label class="field"><span>Biography</span><textarea name="bio" rows="3" class="textarea">${esc(p.bio)}</textarea></label>
               <div class="row gap-sm">
                 <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -1154,13 +1155,22 @@ function bindEvents() {
     const url = document.getElementById("quickCoverUrl").value.trim();
     if (!url) return;
     try {
-      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ poster_url: url }),
+      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/cover-from-url`, {
+        method: "POST",
+        body: JSON.stringify({ url }),
       });
-      toast("Cover image updated");
+      toast("Cover image downloaded and updated");
       render();
-    } catch (err) { toast(err.message); }
+    } catch (dlErr) {
+      try {
+        state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
+          method: "PATCH",
+          body: JSON.stringify({ poster_url: url }),
+        });
+        toast("Cover URL updated (could not cache locally)");
+        render();
+      } catch (err) { toast(err.message); }
+    }
   };
 
   const openDdgBtn = document.getElementById("openDdgCoverBtn");
@@ -1562,6 +1572,7 @@ async function runScrapeSearch() {
 async function previewScrapeCandidate(idx) {
   const ctx = state.scrapeCtx;
   if (!ctx) return;
+  ctx.pickedInlineCover = false;
   const cand = ctx.candidates[idx];
   document.querySelectorAll("[data-sm-pick]").forEach((el) => el.classList.toggle("selected", Number(el.dataset.smPick) === idx));
   const pane = document.getElementById("smPreviewPane");
@@ -1795,7 +1806,9 @@ document.getElementById("applyScrapeBtn").onclick = async () => {
             method: "POST",
             body: JSON.stringify({ url: payload.poster_url }),
           });
-        } catch (e) {}
+        } catch (e) {
+          toast(`Cover URL saved, but local download failed: ${e.message}`);
+        }
       }
       ctx.pickedInlineCover = false;
       toast(`Applied ${checked.size} selected field(s) to "${state.selectedMovie.title}"`);

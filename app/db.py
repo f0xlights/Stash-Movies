@@ -668,13 +668,35 @@ class Database:
             runtime = data.get("runtime", row["runtime"])
             rating = data.get("rating", row["rating"])
             summary = data.get("summary", row["summary"])
-            poster_url = data.get("poster_url", row["poster_url"])
+            raw_poster_url = data.get("poster_url")
+            current_asset_url = self._asset_url("posters", row["poster_path"], row["poster_url"])
             if "poster_path" in data:
+                poster_url = data.get("poster_url", row["poster_url"])
                 poster_path = data["poster_path"]
-            elif "poster_url" in data and data["poster_url"] != row["poster_url"]:
-                # New cover URL provided without a local file -> clear stale cached poster_path
-                poster_path = ""
+            elif "poster_url" in data:
+                poster_url = str(raw_poster_url or "").strip()
+                if poster_url == "":
+                    # Explicitly cleared cover -> always drop cached file too
+                    poster_path = ""
+                elif row["poster_path"] and poster_url == current_asset_url:
+                    # Form re-submitted unchanged local /assets/... URL -> keep existing DB values
+                    poster_url = row["poster_url"]
+                    poster_path = row["poster_path"]
+                elif poster_url != (row["poster_url"] or ""):
+                    # New cover URL provided without a local file -> clear stale cached poster_path
+                    poster_path = ""
+                elif poster_url.startswith(("http://", "https://")) and row["poster_path"]:
+                    # Verify existing cached file matches this URL (heals stale DB rows)
+                    expected_prefix = f"movie_{movie_id}_{hashlib.sha1(poster_url.encode('utf-8')).hexdigest()[:10]}"
+                    cached_name = Path(row["poster_path"]).name
+                    if cached_name.startswith(expected_prefix) and (self.posters_dir / cached_name).exists():
+                        poster_path = row["poster_path"]
+                    else:
+                        poster_path = ""
+                else:
+                    poster_path = row["poster_path"]
             else:
+                poster_url = row["poster_url"]
                 poster_path = row["poster_path"]
             scraper_source = data.get("scraper_source", row["scraper_source"])
             scraper_id = data.get("scraper_id", row["scraper_id"])
@@ -967,14 +989,35 @@ class Database:
                 return None
             tags = data.get("tags")
             tags_json = json.dumps(tags) if isinstance(tags, list) else r["tags_json"]
-            new_img_url = data.get("image_url", r["image_url"])
+            current_img_asset = self._asset_url("performers", r["image_path"], r["image_url"])
             if "image_path" in data:
+                new_img_url = data.get("image_url", r["image_url"])
                 new_img_path = data["image_path"]
-            elif "image_url" in data and new_img_url != r["image_url"]:
-                dl = _cache_performer_image(self.performers_dir, new_img_url) if new_img_url.startswith(("http://", "https://")) else ""
-                # Clear stale cached image_path even if download fails so the new image_url renders immediately
-                new_img_path = dl
+            elif "image_url" in data:
+                new_img_url = str(data.get("image_url") or "").strip()
+                if new_img_url == "":
+                    # Explicitly cleared portrait -> always drop cached file too
+                    new_img_path = ""
+                elif r["image_path"] and new_img_url == current_img_asset:
+                    # Form re-submitted unchanged local /assets/... URL -> keep existing DB values
+                    new_img_url = r["image_url"]
+                    new_img_path = r["image_path"]
+                elif new_img_url != (r["image_url"] or ""):
+                    dl = _cache_performer_image(self.performers_dir, new_img_url) if new_img_url.startswith(("http://", "https://")) else ""
+                    # Clear stale cached image_path even if download fails so the new image_url renders immediately
+                    new_img_path = dl
+                elif new_img_url.startswith(("http://", "https://")) and r["image_path"]:
+                    # Verify existing cached file matches this URL (heals stale DB rows)
+                    expected_prefix = f"perf_{hashlib.sha1(new_img_url.encode('utf-8')).hexdigest()[:12]}"
+                    cached_name = Path(r["image_path"]).name
+                    if cached_name.startswith(expected_prefix) and (self.performers_dir / cached_name).exists():
+                        new_img_path = r["image_path"]
+                    else:
+                        new_img_path = _cache_performer_image(self.performers_dir, new_img_url)
+                else:
+                    new_img_path = r["image_path"]
             else:
+                new_img_url = r["image_url"]
                 new_img_path = r["image_path"]
             conn.execute(
                 """

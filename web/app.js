@@ -1617,15 +1617,28 @@ async function previewScrapeCandidate(idx) {
 
           <div class="row wrap gap-md" style="align-items:flex-start">
             <div class="wl-thumb" style="width:92px;height:138px">
-              ${res.poster_url ? `<img src="${esc(res.poster_url)}" alt="" />` : "No Cover"}
+              <img id="smChosenCoverImg" src="${esc(res.poster_url || "")}" alt="" style="${res.poster_url ? "" : "display:none"}" />
+              <span id="smNoCoverTxt" class="muted small" style="${res.poster_url ? "display:none" : ""}">No Cover</span>
             </div>
             ${cur.poster_url ? `
               <div class="stack gap-xs">
-                <span class="muted small">Keeping current cover</span>
+                <span class="muted small">Current cover</span>
                 <div class="wl-thumb" style="width:68px;height:102px;border:1px solid var(--dvd9-bd)">
                   <img src="${esc(cur.poster_url)}" alt="" />
                 </div>
               </div>` : ""}
+            <div class="stack gap-xs" style="justify-content:center">
+              <button type="button" id="smInlineFindCoverBtn" class="btn btn-secondary">${res.poster_url ? "Find Another Cover" : "Find Cover Online"}</button>
+              <span class="muted small">Pick a cover here to apply it in one click with the metadata.</span>
+            </div>
+          </div>
+
+          <div id="smInlineCoversBox" class="hidden stack gap-xs panel" style="padding:10px">
+            <div class="row justify-between small">
+              <strong>Select Cover Online</strong>
+              <button type="button" id="smCloseInlineCovers" class="icon-btn" style="font-size:16px">×</button>
+            </div>
+            <div id="smInlineCoversGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;align-content:start;max-height:260px;overflow-y:auto"></div>
           </div>
 
           <div class="stack gap-xs">
@@ -1655,6 +1668,57 @@ async function previewScrapeCandidate(idx) {
         const nextHas = Boolean(nv) && (!Array.isArray(nv) || nv.length > 0);
         return curEmpty && nextHas;
       });
+
+      const loadInlineCovers = async () => {
+        const box = document.getElementById("smInlineCoversBox");
+        const grid = document.getElementById("smInlineCoversGrid");
+        if (!box || !grid) return;
+        box.classList.remove("hidden");
+        grid.innerHTML = `<div class="muted small" style="grid-column:1/-1">Searching DVD covers…</div>`;
+        try {
+          const q = sanitizeQuery(res.title || cur.title || "");
+          const data = await api(`/api/images/search?q=${encodeURIComponent(q)}`);
+          const items = data.items || [];
+          if (!items.length) {
+            grid.innerHTML = `<div class="muted small" style="grid-column:1/-1">No covers found for "${esc(q)}".</div>`;
+            return;
+          }
+          grid.innerHTML = items.slice(0, 12).map((it, i) => `
+            <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;width:100%">
+              <div style="width:100%;height:190px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
+                <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
+              </div>
+              <div style="padding:6px 8px;font-size:11px;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}</div>
+            </button>`).join("");
+          grid.querySelectorAll("[data-sm-cover-pick]").forEach((btn) => (btn.onclick = () => {
+            const picked = items[Number(btn.dataset.smCoverPick)];
+            ctx.preview.poster_url = picked.image_url;
+            ctx.pickedInlineCover = true;
+            const imgEl = document.getElementById("smChosenCoverImg");
+            const noEl = document.getElementById("smNoCoverTxt");
+            if (imgEl) { imgEl.src = picked.image_url; imgEl.style.display = "block"; }
+            if (noEl) noEl.style.display = "none";
+            const posterChk = pane.querySelector('[data-sm-field="poster_url"]');
+            if (posterChk) posterChk.checked = true;
+            grid.querySelectorAll("[data-sm-cover-pick]").forEach((el) => {
+              el.style.borderColor = Number(el.dataset.smCoverPick) === Number(btn.dataset.smCoverPick) ? "var(--primary)" : "var(--border)";
+            });
+            toast("Cover selected — click Apply Match to save & download");
+          }));
+        } catch (err) {
+          grid.innerHTML = `<div class="small" style="grid-column:1/-1;color:var(--danger-fg)">${esc(err.message)}</div>`;
+        }
+      };
+
+      const findCoverBtn = document.getElementById("smInlineFindCoverBtn");
+      if (findCoverBtn) findCoverBtn.onclick = loadInlineCovers;
+      const closeInlineCovers = document.getElementById("smCloseInlineCovers");
+      if (closeInlineCovers) closeInlineCovers.onclick = () => document.getElementById("smInlineCoversBox").classList.add("hidden");
+
+      // Automatically search online covers if the scraper returned no poster (e.g. IAFD)
+      if (!res.poster_url) {
+        loadInlineCovers();
+      }
     } else {
       const imgs = (res.image_urls && res.image_urls.length) ? res.image_urls : (res.image_url ? [res.image_url] : []);
       if (!res.image_url && imgs.length) res.image_url = imgs[0];
@@ -1720,6 +1784,16 @@ document.getElementById("applyScrapeBtn").onclick = async () => {
         if (k in ctx.preview) payload[k] = ctx.preview[k];
       });
       state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(payload) });
+      // If user picked a cover inline from online search, download & cache it locally in /config/posters
+      if (ctx.pickedInlineCover && checked.has("poster_url") && payload.poster_url && payload.poster_url.startsWith("http")) {
+        try {
+          state.selectedMovie = await api(`/api/movies/${ctx.id}/cover-from-url`, {
+            method: "POST",
+            body: JSON.stringify({ url: payload.poster_url }),
+          });
+        } catch (e) {}
+      }
+      ctx.pickedInlineCover = false;
       toast(`Applied ${checked.size} selected field(s) to "${state.selectedMovie.title}"`);
     } else {
       const payload = { ...ctx.preview };

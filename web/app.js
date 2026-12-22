@@ -20,8 +20,13 @@ const state = {
   perPage: 40,
   selectMode: false,
   selectedIds: new Set(),
-  navHistory: [], // stack of { view: "tab"|"movie"|"performer", tab, id }
   viewMode: "grid",
+  total: 0, // movies that match the filters, on all pages
+  perf: { gender: "", country: "", missing: "", min_movies: "", sort: "name", page: 1 },
+  perfTotal: 0,
+  countries: [],
+  genders: [],
+  reviewKind: "all",
   tagFilter: "",
   performerFilter: "",
   movies: [],
@@ -82,6 +87,17 @@ function formatBadge(m) {
   const wanted = m.wanted ? `<span class="badge badge-dark" title="In your Wishlist">Wanted${m.wanted === "Any DVD" ? "" : ": " + esc(m.wanted)}</span>` : "";
   return owned + (owned && wanted ? " " : "") + wanted;
 }
+
+// Kept between visits
+const PREFS = ["viewMode", "perPage", "sort"];
+try { Object.assign(state, JSON.parse(localStorage.getItem("prefs") || "{}")); } catch (e) { /* private window */ }
+function savePrefs() {
+  try { localStorage.setItem("prefs", JSON.stringify(Object.fromEntries(PREFS.map((k) => [k, state[k]])))); } catch (e) { /* private window */ }
+}
+
+// Some sites open only through the proxy, so the server fetches their images
+const PROXIED = /^https:\/\/[^/]*\b(aebn\.com|aebn\.net|adultempire\.com|adultdvdempire\.com)\//;
+const imgSrc = (url) => (PROXIED.test(url || "") ? `/api/images/remote?url=${encodeURIComponent(url)}` : url || "");
 
 let toastTimer = null;
 function toast(msg) {
@@ -144,10 +160,13 @@ async function loadCurrentTab() {
         studio: state.studioFilter,
         missing: state.missing,
         wishlist: state.tab === "wishlist" ? "1" : "",
+        page: state.page,
+        per_page: state.perPage,
       });
       const data = await api(`/api/movies?${qs}`);
       state.movies = data.items || [];
-      const maxPage = Math.max(1, Math.ceil(state.movies.length / state.perPage));
+      state.total = data.total;
+      const maxPage = Math.max(1, Math.ceil(state.total / state.perPage));
       if (state.page > maxPage) state.page = maxPage;
     } else if (state.tab === "review") {
       const q = state.search.trim().toLowerCase();
@@ -157,8 +176,13 @@ async function loadCurrentTab() {
       const data = await api(`/api/${state.collection}`);
       state[state.collection] = (data.items || []).filter((x) => !q || `${x.name} ${x.studio || ""}`.toLowerCase().includes(q));
     } else if (state.tab === "performers") {
-      const data = await api(`/api/performers?search=${encodeURIComponent(state.search)}`);
-      state.performers = data.items || [];
+      const data = await api(`/api/performers?${new URLSearchParams({ ...state.perf, search: state.search, per_page: state.perPage })}`);
+      const maxPage = Math.max(1, Math.ceil(data.total / state.perPage));
+      if (state.perf.page > maxPage) {
+        state.perf.page = maxPage;
+        return loadCurrentTab();
+      }
+      Object.assign(state, { performers: data.items || [], perfTotal: data.total, countries: data.countries, genders: data.genders });
     } else if (state.tab === "tags") {
       const data = await api(`/api/tags?search=${encodeURIComponent(state.search)}`);
       state.tags = data.items || [];
@@ -188,6 +212,18 @@ async function loadCurrentTab() {
 }
 
 // ---------- Views ----------
+function pagerHtml(page, pages) {
+  return `
+        <div class="row gap-xs">
+          <select id="perPageSelect" class="select" style="min-width:86px;padding:4px 8px" aria-label="Items per page">
+            ${[20, 40, 80, 100000].map((n) => `<option value="${n}" ${state.perPage === n ? "selected" : ""}>${n === 100000 ? "All" : n + " / page"}</option>`).join("")}
+          </select>
+          <button data-page="${page - 1}" class="btn-pill" ${page <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <span class="mono" style="padding:0 6px">${page} / ${pages}</span>
+          <button data-page="${page + 1}" class="btn-pill" ${page >= pages ? "disabled" : ""}>Next ›</button>
+        </div>`;
+}
+
 function renderMoviesView() {
   const wishlist = state.tab === "wishlist";
   const pills = wishlist ? [["ALL", "All Wanted"], ["DVD9", "DVD9"], ["DVD5", "DVD5"], ["ANY DVD", "Any DVD"]] : [
@@ -204,12 +240,12 @@ function renderMoviesView() {
   if (state.performerFilter) chips.push({ k: "performer", label: `Performer: ${state.performerFilter}` });
   if (state.studioFilter) chips.push({ k: "studio", label: `Studio: ${state.studioFilter}` });
 
-  const total = state.movies.length;
+  const total = state.total;
   const perPage = state.perPage;
   const totalPages = Math.max(1, Math.ceil(total / perPage));
   const curPage = Math.min(state.page, totalPages);
   const startIdx = (curPage - 1) * perPage;
-  const pageMovies = state.movies.slice(startIdx, startIdx + perPage);
+  const pageMovies = state.movies;
   const selCount = state.selectedIds.size;
 
   let html = `
@@ -220,7 +256,7 @@ function renderMoviesView() {
         </div>
         <div class="row wrap gap-sm">
           <select id="missingSelect" class="select" aria-label="Missing data">
-            ${[["", "Complete & incomplete"], ["COVER", "No cover", "no_cover"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "Needs review", "review_owned"]].map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
+            ${[["", "Complete & incomplete"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]].map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
           </select>
           ${wishlist ? "" : `<select id="orgSelect" class="select">
             <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Organized: All</option>
@@ -233,6 +269,7 @@ function renderMoviesView() {
           <select id="sortSelect" class="select">
             <option value="title" ${state.sort === "title" ? "selected" : ""}>Sort: Title A–Z</option>
             <option value="year" ${state.sort === "year" ? "selected" : ""}>Sort: Release Year</option>
+            <option value="added" ${state.sort === "added" ? "selected" : ""}>Sort: Recently Added</option>
             ${wishlist ? `<option value="priority" ${state.sort === "priority" ? "selected" : ""}>Sort: Priority</option>` : `
             <option value="size" ${state.sort === "size" ? "selected" : ""}>Sort: File Size</option>
             <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>`}
@@ -261,14 +298,7 @@ function renderMoviesView() {
 
       <div class="row wrap justify-between gap-sm small muted">
         <span>${total ? `Showing ${startIdx + 1}–${Math.min(startIdx + perPage, total)} of ${total} movie(s)` : "0 movies"}</span>
-        <div class="row gap-xs">
-          <select id="perPageSelect" class="select" style="min-width:86px;padding:4px 8px">
-            ${[20, 40, 80, 500].map((n) => `<option value="${n}" ${perPage === n ? "selected" : ""}>${n === 500 ? "All" : n + " / page"}</option>`).join("")}
-          </select>
-          <button id="prevPageBtn" class="btn-pill" ${curPage <= 1 ? "disabled" : ""}>‹ Prev</button>
-          <span class="mono" style="padding:0 6px">${curPage} / ${totalPages}</span>
-          <button id="nextPageBtn" class="btn-pill" ${curPage >= totalPages ? "disabled" : ""}>Next ›</button>
-        </div>
+        ${pagerHtml(curPage, totalPages)}
       </div>
 
       ${chips.length ? `
@@ -341,8 +371,22 @@ function renderMoviesView() {
       </tbody>
     </table></div>`;
   }
+  if (totalPages > 1) {
+    html += `<div class="row justify-between small muted"><span></span>
+      <div class="row gap-xs">
+        <button data-page="${curPage - 1}" class="btn-pill" ${curPage <= 1 ? "disabled" : ""}>‹ Prev</button>
+        <span class="mono" style="padding:0 6px">${curPage} / ${totalPages}</span>
+        <button data-page="${curPage + 1}" class="btn-pill" ${curPage >= totalPages ? "disabled" : ""}>Next ›</button>
+      </div></div>`;
+  }
   html += `</div>`;
   return html;
+}
+
+// The server writes times in UTC
+function fmtUtc(text) {
+  const d = new Date(`${String(text).replace(" ", "T")}Z`);
+  return isNaN(d) ? text : d.toLocaleString("en-GB");
 }
 
 function fmtTime(sec) {
@@ -513,8 +557,13 @@ function renderMovieDetailView() {
 
         <aside class="stack gap-md">
           <div class="panel" style="padding:0;overflow:hidden">
-            ${posterHtml(m)}
+            ${m.poster_url ? `
+              <button type="button" id="zoomCoverBtn" class="cover-flip" aria-label="Enlarge the cover">
+                ${posterHtml(m)}
+                ${m.back_url ? `<div class="poster-box cover-back"><img src="${esc(m.back_url)}" alt="Back cover" /></div>` : ""}
+              </button>` : posterHtml(m)}
             <div class="stack gap-xs" style="padding:14px">
+              ${m.poster_width ? `<div class="muted small">Cover ${m.poster_width} × ${m.poster_height}${m.back_url ? " · hover for the back, click to enlarge" : " · no back cover"}</div>` : ""}
               <div class="kv"><span class="kv-label">Rating</span><strong>${m.rating ? "★ " + Number(m.rating).toFixed(1) : "—"}</strong></div>
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
@@ -559,29 +608,61 @@ function renderMovieDetailView() {
 }
 
 function renderPerformersView() {
-  if (!state.performers.length) {
+  const f = state.perf;
+  const filtered = state.search || f.gender || f.country || f.missing || f.min_movies;
+  if (!state.perfTotal && !filtered) {
     return `<div class="empty"><h3>No performers yet</h3><p>Scrape a movie to automatically import its cast and portraits.</p></div>`;
   }
   const unused = state.summary.unused_performers || 0;
+  const pages = Math.max(1, Math.ceil(state.perfTotal / state.perPage));
+  const first = (f.page - 1) * state.perPage + 1;
+  const select = (key, label, options) => `
+    <select class="select" data-perf-filter="${key}" aria-label="${label}">
+      ${options.map(([v, text]) => `<option value="${esc(v)}" ${f[key] === v ? "selected" : ""}>${esc(text)}</option>`).join("")}
+    </select>`;
   return `
-    ${unused ? `
-      <div class="toolbar" style="margin-bottom:14px">
-        <span class="small muted">${unused} performer(s) are not in any movie.</span>
-        <button id="delUnusedPerfBtn" class="btn btn-secondary">Remove them</button>
-      </div>` : ""}
-    <div class="poster-grid">
-      ${state.performers.map((p) => `
-        <button class="movie-card" data-open-performer="${p.id}">
-          ${portraitHtml(p)}
-          <div class="card-body">
-            <div class="card-title">${esc(p.name)}</div>
-            <div class="muted small">${esc(p.country || "—")} ${p.born ? "· " + esc(p.born.slice(0, 4)) : ""}</div>
-            <div class="card-foot">
-              <span>${p.movie_count} ${p.movie_count === 1 ? "movie" : "movies"}</span>
-              <span>${p.dvd9} DVD9${p.dvd5 ? " · " + p.dvd5 + " DVD5" : ""}${p.mp4 ? " · " + p.mp4 + " MP4" : ""}</span>
+    <div class="stack gap-md">
+      <div class="toolbar">
+        <div class="row wrap gap-sm">
+          ${select("gender", "Gender", [["", "All Genders"], ...state.genders.map((g) => [g, g])])}
+          ${select("country", "Country", [["", "All Countries"], ...state.countries.map((c) => [c, c])])}
+          ${select("min_movies", "Number of movies", [["", "Any Number of Movies"], ["2", "2 movies or more"], ["5", "5 movies or more"], ["10", "10 movies or more"]])}
+          ${select("missing", "Missing data", [["", "Complete & incomplete"], ["PHOTO", "No photo"], ["BORN", "No birth date"]])}
+        </div>
+        <div class="row wrap gap-sm">
+          ${select("sort", "Sort", [["name", "Sort: Name A–Z"], ["movies", "Sort: Most Movies"], ["youngest", "Sort: Youngest"], ["added", "Sort: Recently Added"]])}
+        </div>
+      </div>
+      ${unused ? `
+        <div class="toolbar">
+          <span class="small muted">${unused} performer(s) are not in any movie.</span>
+          <button id="delUnusedPerfBtn" class="btn btn-secondary">Remove them</button>
+        </div>` : ""}
+      <div class="row wrap justify-between gap-sm small muted">
+        <span>${state.perfTotal ? `Showing ${first}–${first + state.performers.length - 1} of ${state.perfTotal} performer(s)` : "0 performers"}</span>
+        ${pagerHtml(f.page, pages)}
+      </div>
+      ${state.perfTotal ? "" : `<div class="empty"><h3>No performers match these filters</h3></div>`}
+      <div class="poster-grid">
+        ${state.performers.map((p) => `
+          <button class="movie-card" data-open-performer="${p.id}">
+            ${portraitHtml(p)}
+            <div class="card-body">
+              <div class="card-title">${esc(p.name)}</div>
+              <div class="muted small">${esc(p.country || "—")} ${p.born ? "· " + esc(p.born.slice(0, 4)) : ""}</div>
+              <div class="card-foot">
+                <span>${p.movie_count} ${p.movie_count === 1 ? "movie" : "movies"}</span>
+                <span>${p.dvd9} DVD9${p.dvd5 ? " · " + p.dvd5 + " DVD5" : ""}${p.mp4 ? " · " + p.mp4 + " MP4" : ""}</span>
+              </div>
             </div>
-          </div>
-        </button>`).join("")}
+          </button>`).join("")}
+      </div>
+      ${pages > 1 ? `<div class="row justify-between small muted"><span></span>
+        <div class="row gap-xs">
+          <button data-page="${f.page - 1}" class="btn-pill" ${f.page <= 1 ? "disabled" : ""}>‹ Prev</button>
+          <span class="mono" style="padding:0 6px">${f.page} / ${pages}</span>
+          <button data-page="${f.page + 1}" class="btn-pill" ${f.page >= pages ? "disabled" : ""}>Next ›</button>
+        </div></div>` : ""}
     </div>`;
 }
 
@@ -673,24 +754,39 @@ function renderPerformerDetailView() {
     </div>`;
 }
 
+const REVIEW_KINDS = [["all", "All"], ["choice", "Choose"], ["not_found", "Not found"], ["no_cover", "No cover"]];
+
 function renderReviewView() {
+  const count = (kind) => state.review.filter((m) => kind === "all" || m.reason === kind).length;
   if (!state.review.length) {
-    return `<div class="empty"><h3>Nothing to review</h3><p>Movies appear here when automatic scraping finds several or uncertain matches.</p></div>`;
+    return `<div class="empty"><h3>Nothing to review</h3><p>Movies appear here when automatic scraping finds several matches, no match, or no cover.</p></div>`;
   }
-  const shown = state.review.slice(0, 50);
+  const items = state.review.filter((m) => state.reviewKind === "all" || m.reason === state.reviewKind);
+  const shown = items.slice(0, 50);
+  const note = { choice: "", not_found: "Not found on any site. Search with another title, or fill in the details by hand.", no_cover: "No cover found." };
   return `
     <div class="stack gap-md">
-      <div class="muted small">${state.review.length} movie(s) need a choice${state.review.length > shown.length ? `, showing the first ${shown.length}` : ""}. Your titles and years are kept.</div>
+      <div class="toolbar">
+        <div class="row wrap gap-xs">
+          ${REVIEW_KINDS.map(([k, lbl]) => `<button data-review-kind="${k}" class="btn-pill ${state.reviewKind === k ? "active" : ""}">${lbl} (${count(k)})</button>`).join("")}
+        </div>
+        <span class="muted small">${items.length > shown.length ? `Showing the first ${shown.length}. ` : ""}Your titles and years are kept.</span>
+      </div>
+      ${items.length ? "" : `<div class="empty"><h3>Nothing here</h3></div>`}
       ${shown.map((m) => `
         <div class="panel stack gap-sm" data-review-row="${m.id}">
           <div class="row wrap justify-between gap-sm">
             <div style="min-width:0">
               <button class="chip" data-open-movie="${m.id}"><strong>${esc(m.title)}</strong> ${m.year || ""}</button>
               <div class="mono muted small" style="margin-top:6px;word-break:break-all">${esc((m.files[0]?.path || "").split("/").pop())}</div>
+              ${note[m.reason] ? `<div class="small" style="margin-top:4px">${note[m.reason]}</div>` : ""}
             </div>
-            <div class="row gap-xs">
-              <button class="btn btn-secondary" data-review-manual="${m.id}">Search manually</button>
-              <button class="btn btn-secondary" data-review="${m.id}" data-action="dismiss">None of these</button>
+            <div class="row wrap gap-xs">
+              ${m.reason === "no_cover" ? "" : `<button class="btn btn-secondary" data-review-manual="${m.id}">Search manually</button>`}
+              ${m.reason === "choice" ? "" : `
+                <button class="btn btn-secondary" data-review-cover="${m.id}">Find cover</button>
+                <button class="btn btn-secondary" data-review-edit="${m.id}">Edit by hand</button>`}
+              <button class="btn btn-secondary" data-review="${m.id}" data-action="dismiss">${m.reason === "choice" ? "None of these" : "Remove from list"}</button>
             </div>
           </div>
           ${m.candidates.length ? `
@@ -709,11 +805,14 @@ function renderReviewView() {
           ${m.cover_candidates.length ? `
             <div class="stack gap-xs">
               <strong class="small">Which cover is it?</strong>
-              <div class="cover-row">
+              <div class="poster-grid">
                 ${m.cover_candidates.map((c, i) => `
-                  <button class="cover-option" data-review="${m.id}" data-action="cover" data-index="${i}" title="${esc(c.title)}">
-                    <img src="${esc(c.thumbnail_url)}" alt="" loading="lazy" />
-                    <span>${esc(c.title)}</span><span class="muted">${esc(c.source)}</span>
+                  <button class="movie-card" data-review="${m.id}" data-action="cover" data-index="${i}" title="Use this cover">
+                    <div class="poster-box"><img src="${esc(imgSrc(c.image_url))}" data-fallback="${esc(imgSrc(c.thumbnail_url))}" alt="" loading="lazy" /></div>
+                    <div class="card-body">
+                      <div class="card-title" style="white-space:normal">${esc(c.title)}</div>
+                      <div class="muted small">${esc(c.source)}${c.width ? ` · ${c.width} × ${c.height}` : ""}</div>
+                    </div>
                   </button>`).join("")}
               </div>
             </div>` : ""}
@@ -805,11 +904,12 @@ function renderTasksView() {
                   </div>
                   <div class="muted small">${t.total && t.status === "running" ? `${t.done} / ${t.total} · ` : ""}${esc(t.detail || "")}</div>
                 </div>
+                <span class="mono muted small">${esc(fmtUtc(t.started_at))}</span>
                 ${t.status === "running" && t.cancellable ? `<button class="btn btn-secondary" data-cancel-task="${t.id}">Stop</button>` : ""}
-                <span class="mono muted small">${esc(t.started_at)}</span>
+                ${t.status !== "running" ? `<button class="icon-btn" data-dismiss-task="${t.id}" title="Remove from the list">×</button>` : ""}
               </div>`).join("")}
           </div>
-        ` : `<div class="muted small">No tasks executed yet.</div>`}
+        ` : `<div class="muted small">Nothing is running. Finished tasks leave this list after a minute, and their results stay in the logs below.</div>`}
       </div>
 
       <div class="panel stack gap-sm">
@@ -827,7 +927,7 @@ function renderTasksView() {
               <tbody>
                 ${state.logs.map((e) => `
                   <tr>
-                    <td class="mono muted small" style="white-space:nowrap">${esc(e.time)}</td>
+                    <td class="mono muted small" style="white-space:nowrap">${esc(fmtUtc(e.time))}</td>
                     <td><span class="${e.level === "ERROR" ? "badge badge-high" : (e.level === "WARN" ? "badge badge-mp4" : "badge")}">${esc(e.level)}</span></td>
                     <td class="mono small">${esc(e.component)}</td>
                     <td class="mono small" style="word-break:break-word">${esc(e.message)}</td>
@@ -842,6 +942,7 @@ function renderTasksView() {
 
 function renderSettingsView() {
   const auto = state.settings || { cover_sources: [] };
+  const proxy = auto.proxy || { type: "http", scope: "restricted", host: "", username: "" };
   const isMainstream = (s) => s.type === "Built-in";
   const scraperRow = (s) => `
             <div class="list-item">
@@ -887,11 +988,40 @@ function renderSettingsView() {
         <div class="stack gap-xs small">
           <span class="muted">Automatic covers from</span>
           <div class="row wrap gap-md">
-            ${["TPDB", "jeedoo.com", "AdultDVDMarketplace"].map((c) => `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>`).join("")}
+            ${["TPDB", "jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN"].map((c) => `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>`).join("")}
           </div>
-          <span class="muted">AdultDVDMarketplace is used last, with 10 seconds between searches.</span>
+          <span class="muted">AdultDVDMarketplace is used last, with 10 seconds between searches. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
         </div>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Look for larger versions of the same cover, and for back covers</label>
       </div>
+
+      <!-- Proxy -->
+      <form id="proxyForm" class="panel stack gap-md">
+        <div class="row justify-between wrap gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px">Proxy</h2>
+            <p class="muted small" style="margin:2px 0 0">Needed for Adult Empire and AEBN covers. User name and password are optional.</p>
+          </div>
+          <label class="row gap-xs small" style="cursor:pointer"><input type="checkbox" name="enabled" ${proxy.enabled ? "checked" : ""} /> Use proxy</label>
+        </div>
+        <div class="grid-2 gap-sm">
+          <label class="field"><span>Type</span><select name="type" class="select" style="width:100%">
+            <option value="http" ${proxy.type === "http" ? "selected" : ""}>HTTP</option>
+            <option value="socks5" ${proxy.type === "socks5" ? "selected" : ""}>SOCKS5</option></select></label>
+          <label class="field"><span>Use it for</span><select name="scope" class="select" style="width:100%">
+            <option value="restricted" ${proxy.scope === "restricted" ? "selected" : ""}>Adult Empire and AEBN only</option>
+            <option value="all" ${proxy.scope === "all" ? "selected" : ""}>All scraping</option></select></label>
+          <label class="field"><span>Host</span><input name="host" class="input mono" placeholder="proxy.example.com" value="${esc(proxy.host)}" /></label>
+          <label class="field"><span>Port</span><input name="port" type="number" min="1" max="65535" class="input mono" placeholder="1080" value="${proxy.port || ""}" /></label>
+          <label class="field"><span>User name (optional)</span><input name="username" class="input" autocomplete="off" value="${esc(proxy.username)}" /></label>
+          <label class="field"><span>Password (optional)</span><input name="password" type="password" class="input" autocomplete="new-password" placeholder="${proxy.has_password ? "Saved. Type to replace" : ""}" /></label>
+        </div>
+        <div class="row wrap gap-sm">
+          <button type="submit" class="btn btn-primary">Save Proxy</button>
+          <button type="button" id="testProxyBtn" class="btn btn-secondary">Test Sites</button>
+        </div>
+        <div id="proxyTestResult" class="stack gap-xs small"></div>
+      </form>
 
       <!-- Backups -->
       <div class="panel stack gap-md">
@@ -1068,6 +1198,80 @@ function render() {
   else if (state.tab === "settings") out.innerHTML = renderSettingsView();
   mountPlayer(state.selectedMovie ? state.selectedMovie.files[state.selectedFileIdx] : null);
   bindEvents();
+  syncAddress();
+}
+
+// ---------- Cover Zoom ----------
+function openCoverZoom(m) {
+  const box = document.getElementById("coverZoom");
+  const showBack = document.querySelector(".cover-back") && matchMedia("(hover: hover)").matches;
+  const images = [["Front", m.poster_url], ["Back", m.back_url]].filter(([, url]) => url);
+  let current = showBack && images.length > 1 ? 1 : 0;
+  const draw = () => {
+    box.innerHTML = `
+      <img src="${esc(images[current][1])}" alt="${images[current][0]} cover of ${esc(m.title)}" />
+      <div class="zoom-bar">
+        ${images.length > 1 ? images.map(([label], i) => `<button type="button" class="btn-pill ${i === current ? "active" : ""}" data-zoom="${i}">${label}</button>`).join("") : ""}
+        <button type="button" class="btn-pill" data-zoom-close>Close</button>
+      </div>`;
+  };
+  draw();
+  box.classList.remove("hidden");
+  const close = () => { box.classList.add("hidden"); document.removeEventListener("keydown", onKey); };
+  const onKey = (e) => {
+    if (e.key === "Escape") close();
+    if (["ArrowLeft", "ArrowRight"].includes(e.key) && images.length > 1) { current = 1 - current; draw(); }
+  };
+  document.addEventListener("keydown", onKey);
+  box.onclick = (e) => {
+    if (e.target.dataset.zoom === undefined) return close();
+    current = Number(e.target.dataset.zoom);
+    draw();
+  };
+}
+
+// ---------- Addresses ----------
+// Every page has an address, so the browser's Back button, reload and bookmarks work
+const TABS = ["movies", "review", "collections", "wishlist", "performers", "tags", "tasks", "settings"];
+const pageAddress = () => (state.selectedMovie ? `#/movie/${state.selectedMovie.id}` : state.selectedPerformer ? `#/performer/${state.selectedPerformer.id}` : `#/${state.tab}`);
+
+function leavePage() {
+  history.replaceState({ ...history.state, scroll: window.scrollY }, "");
+}
+
+function syncAddress() {
+  const address = pageAddress();
+  if (location.hash === address) return;
+  const first = !history.state;
+  history[first ? "replaceState" : "pushState"]({ tab: state.tab, depth: first ? 0 : (history.state.depth || 0) + 1 }, "", address);
+}
+
+async function openAddress() {
+  const [, kind, id] = location.hash.split("/");
+  const saved = history.state || {};
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null });
+  state.tab = TABS.includes(kind) ? kind : TABS.includes(saved.tab) ? saved.tab : kind === "performer" ? "performers" : "movies";
+  if (!history.state) history.replaceState({ tab: state.tab, depth: 0 }, "");
+  try {
+    if (kind === "movie" && id) {
+      Object.assign(state, { selectedMovie: await api(`/api/movies/${Number(id)}`), selectedFileIdx: 0, detailTab: "details" });
+      render();
+    } else if (kind === "performer" && id) {
+      Object.assign(state, { selectedPerformer: await api(`/api/performers/${Number(id)}`), perfDetailTab: "movies" });
+      render();
+    } else await loadCurrentTab();
+  } catch (e) {
+    await loadCurrentTab(); // deleted in the meantime
+  }
+  window.scrollTo({ top: saved.scroll || 0 });
+}
+history.scrollRestoration = "manual";
+window.addEventListener("popstate", openAddress);
+
+function goBack() {
+  if (history.state?.depth) return history.back();
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null });
+  return loadCurrentTab();
 }
 
 // ---------- Status Bar & Automation ----------
@@ -1094,7 +1298,8 @@ async function refreshSummary() {
     bindCancel(bar);
   }
   if (wasRunning && !running.length && !state.selectedMovie && !state.selectedPerformer && ["movies", "wishlist", "tasks"].includes(state.tab)) loadCurrentTab();
-  summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : 30000);
+  else if (state.tab === "tasks" && !state.selectedMovie && !state.selectedPerformer && (running.length || state.tasks.length)) loadCurrentTab();
+  summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : state.tab === "tasks" && state.tasks.length ? 15000 : 30000);
 }
 
 function bindCancel(root) {
@@ -1121,6 +1326,22 @@ function bindAutomation() {
   on("autoScrapeChk", (el) => save({ auto_scrape: el.checked }));
   on("scanIntervalSelect", (el) => save({ scan_interval_hours: Number(el.value) }));
   each("[data-cover-source]", () => save({ cover_sources: [...document.querySelectorAll("[data-cover-source]")].filter((c) => c.checked).map((c) => c.dataset.coverSource) }));
+  on("improveCoversChk", (el) => save({ improve_covers: el.checked }));
+  const proxyForm = document.getElementById("proxyForm");
+  if (proxyForm) proxyForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const values = Object.fromEntries(new FormData(proxyForm));
+    try { await save({ proxy: { ...values, enabled: proxyForm.enabled.checked } }); render(); } catch (err) { toast(err.message); }
+  };
+  on("testProxyBtn", async (el) => {
+    const box = document.getElementById("proxyTestResult");
+    el.disabled = true;
+    box.textContent = "Testing with the saved settings…";
+    try {
+      const res = await post("/api/proxy/test");
+      box.innerHTML = res.items.map((x) => `<div><span class="badge ${x.ok ? "badge-dvd9" : "badge-high"}">${x.ok ? "OK" : "Failed"}</span> <strong>${esc(x.site)}</strong> <span class="muted">${esc(x.detail)}</span></div>`).join("");
+    } finally { el.disabled = false; }
+  });
   on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
   each("[data-restore]", async (el) => {
     if (!confirm("Replace the current library data with this backup? The current data is backed up first.")) return;
@@ -1153,13 +1374,17 @@ function bindAutomation() {
     await loadCurrentTab();
     refreshSummary();
   });
-  each("[data-review-manual]", async (el) => {
-    state.navHistory.push({ view: "tab", tab: "review" });
-    state.selectedMovie = await api(`/api/movies/${el.dataset.reviewManual}`);
-    state.selectedFileIdx = 0;
+  const openFromReview = async (id, detailTab = "details") => {
+    leavePage();
+    Object.assign(state, { selectedMovie: await api(`/api/movies/${id}`), selectedFileIdx: 0, detailTab });
     render();
-    openScrapeModal("movie", state.selectedMovie);
-  });
+  };
+  each("[data-review-manual]", async (el) => { await openFromReview(el.dataset.reviewManual); openScrapeModal("movie", state.selectedMovie); });
+  each("[data-review-cover]", async (el) => { await openFromReview(el.dataset.reviewCover); document.getElementById("openDdgCoverBtn").click(); });
+  each("[data-review-edit]", (el) => openFromReview(el.dataset.reviewEdit, "edit"));
+  each("[data-review-kind]", (el) => { state.reviewKind = el.dataset.reviewKind; render(); });
+  each("[data-dismiss-task]", async (el) => { await api(`/api/tasks/${el.dataset.dismissTask}`, { method: "DELETE" }); return loadCurrentTab(); });
+  document.querySelectorAll("img[data-fallback]").forEach((img) => (img.onerror = () => { img.onerror = null; img.src = img.dataset.fallback; }));
   each("[data-collection]", (el) => { state.collection = el.dataset.collection; return loadCurrentTab(); });
   each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio, search: "", missing: "" }));
   each("[data-wish-series]", async (el) => {
@@ -1185,16 +1410,19 @@ function bindEvents() {
   const extSel = document.getElementById("extSelect");
   if (extSel) extSel.onchange = (e) => { state.ext = e.target.value; state.page = 1; loadCurrentTab(); };
   const sortSel = document.getElementById("sortSelect");
-  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.page = 1; loadCurrentTab(); };
+  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.page = 1; if (state.sort !== "priority") savePrefs(); loadCurrentTab(); };
   const perPageSel = document.getElementById("perPageSelect");
-  if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; render(); };
-  const prevBtn = document.getElementById("prevPageBtn");
-  if (prevBtn) prevBtn.onclick = () => { if (state.page > 1) { state.page--; render(); window.scrollTo({ top: 0, behavior: "smooth" }); } };
-  const nextBtn = document.getElementById("nextPageBtn");
-  if (nextBtn) nextBtn.onclick = () => {
-    const maxP = Math.max(1, Math.ceil(state.movies.length / state.perPage));
-    if (state.page < maxP) { state.page++; render(); window.scrollTo({ top: 0, behavior: "smooth" }); }
-  };
+  if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; state.perf.page = 1; savePrefs(); loadCurrentTab(); };
+  document.querySelectorAll("[data-page]").forEach((b) => (b.onclick = async () => {
+    (state.tab === "performers" ? state.perf : state).page = Number(b.dataset.page);
+    await loadCurrentTab();
+    window.scrollTo({ top: 0 });
+  }));
+  document.querySelectorAll("[data-perf-filter]").forEach((el) => (el.onchange = () => {
+    state.perf[el.dataset.perfFilter] = el.value;
+    state.perf.page = 1;
+    loadCurrentTab();
+  }));
   const toggleSelMode = document.getElementById("toggleSelectModeBtn");
   if (toggleSelMode) toggleSelMode.onclick = () => {
     state.selectMode = !state.selectMode;
@@ -1203,8 +1431,7 @@ function bindEvents() {
   };
   const selAllPage = document.getElementById("selAllPageBtn");
   if (selAllPage) selAllPage.onclick = () => {
-    const startIdx = (state.page - 1) * state.perPage;
-    state.movies.slice(startIdx, startIdx + state.perPage).forEach((m) => state.selectedIds.add(m.id));
+    state.movies.forEach((m) => state.selectedIds.add(m.id));
     render();
   };
   const selClear = document.getElementById("selClearBtn");
@@ -1238,9 +1465,9 @@ function bindEvents() {
   };
 
   const vg = document.getElementById("viewGridBtn");
-  if (vg) vg.onclick = () => { state.viewMode = "grid"; render(); };
+  if (vg) vg.onclick = () => { state.viewMode = "grid"; savePrefs(); render(); };
   const vt = document.getElementById("viewTableBtn");
-  if (vt) vt.onclick = () => { state.viewMode = "table"; render(); };
+  if (vt) vt.onclick = () => { state.viewMode = "table"; savePrefs(); render(); };
   document.querySelectorAll("[data-clear]").forEach((b) => (b.onclick = () => {
     if (b.dataset.clear === "tag") state.tagFilter = "";
     if (b.dataset.clear === "performer") state.performerFilter = "";
@@ -1248,43 +1475,6 @@ function bindEvents() {
     state.page = 1;
     loadCurrentTab();
   }));
-
-  const pushHistory = () => {
-    if (state.selectedMovie) {
-      state.navHistory.push({ view: "movie", id: state.selectedMovie.id, detailTab: state.detailTab });
-    } else if (state.selectedPerformer) {
-      state.navHistory.push({ view: "performer", id: state.selectedPerformer.id, perfDetailTab: state.perfDetailTab });
-    } else {
-      state.navHistory.push({ view: "tab", tab: state.tab });
-    }
-  };
-
-  const goBack = async () => {
-    const prev = state.navHistory.pop();
-    if (!prev || prev.view === "tab") {
-      state.selectedMovie = null;
-      state.selectedPerformer = null;
-      state.tab = (prev && prev.tab) || state.tab || "movies";
-      await loadCurrentTab();
-      return;
-    }
-    try {
-      if (prev.view === "movie") {
-        state.selectedPerformer = null;
-        state.selectedMovie = await api(`/api/movies/${prev.id}`);
-        state.detailTab = prev.detailTab || "details";
-      } else if (prev.view === "performer") {
-        state.selectedMovie = null;
-        state.selectedPerformer = await api(`/api/performers/${prev.id}`);
-        state.perfDetailTab = prev.perfDetailTab || "movies";
-      }
-      render();
-    } catch (e) {
-      state.selectedMovie = null;
-      state.selectedPerformer = null;
-      loadCurrentTab();
-    }
-  };
 
   // Open Movie / Performer (respects multi-select mode in Movies grid)
   document.querySelectorAll("[data-open-movie]").forEach((el) => (el.onclick = async () => {
@@ -1296,23 +1486,23 @@ function bindEvents() {
       return;
     }
     try {
-      pushHistory();
+      leavePage();
       state.selectedPerformer = null;
       state.selectedMovie = await api(`/api/movies/${mid}`);
       state.selectedFileIdx = 0;
       state.detailTab = "details";
       render();
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0 });
     } catch (e) { toast(e.message); }
   }));
   document.querySelectorAll("[data-open-performer]").forEach((el) => (el.onclick = async () => {
     try {
-      pushHistory();
+      leavePage();
       state.selectedMovie = null;
       state.selectedPerformer = await api(`/api/performers/${el.dataset.openPerformer}`);
       state.perfDetailTab = "movies";
       render();
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0 });
     } catch (e) { toast(e.message); }
   }));
 
@@ -1406,6 +1596,8 @@ function bindEvents() {
     }
   };
 
+  const zoomBtn = document.getElementById("zoomCoverBtn");
+  if (zoomBtn) zoomBtn.onclick = () => openCoverZoom(state.selectedMovie);
   const openDdgBtn = document.getElementById("openDdgCoverBtn");
   if (openDdgBtn) openDdgBtn.onclick = () => {
     const m = state.selectedMovie;
@@ -1710,12 +1902,11 @@ async function openFolderBrowser(path) {
 }
 
 // ---------- Global Listeners ----------
-document.getElementById("brandHome").onclick = () => { state.navHistory = []; state.selectedMovie = null; state.selectedPerformer = null; state.tab = "movies"; loadCurrentTab(); };
+document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; state.tab = "movies"; loadCurrentTab(); };
 document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () => {
-  state.navHistory = [];
   state.selectedMovie = null;
   state.selectedPerformer = null;
-  if (state.tab !== b.dataset.tab) Object.assign(state, { format: "ALL", ext: "ALL", organized: "ALL", missing: "", sort: "title", page: 1, selectMode: false });
+  if (state.tab !== b.dataset.tab) Object.assign(state, { format: "ALL", ext: "ALL", organized: "ALL", missing: "", page: 1, selectMode: false }, state.sort === "priority" ? { sort: "title" } : {});
   state.selectedIds.clear();
   state.tab = b.dataset.tab;
   loadCurrentTab();
@@ -1725,12 +1916,13 @@ let searchDebounce = null;
 function onSearch(val) {
   state.search = val;
   state.page = 1;
+  state.perf.page = 1;
   document.getElementById("searchInput").value = val;
   document.getElementById("searchInputMobile").value = val;
   if (state.selectedMovie || state.selectedPerformer) {
+    state.tab = state.selectedPerformer ? "performers" : "movies";
     state.selectedMovie = null;
     state.selectedPerformer = null;
-    state.tab = "movies";
   }
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(loadCurrentTab, 200);
@@ -1790,7 +1982,6 @@ document.getElementById("wishlistForm").onsubmit = async (e) => {
     document.getElementById("wishlistModal").classList.add("hidden");
     e.target.reset();
     Object.assign(state, { wlSelected: null, tab: "wishlist", selectedMovie: movie, selectedPerformer: null, selectedFileIdx: 0, detailTab: "details" });
-    state.navHistory = [{ view: "tab", tab: "wishlist" }];
     toast(`Added "${movie.title}" to Wishlist`);
     refreshSummary();
     render();
@@ -2025,7 +2216,7 @@ async function previewScrapeCandidate(idx) {
           grid.innerHTML = items.slice(0, 20).map((it, i) => `
             <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;flex:0 0 180px;width:180px">
               <div style="width:180px;height:260px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
-                <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block" />
+                <img src="${esc(imgSrc(it.thumbnail_url || it.image_url))}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block" />
               </div>
               <div style="padding:6px 8px;font-size:11.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}<br /><span class="muted">${esc(it.source)} · ${it.width} × ${it.height}</span></div>
             </button>`).join("");
@@ -2035,7 +2226,7 @@ async function previewScrapeCandidate(idx) {
             ctx.pickedInlineCover = true;
             const imgEl = document.getElementById("smChosenCoverImg");
             const noEl = document.getElementById("smNoCoverTxt");
-            if (imgEl) { imgEl.src = picked.image_url; imgEl.style.display = "block"; }
+            if (imgEl) { imgEl.src = imgSrc(picked.image_url); imgEl.style.display = "block"; }
             if (noEl) noEl.style.display = "none";
             const posterChk = pane.querySelector('[data-sm-field="poster_url"]');
             if (posterChk) posterChk.checked = true;
@@ -2230,7 +2421,7 @@ async function runDdgSearch() {
     grid.innerHTML = items.map((it, i) => `
       <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}" style="display:block;width:100%">
         <div style="width:100%;height:300px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
-          <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
+          <img src="${esc(imgSrc(it.thumbnail_url || it.image_url))}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
         </div>
         <div class="card-body" style="min-height:48px">
           <div class="card-title" style="font-size:12.5px;white-space:normal;line-height:1.3">${esc(it.title || it.source || "Image")}</div>
@@ -2267,22 +2458,21 @@ document.getElementById("ddgSearchBtn").onclick = runDdgSearch;
 document.getElementById("ddgQueryInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); runDdgSearch(); } };
 
 // ---------- Merge Performer Modal ----------
-let allPerformersCache = [];
 async function openMergePerformerModal() {
   const src = state.selectedPerformer;
   if (!src) return;
   document.getElementById("mergePerfTitle").textContent = `Merge "${src.name}" into…`;
   document.getElementById("mergePerfSearch").value = "";
   document.getElementById("mergePerfModal").classList.remove("hidden");
-  const data = await api("/api/performers");
-  allPerformersCache = (data.items || []).filter((p) => p.id !== src.id);
   renderMergePerfList();
 }
 
-function renderMergePerfList() {
-  const q = document.getElementById("mergePerfSearch").value.trim().toLowerCase();
+async function renderMergePerfList() {
+  const q = document.getElementById("mergePerfSearch").value.trim();
   const list = document.getElementById("mergePerfList");
-  const matches = allPerformersCache.filter((p) => !q || `${p.name} ${p.aliases}`.toLowerCase().includes(q)).slice(0, 40);
+  const data = await api(`/api/performers?${new URLSearchParams({ search: q, per_page: 40 })}`);
+  if (q !== document.getElementById("mergePerfSearch").value.trim()) return; // typed on in the meantime
+  const matches = data.items.filter((p) => p.id !== state.selectedPerformer.id);
   if (!matches.length) {
     list.innerHTML = `<div class="muted small" style="padding:10px">No matching performers.</div>`;
     return;
@@ -2314,4 +2504,4 @@ document.getElementById("closeMergePerfModal").onclick = () => document.getEleme
 document.getElementById("mergePerfSearch").oninput = renderMergePerfList;
 
 // Initial load
-refreshSummary().then(loadCurrentTab);
+refreshSummary().then(openAddress);

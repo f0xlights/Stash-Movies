@@ -18,6 +18,7 @@ import requests
 from PIL import Image
 from lxml import html as lxml_html
 
+from . import net
 from .logger import log
 from .matching import clean_quotes, score_title
 
@@ -32,6 +33,9 @@ HEADERS = {
 MAX_IMAGE_BYTES = 15_000_000
 SAME_PICTURE_BITS = 24  # of 256. Different covers differ by about 100
 ADMP = "AdultDVDMarketplace"
+EMPIRE = "Adult Empire"
+AEBN = "AEBN"
+PROXY_ONLY = (EMPIRE, AEBN)
 JEEDOO = "jeedoo.com"
 JEEDOO_HOME = "https://www.jeedoo.com/"
 # AdultDVDMarketplace serves these two sizes of the same scan: 200 px and 800 px wide
@@ -43,13 +47,30 @@ def larger_cover_url(url: str) -> str:
     return url.replace(_ADMP_SMALL, _ADMP_LARGE)
 
 
+def back_cover_url(url: str) -> str:
+    """Address of the back cover that belongs to a front cover, or "" if the site has none.
+
+    The image may still be missing, because the page does not say whether the back was scanned.
+    """
+    if _ADMP_LARGE in url or _ADMP_SMALL in url:
+        return url.replace("_front_image/", "_back_image/")
+    m = re.match(r"(https?://img\d*\.jeedoo\.com/)\d+/(\d+)(\.\w+)$", url)
+    if m:
+        return f"{m.group(1)}600/{m.group(2)}_1{m.group(3)}"
+    if "adultempire.com/products/" in url:
+        return re.sub(r"/(\d+)h\.jpg$", r"/\1bh.jpg", url) if url.endswith("h.jpg") and not url.endswith("bh.jpg") else ""
+    if url.endswith("_xlf.jpg"):
+        return url.removesuffix("_xlf.jpg") + "_xlb.jpg"
+    return ""
+
+
 def _clean_query(query: str) -> str:
     query = re.sub(r"[#:!?\"()\[\]{}*^~|\\/]+", " ", clean_quotes(query))
     return re.sub(r"\s{2,}", " ", query).strip()
 
 
 def _get(url: str, **kwargs: Any) -> requests.Response:
-    resp = requests.get(url, headers=HEADERS, timeout=15, **kwargs)
+    resp = net.get(url, headers=HEADERS, timeout=15, **kwargs)
     resp.raise_for_status()
     return resp
 
@@ -91,6 +112,8 @@ def search_jeedoo(query: str) -> list[dict[str, Any]]:
     try:
         page = _get(JEEDOO_HOME, params=params).text
     except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return []  # nothing found
         if exc.response is None or exc.response.status_code < 500:
             raise
         time.sleep(2)  # the site answers 502 now and then
@@ -98,7 +121,67 @@ def search_jeedoo(query: str) -> list[dict[str, Any]]:
     return parse_jeedoo(page)
 
 
-COVER_SOURCES = {JEEDOO: search_jeedoo, ADMP: search_admp}
+# ---------- Adult Empire and AEBN, only through the proxy ----------
+EMPIRE_SEARCH = "https://www.adultempire.com/dvd/search"
+AEBN_SEARCH = "https://straight.aebn.com/straight/search/movies/page/1"
+
+
+def parse_empire(page: str) -> list[dict[str, Any]]:
+    out = []
+    for link in lxml_html.fromstring(page).xpath('//a[contains(@class, "boxcover")][.//img]'):
+        m = re.match(r"\s*/(\d{3,})/", link.get("href") or "")
+        title = re.sub(r"\s*Boxcover$", "", link.xpath("string(.//img/@alt)")).strip()
+        if m and title:
+            # .../products/74/1925774h.jpg, where 74 are the last digits. m is small, h large, bh the back
+            base = f"https://imgs1cdn.adultempire.com/products/{m.group(1)[-2:]}/{m.group(1)}"
+            out.append(_cover(title, f"{base}h.jpg", f"{base}m.jpg", EMPIRE, (500, 709)))
+    return out
+
+
+def search_empire(query: str) -> list[dict[str, Any]]:
+    return parse_empire(_get(EMPIRE_SEARCH, params={"q": query}, cookies={"ageConfirmed": "true"}).text)
+
+
+def parse_aebn(page: str) -> list[dict[str, Any]]:
+    out = []
+    for img in lxml_html.fromstring(page).xpath('//img[contains(@src, "/BoxCovers/")]'):
+        src = urllib.parse.urljoin(AEBN_SEARCH, img.get("src"))
+        front = src.split("?")[0]
+        if front.endswith("_xlf.jpg") and img.get("title"):
+            out.append(_cover(img.get("title"), front, src, AEBN, (380, 540)))
+    return out
+
+
+def search_aebn(query: str) -> list[dict[str, Any]]:
+    return parse_aebn(_get(AEBN_SEARCH, params={"query": query}, cookies={"ageGated": "true"}).text)
+
+
+# In the order they are searched. AdultDVDMarketplace is last because it is the slowest
+COVER_SOURCES = {JEEDOO: search_jeedoo, EMPIRE: search_empire, AEBN: search_aebn, ADMP: search_admp}
+
+
+def test_sites() -> list[dict[str, Any]]:
+    """Whether each proxied cover site answers a search with the saved settings."""
+
+    def _test(site: str) -> dict[str, Any]:
+        try:
+            count = len(COVER_SOURCES[site]("night"))
+            return {"site": site, "ok": count > 0, "detail": f"{count} covers found" if count else "The site answered, but not with a list of movies"}
+        except net.ProxyRequired:
+            return {"site": site, "ok": False, "detail": "Switch the proxy on and save it first"}
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout) as exc:
+            log("WARN", "proxy", str(exc))
+            refused = "407" in str(exc) or "uthentication" in str(exc)
+            detail = "The proxy refused the user name or password" if refused else "The proxy did not answer. Check type, host and port"
+            return {"site": site, "ok": False, "detail": detail}
+        except requests.ConnectionError as exc:  # SOCKS errors arrive as these
+            log("WARN", "proxy", str(exc))
+            return {"site": site, "ok": False, "detail": "No connection through the proxy. Details are in Tasks & Logs"}
+        except Exception as exc:
+            return {"site": site, "ok": False, "detail": str(exc)[:200]}
+
+    with ThreadPoolExecutor(max_workers=len(PROXY_ONLY)) as pool:
+        return list(pool.map(_test, PROXY_ONLY))
 
 
 def _cover(title: str, url: str, thumbnail: str, source: str, size: tuple[int, int]) -> dict[str, Any]:
@@ -109,6 +192,7 @@ def _cover(title: str, url: str, thumbnail: str, source: str, size: tuple[int, i
         "width": size[0],
         "height": size[1],
         "source": source,
+        "back_url": back_cover_url(url),
     }
 
 
@@ -120,7 +204,11 @@ def search_cover_images(query: str, limit: int = 36) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     errors = []
     with ThreadPoolExecutor(max_workers=len(COVER_SOURCES)) as pool:
-        jobs = {name: pool.submit(fn, query) for name, fn in COVER_SOURCES.items()}
+        jobs = {
+            name: pool.submit(fn, query)
+            for name, fn in COVER_SOURCES.items()
+            if name not in PROXY_ONLY or net.proxy_enabled()
+        }
         for name, job in jobs.items():
             try:
                 items.extend(job.result())
@@ -214,8 +302,8 @@ def fetch_image(url: str) -> tuple[bytes, str, int, int]:
             raise ValueError("The address did not return an image")
         return data, *info
     except Exception:
-        if _ADMP_LARGE in url:
-            return fetch_image(url.replace(_ADMP_LARGE, _ADMP_SMALL))
+        if "/ivd_large_" in url:
+            return fetch_image(url.replace("/ivd_large_", "/ivd_med_"))
         raise
 
 

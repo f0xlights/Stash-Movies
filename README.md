@@ -26,7 +26,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | **Movie Detail** *(full-page Stash-style)* | Source switcher (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages), clickable tags, `File Info` tab, and `Edit & Scrape` tab. |
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts and `DVD9 / DVD5 / MP4` breakdown; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
 | **Wishlist** | Movies you do not own yet, organized like the others: search, pick one, and it is added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
-| **Review** | Movies that automatic scraping found several matches or covers for. Pick one, or reject them all. |
+| **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
 | **Collections** | Series with the volumes you own and the missing ones, which can be added to the Wishlist together, and studios. |
 | **Tags** | Clickable tag index populated from scrapers to filter your library instantly. |
 | **Scraper & Scan** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |
@@ -105,8 +105,11 @@ Add the device only if `/dev/dri` exists on the server, otherwise the container 
 After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Scraper & Scan → Automation** has the settings: automatic scraping, scheduled scans, and cover sources.
 
 - Only empty fields are filled in. Titles and years from your files are kept, and movies marked **Organized** are skipped.
+- Volumes of a series are written in one way: `Title 2` becomes `Title #2` when other volumes have the `#`. File names are not changed.
 - Uncertain matches are never saved. They go to **Review**.
 - Covers come from TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. AdultDVDMarketplace is used last, with 10 seconds between requests. Its `robots.txt` asks automated clients not to use its search, so turn it off there if you prefer.
+- Small covers are replaced by a larger one only if it shows the same picture. Back covers are added when a site has them: on the movie page, hover the cover to see the back and click to enlarge it.
+- Adult Empire and AEBN are searched only through the proxy set in **Scraper & Scan → Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
 - The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies can be restored from **Scraper & Scan → Backups**.
 

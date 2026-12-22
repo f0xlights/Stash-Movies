@@ -16,6 +16,7 @@ _task_seq = 0
 _log_file: Path | None = None
 _task_file: Path | None = None
 _log_writes = 0
+SHOW_FINISHED_SECONDS = 60
 
 
 def _ts() -> str:
@@ -132,16 +133,42 @@ def update_task(task_id: int, **values: Any) -> None:
 
 
 def finish_task(task_id: int, status: str = "done", detail: str = "") -> None:
+    name = ""
     with _lock:
         for t in _tasks:
             if t["id"] == task_id:
+                name = t["name"]
                 t["status"] = status
                 t["detail"] = detail or t["detail"]
                 t["finished_at"] = _ts()
                 break
         _write_tasks()
     lvl = "ERROR" if status == "error" else "INFO"
-    log(lvl, "task", f"Task #{task_id} {status}" + (f" — {detail}" if detail else ""))
+    log(lvl, "task", f"{name} {status}" + (f" — {detail}" if detail else ""))
+
+
+def visible_tasks() -> list[dict[str, Any]]:
+    """Running tasks, those that finished a moment ago, and errors the user has not dismissed."""
+    now = datetime.now(timezone.utc)
+
+    def _shown(task: dict[str, Any]) -> bool:
+        if task["status"] in ("running", "error"):
+            return True
+        finished = datetime.strptime(task["finished_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        return (now - finished).total_seconds() < SHOW_FINISHED_SECONDS
+
+    return [t for t in get_tasks() if _shown(t)]
+
+
+def dismiss_task(task_id: int) -> bool:
+    """Remove a finished task from the list. Its result stays in the logs."""
+    with _lock:
+        for t in _tasks:
+            if t["id"] == task_id and t["status"] != "running":
+                _tasks.remove(t)
+                _write_tasks()
+                return True
+    return False
 
 
 def get_tasks(limit: int = 30) -> list[dict[str, Any]]:

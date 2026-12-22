@@ -6,12 +6,11 @@ import json
 import re
 import subprocess
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import net
 from .db import Database
 from .logger import log
 from .matching import clean_quotes, confident, rank, search_queries
@@ -28,30 +27,18 @@ except ImportError:
 
 
 def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "StashMoviesLite/1.0", **(headers or {})})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    resp = net.get(url, headers={"User-Agent": "StashMoviesLite/1.0", **(headers or {})}, timeout=timeout)
+    if not resp.ok:
+        raise RuntimeError(f"HTTP Error {resp.status_code}: {resp.reason}")
+    return resp.json()
 
 
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "StashMoviesLite/1.0",
-            **(headers or {}),
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:400]
-        raise RuntimeError(f"HTTP {exc.code}: {body}") from exc
+    headers = {"Accept": "application/json", "User-Agent": "StashMoviesLite/1.0", **(headers or {})}
+    resp = net.request("POST", url, json=payload, headers=headers, timeout=timeout)
+    if not resp.ok:
+        raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")
+    return resp.json()
 
 
 def _stashbox_headers(endpoint: str, api_key: str) -> dict[str, str]:
@@ -836,7 +823,7 @@ def _yaml_exec_only(
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
         payload = json.dumps({"mode": mode, "query": query, "skip_performers": skip_performers or []})
-        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent))
+        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent), env=net.script_env())
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout)
             return parsed if isinstance(parsed, list) else [parsed]
@@ -870,7 +857,7 @@ def _cli_scraper_exec(script_path: str, mode: str, name: str, year: int | None) 
     if not p.exists():
         return None
     payload = json.dumps({"mode": mode, "query": name, "year": year})
-    proc = subprocess.run([str(p)], input=payload, text=True, capture_output=True, timeout=20)
+    proc = subprocess.run([str(p)], input=payload, text=True, capture_output=True, timeout=20, env=net.script_env())
     if proc.returncode == 0 and proc.stdout.strip():
         parsed = json.loads(proc.stdout)
         return parsed[0] if isinstance(parsed, list) and parsed else parsed

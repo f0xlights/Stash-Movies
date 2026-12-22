@@ -13,12 +13,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .autoscrape import AutoScraper, cache_cover, run_scan
+from . import net
+from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
-from .image_search import COVER_SOURCES, download_cover_image, search_cover_images
-from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
+from .image_search import COVER_SOURCES, PROXY_ONLY, download_cover_image, fetch_image, search_cover_images, test_sites
+from .logger import clear_logs, dismiss_task, finish_task, get_logs, get_tasks, log, start_task, visible_tasks
 from .repo_scrapers import (
     check_repo_updates,
     install_repo_scraper,
@@ -69,6 +70,38 @@ def _public_scraper(row: dict[str, Any] | None) -> dict[str, Any] | None:
     return {**{k: v for k, v in row.items() if k != "api_key"}, "has_api_key": bool(row.get("api_key"))}
 
 
+def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    proxy = settings["proxy"]
+    shown = {k: v for k, v in proxy.items() if k != "password"}
+    return {**settings, "proxy": {**shown, "has_password": bool(proxy.get("password"))}}
+
+
+def _int(text: str, default: int = 0) -> int:
+    return int(text) if text.isdigit() else default
+
+
+def _checked_proxy(body: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any]:
+    """Validate the proxy form. The saved password is kept unless a new one or an empty user name is sent."""
+    host = str(body.get("host") or "").strip()
+    host = re.sub(r"^\w+://", "", host).rstrip("/")
+    port = _int(str(body.get("port") or "").strip())
+    enabled = bool(body.get("enabled"))
+    if re.search(r"[\s/@?#]", host) or (enabled and not host):
+        raise ValueError("Enter the proxy host, for example 192.168.0.10 or proxy.example.com")
+    if port > 65535 or (enabled and not port):
+        raise ValueError("Enter a proxy port between 1 and 65535")
+    username = str(body.get("username") or "").strip()
+    return {
+        "enabled": enabled,
+        "type": "socks5" if body.get("type") == "socks5" else "http",
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": (str(body.get("password") or "") or saved.get("password", "")) if username else "",
+        "scope": "all" if body.get("scope") == "all" else "restricted",
+    }
+
+
 class AppServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -76,6 +109,7 @@ class AppServer(ThreadingHTTPServer):
         self.db = db
         self.media_dir = media_dir
         self.scraper = AutoScraper(db)
+        db.apply_proxy()
         super().__init__(server_address, Handler)
 
 
@@ -225,6 +259,28 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             chunks.close()
 
+    # ---------- Covers through the proxy ----------
+    def _send_remote_image(self, url: str) -> None:
+        """Show an image from a site that the browser cannot open without the proxy."""
+        if not url.startswith("https://") or not net.is_proxy_only(url):
+            return self._send_json({"error": "Not allowed"}, 400)
+        try:
+            data, ext, _, _ = fetch_image(url)
+        except Exception as exc:
+            return self._send_json({"error": str(exc)}, 502)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mimetypes.types_map.get(ext) or "image/webp")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _add_back(self, movie_id: int, front_url: str) -> None:
+        try:
+            save_back_cover(self.server.db, movie_id, front_url)
+        except Exception as exc:
+            log("WARN", "cover", f"Could not look for the back cover: {exc}")
+
     # ---------- Wishlist ----------
     def _add_wish(self, body: dict[str, Any]) -> None:
         """Add a movie that is not owned yet, complete with metadata, cast and cover."""
@@ -263,6 +319,20 @@ class Handler(BaseHTTPRequestHandler):
         return self._send_json(db.get_movie(movie_id), 201)
 
     # ---------- Review ----------
+    def _settle_review(self, movie_id: int) -> None:
+        """Take a movie off the Review list once the user has completed it by hand."""
+        db = self.server.db
+        movie = db.get_movie(movie_id)
+        if not movie or movie["match_status"] not in ("review", "missing") or not movie["scraper_source"]:
+            return
+        covers = [] if movie["poster_url"] else db.get_candidates(movie_id)[1]
+        db.set_match(
+            movie_id,
+            match_status="review" if covers else "matched",
+            candidates_json="[]",
+            cover_candidates_json=json.dumps(covers),
+        )
+
     def _review_movie(self, movie_id: int, body: dict[str, Any]) -> None:
         """Apply the match or cover chosen by the user, or dismiss the suggestions."""
         db = self.server.db
@@ -295,6 +365,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 fname = download_cover_image(db.posters_dir, movie_id, picked["image_url"])
                 db.update_movie(movie_id, {"poster_path": fname, "poster_url": picked["image_url"]})
+                self._add_back(movie_id, picked["image_url"])
                 covers = []
         except Exception as exc:
             log("ERROR", "review", f"Could not update '{movie['title']}': {exc}")
@@ -331,7 +402,12 @@ class Handler(BaseHTTPRequestHandler):
                 missing=q("missing").upper(),
                 wishlist=q("wishlist") == "1",
             )
-            return self._send_json({"items": movies})
+            total, per_page = len(movies), _int(q("per_page"))
+            if per_page:
+                pages = max(1, -(-total // per_page))
+                page = min(max(1, _int(q("page"), 1)), pages)
+                movies = movies[(page - 1) * per_page : page * per_page]
+            return self._send_json({"items": movies, "total": total})
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
         if m:
@@ -339,7 +415,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(movie, 200 if movie else 404)
 
         if path == "/api/performers":
-            return self._send_json({"items": self.server.db.list_performers(search=q("search"))})
+            return self._send_json(
+                self.server.db.list_performers(
+                    search=q("search"),
+                    gender=q("gender"),
+                    country=q("country"),
+                    missing=q("missing").upper(),
+                    min_movies=_int(q("min_movies")),
+                    sort=q("sort", "name"),
+                    page=_int(q("page"), 1),
+                    per_page=_int(q("per_page")),
+                )
+            )
 
         m = re.fullmatch(r"/api/performers/(\d+)", path)
         if m:
@@ -363,7 +450,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": self.server.db.list_studios()})
 
         if path == "/api/settings":
-            return self._send_json(self.server.db.get_settings())
+            return self._send_json(_public_settings(self.server.db.get_settings()))
+
+        if path == "/api/images/remote":
+            return self._send_remote_image(q("url"))
 
         if path == "/api/backups":
             return self._send_json({"items": self.server.db.list_backups()})
@@ -405,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": get_logs(level=q("level", "ALL"), limit=200)})
 
         if path == "/api/tasks":
-            return self._send_json({"items": get_tasks(limit=30)})
+            return self._send_json({"items": visible_tasks()})
 
         if path == "/api/scraper-repos":
             return self._send_json({"items": self.server.db.list_scraper_repos()})
@@ -509,6 +599,9 @@ class Handler(BaseHTTPRequestHandler):
             ok = self.server.scraper.cancel(int(m.group(1)))
             return self._send_json({"cancelled": ok}, 200 if ok else 404)
 
+        if path == "/api/proxy/test":
+            return self._send_json({"items": test_sites()})
+
         if path == "/api/backups":
             return self._send_json({"name": self.server.db.backup()}, 201)
 
@@ -517,6 +610,7 @@ class Handler(BaseHTTPRequestHandler):
                 previous = self.server.db.restore_backup(str(body.get("name") or ""))
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
+            self.server.db.apply_proxy()
             log("INFO", "backup", f"Restored {body['name']}. The previous data was saved as {previous}")
             return self._send_json({"restored": body["name"], "previous": previous})
 
@@ -636,7 +730,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Valid image URL required"}, 400)
             try:
                 fname = download_cover_image(self.server.db.posters_dir, mid, img_url)
-                updated = self.server.db.update_movie(mid, {"poster_path": fname, "poster_url": img_url})
+                self.server.db.update_movie(mid, {"poster_path": fname, "poster_url": img_url})
+                self._add_back(mid, img_url)
+                self._settle_review(mid)
+                updated = self.server.db.get_movie(mid)
                 log("INFO", "cover", f"Downloaded cover for movie #{mid} -> {fname}")
                 return self._send_json(updated)
             except Exception as exc:
@@ -734,8 +831,9 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as exc:
                         log("WARN", "cover", f"The cover stays linked, it could not be saved: {exc}")
                     updated = self.server.db.get_movie(updated["id"])
-                if updated and updated["match_status"] == "review" and (updated["scraper_source"] and updated["poster_url"]):
-                    self.server.db.set_match(updated["id"], match_status="matched", candidates_json="[]", cover_candidates_json="[]")
+                if updated and "scraper_source" in body:
+                    self._settle_review(updated["id"])
+                    updated = self.server.db.get_movie(updated["id"])
                 return self._send_json(updated, 200 if updated else 404)
             except DuplicateMovieError as exc:
                 log("WARN", "api", f"PATCH /api/movies/{m.group(1)} rejected: {exc}")
@@ -750,9 +848,21 @@ class Handler(BaseHTTPRequestHandler):
                 db.set_setting("auto_scrape", bool(body["auto_scrape"]))
             if "scan_interval_hours" in body:
                 db.set_setting("scan_interval_hours", max(0, min(168, int(body["scan_interval_hours"] or 0))))
+            if "improve_covers" in body:
+                db.set_setting("improve_covers", bool(body["improve_covers"]))
+            if isinstance(body.get("proxy"), dict):
+                before = db.get_settings()
+                try:
+                    db.set_setting("proxy", _checked_proxy(body["proxy"], before["proxy"]))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
+                db.apply_proxy()
+                if net.proxy_enabled() and not before["proxy"]["enabled"]:
+                    # The sites that needed it are now of use
+                    db.set_setting("cover_sources", list(dict.fromkeys([*before["cover_sources"], *PROXY_ONLY])))
             if isinstance(body.get("cover_sources"), list):
                 db.set_setting("cover_sources", [c for c in ("TPDB", *COVER_SOURCES) if c in body["cover_sources"]])
-            return self._send_json(db.get_settings())
+            return self._send_json(_public_settings(db.get_settings()))
 
         m = re.fullmatch(r"/api/performers/(\d+)", path)
         if m:
@@ -782,6 +892,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        m = re.fullmatch(r"/api/tasks/(\d+)", path)
+        if m:
+            ok = dismiss_task(int(m.group(1)))
+            return self._send_json({"ok": ok}, 200 if ok else 404)
 
         if path == "/api/logs":
             clear_logs()

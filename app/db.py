@@ -15,12 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import net
+from .image_search import image_info
 from .matching import ACCEPT_SCORE, parse_title, score_title, series_name
-
-try:
-    import requests  # type: ignore
-except ImportError:
-    requests = None
 
 _lock = threading.Lock()
 
@@ -43,8 +40,19 @@ TAG_SYNONYMS = {
 DEFAULT_SETTINGS = {
     "auto_scrape": True,
     "scan_interval_hours": 24,
-    "cover_sources": ["TPDB", "jeedoo.com", "AdultDVDMarketplace"],
+    "cover_sources": ["TPDB", "jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN"],
+    "improve_covers": True,
+    "proxy": net.DEFAULT_PROXY,
 }
+SMALL_COVER_WIDTH = 500  # narrower covers look blurred on the movie page
+GENDERS = {"woman": "Female", "female": "Female", "f": "Female", "man": "Male", "male": "Male", "m": "Male",
+           "transgender_female": "Trans", "transgender_male": "Trans", "trans": "Trans", "transsexual": "Trans"}
+NO_POSTER = "COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = ''"
+# Movies the user has to look at: a choice to make, not found on any site, or no cover found
+IN_REVIEW = (
+    "(match_status IN ('review', 'missing') OR "
+    f"(match_status != 'dismissed' AND {NO_POSTER} AND COALESCE(cover_searched_at, '') != ''))"
+)
 MAX_BACKUPS = 10
 HAS_FILES = "EXISTS (SELECT 1 FROM media_files WHERE media_files.movie_id = movies.id)"
 
@@ -61,7 +69,7 @@ def normalize_tags(tags: list[Any]) -> list[str]:
 
 def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
     """Download a remote performer headshot locally into /config/performers to avoid hotlink blocks."""
-    if not image_url or not image_url.startswith(("http://", "https://")) or requests is None:
+    if not image_url or not image_url.startswith(("http://", "https://")):
         return ""
     try:
         digest = hashlib.sha1(image_url.encode("utf-8")).hexdigest()[:12]
@@ -78,7 +86,7 @@ def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
         }
         if "iafd.com" in image_url.lower():
             headers["Referer"] = "https://www.iafd.com/"
-        resp = requests.get(image_url, headers=headers, timeout=5, allow_redirects=True)
+        resp = net.get(image_url, headers=headers, timeout=5, allow_redirects=True)
         if resp.status_code != 200 or not resp.content:
             return ""
         ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -95,7 +103,9 @@ def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
 
 
 def _natural_key(text: str) -> list[Any]:
-    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", text or "")]
+    """Sort key where 2 comes before 10, and "Title 2" and "Title #2" are the same."""
+    text = re.sub(r"[^\w]+|_+", " ", (text or "").lower()).strip()
+    return [int(part) if part.isdigit() else part.strip() for part in re.split(r"([0-9]+)", text)]
 
 
 def _build_source_url(source: str, ext_id: str) -> str:
@@ -366,6 +376,12 @@ class Database:
                 ("cover_candidates_json", "TEXT DEFAULT '[]'"),
                 ("scraped_at", "TEXT DEFAULT ''"),
                 ("cover_searched_at", "TEXT DEFAULT ''"),
+                ("poster_width", "INTEGER DEFAULT 0"),
+                ("poster_height", "INTEGER DEFAULT 0"),
+                ("back_url", "TEXT DEFAULT ''"),
+                ("back_path", "TEXT DEFAULT ''"),
+                ("back_checked_url", "TEXT DEFAULT ''"),  # the front cover whose back was already looked for
+                ("improve_sources", "TEXT DEFAULT ''"),  # the sites already searched for a better cover
                 # Wishlist entries are movies without files. Owned movies can also be wanted, as an upgrade
                 ("wanted", "TEXT DEFAULT ''"),  # '' | DVD9 | DVD5 | Any DVD
                 ("wanted_priority", "TEXT DEFAULT ''"),
@@ -541,6 +557,8 @@ class Database:
         """Movies with files or, with wishlist=True, the movies that are wanted."""
         with self.connect() as conn:
             only = "wanted != ''" if wishlist else HAS_FILES
+            if missing == "REVIEW":
+                only += f" AND {IN_REVIEW}"
             rows = conn.execute(f"SELECT * FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
             movies = [self._hydrate_movie(conn, r) for r in rows]
 
@@ -573,9 +591,11 @@ class Database:
                 continue
             if missing == "COVER" and m["poster_url"]:
                 continue
-            if missing == "METADATA" and m["scraper_source"]:
+            if missing == "SMALL" and not 0 < m["poster_width"] < SMALL_COVER_WIDTH:
                 continue
-            if missing == "REVIEW" and m["match_status"] != "review":
+            if missing == "BACK" and (m["back_url"] or not m["poster_url"]):
+                continue
+            if missing == "METADATA" and m["scraper_source"]:
                 continue
             if tag and tag not in m["tags"]:
                 continue
@@ -598,7 +618,7 @@ class Database:
             result.append(m)
 
         if sort == "year":
-            result.sort(key=lambda x: (x["year"] or 0), reverse=True)
+            result.sort(key=lambda x: (-(x["year"] or 0), _natural_key(x["title"])))
         elif sort == "size":
             result.sort(key=lambda x: x["status"]["total_size_gb"], reverse=True)
         elif sort == "priority":
@@ -606,9 +626,11 @@ class Database:
             result.sort(key=lambda x: (order.get(x["wanted_priority"], 1), _natural_key(x["title"])))
         elif sort == "status":
             rank = lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1)
-            result.sort(key=rank, reverse=True)
+            result.sort(key=lambda x: (-rank(x), _natural_key(x["title"])))
+        elif sort == "added":
+            result.sort(key=lambda x: x["id"], reverse=True)
         else:
-            result.sort(key=lambda x: _natural_key(x["title"]))
+            result.sort(key=lambda x: (_natural_key(x["title"]), x["year"] or 0))
         return result
 
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
@@ -709,6 +731,10 @@ class Database:
             "rating": row["rating"] or 0.0,
             "summary": row["summary"] or "",
             "poster_url": self._asset_url("posters", row["poster_path"], row["poster_url"]),
+            "poster_width": row["poster_width"] or 0,
+            "poster_height": row["poster_height"] or 0,
+            "improve_sources": row["improve_sources"] or "",
+            "back_url": self._asset_url("posters", row["back_path"], ""),
             "scraper_source": row["scraper_source"] or "",
             "scraper_id": row["scraper_id"] or "",
             "urls": urls,
@@ -860,7 +886,7 @@ class Database:
         if "scraper_id" in copied and movie["scraper_source"]:
             del copied["scraper_id"]
         if not movie["poster_url"] and not movie["poster_path"]:
-            copied.update(poster_url=wish["poster_url"], poster_path=wish["poster_path"])
+            copied.update({k: wish[k] for k in ("poster_url", "poster_path", "poster_width", "poster_height", "back_url", "back_path")})
         if movie["tags_json"] in (None, "", "[]"):
             copied["tags_json"] = wish["tags_json"]
         formats = {f["disc_type"] for f in conn.execute("SELECT disc_type FROM media_files WHERE movie_id = ?", (movie["id"],))}
@@ -1101,6 +1127,15 @@ class Database:
                     raise
                 raise DuplicateMovieError(title, year) from exc
 
+            if (poster_url or "", poster_path or "") != (row["poster_url"] or "", row["poster_path"] or ""):
+                # The back cover and the size belong to the previous picture
+                conn.execute(
+                    "UPDATE movies SET back_url='', back_path='', back_checked_url='', improve_sources='', "
+                    "poster_width=0, poster_height=0 WHERE id=?",
+                    (movie_id,),
+                )
+                self._measure_cover(conn, movie_id, poster_path)
+
             if isinstance(data.get("performers"), list):
                 conn.execute("DELETE FROM movie_performers WHERE movie_id = ?", (movie_id,))
                 for idx, p in enumerate(data["performers"]):
@@ -1193,36 +1228,64 @@ class Database:
             return dict(row) if row else None
 
     # ---------- Performers ----------
-    def list_performers(self, search: str = "") -> list[dict[str, Any]]:
-        q = search.strip().lower()
+    def list_performers(
+        self,
+        search: str = "",
+        gender: str = "",
+        country: str = "",
+        missing: str = "",
+        min_movies: int = 0,
+        sort: str = "name",
+        page: int = 1,
+        per_page: int = 0,
+    ) -> dict[str, Any]:
+        """One page of performers, with the total and the values for the filters. per_page=0 returns everyone."""
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM performers ORDER BY lower(name) ASC").fetchall()
-            out = []
-            for r in rows:
-                if q and q not in r["name"].lower():
-                    continue
-                movies = conn.execute(
-                    """
-                    SELECT m.id FROM movies m
-                    JOIN movie_performers mp ON mp.movie_id = m.id
-                    WHERE mp.performer_id = ?
-                    """,
-                    (r["id"],),
-                ).fetchall()
-                dvd9 = dvd5 = mp4 = 0
-                for mr in movies:
-                    types = {
-                        x["disc_type"]
-                        for x in conn.execute("SELECT disc_type FROM media_files WHERE movie_id = ?", (mr["id"],)).fetchall()
-                    }
-                    if "DVD9" in types:
-                        dvd9 += 1
-                    elif "DVD5" in types:
-                        dvd5 += 1
-                    elif "MP4" in types:
-                        mp4 += 1
-                out.append(self._serialize_performer(r, len(movies), dvd9, dvd5, mp4))
-            return out
+            rows = conn.execute(
+                """
+                SELECT p.*, COUNT(c.movie_id) AS movie_count, COALESCE(SUM(c.tier = 3), 0) AS dvd9,
+                       COALESCE(SUM(c.tier = 2), 0) AS dvd5, COALESCE(SUM(c.tier = 1), 0) AS mp4
+                FROM performers p
+                LEFT JOIN (
+                    SELECT mp.performer_id, mp.movie_id,
+                           MAX(CASE f.disc_type WHEN 'DVD9' THEN 3 WHEN 'DVD5' THEN 2 WHEN 'MP4' THEN 1 ELSE 0 END) AS tier
+                    FROM movie_performers mp
+                    LEFT JOIN media_files f ON f.movie_id = mp.movie_id
+                    GROUP BY mp.performer_id, mp.movie_id
+                ) c ON c.performer_id = p.id
+                GROUP BY p.id
+                """
+            ).fetchall()
+        label = lambda r: GENDERS.get((r["gender"] or "").strip().lower(), r["gender"] or "")
+        countries: dict[str, int] = {}
+        for r in rows:
+            if r["country"]:
+                countries[r["country"]] = countries.get(r["country"], 0) + 1
+        q = search.strip().lower()
+        found = [
+            r
+            for r in rows
+            if (not q or q in f"{r['name']} {r['aliases'] or ''}".lower())
+            and (not gender or label(r) == gender)
+            and (not country or r["country"] == country)
+            and (missing != "PHOTO" or not (r["image_url"] or r["image_path"]))
+            and (missing != "BORN" or not r["born"])
+            and r["movie_count"] >= min_movies
+        ]
+        found.sort(key=lambda r: r["name"].lower())
+        if sort == "movies":
+            found.sort(key=lambda r: -r["movie_count"])
+        elif sort == "youngest":
+            found.sort(key=lambda r: r["born"] or "", reverse=True)
+        elif sort == "added":
+            found.sort(key=lambda r: -r["id"])
+        shown = found[(max(1, page) - 1) * per_page :][:per_page] if per_page else found
+        return {
+            "items": [self._serialize_performer(r, r["movie_count"], r["dvd9"], r["dvd5"], r["mp4"]) for r in shown],
+            "total": len(found),
+            "countries": sorted(countries, key=lambda c: (-countries[c], c)),
+            "genders": sorted({label(r) for r in rows} - {""}),
+        }
 
     def get_performer(self, perf_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -1272,7 +1335,7 @@ class Database:
             "born": r["born"] or "",
             "country": r["country"] or "",
             "height": r["height"] or "",
-            "gender": r["gender"] or "",
+            "gender": GENDERS.get((r["gender"] or "").strip().lower(), r["gender"] or ""),
             "aliases": r["aliases"] or "",
             "bio": r["bio"] or "",
             "image_url": self._asset_url("performers", r["image_path"], r["image_url"]),
@@ -1721,6 +1784,9 @@ class Database:
             saved = {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT * FROM settings").fetchall()}
         return {**DEFAULT_SETTINGS, **saved}
 
+    def apply_proxy(self) -> None:
+        net.configure(self.get_settings()["proxy"])
+
     def set_setting(self, key: str, value: Any) -> None:
         with _lock, self.connect() as conn:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
@@ -1787,7 +1853,10 @@ class Database:
             return [r["id"] for r in rows]
 
     def set_match(self, movie_id: int, **values: Any) -> None:
-        allowed = {"match_status", "match_note", "candidates_json", "cover_candidates_json", "scraped_at", "cover_searched_at"}
+        allowed = {
+            "match_status", "match_note", "candidates_json", "cover_candidates_json", "scraped_at", "cover_searched_at",
+            "back_url", "back_path", "back_checked_url", "improve_sources",
+        }
         columns = [k for k in values if k in allowed]
         with _lock, self.connect() as conn:
             conn.execute(
@@ -1804,16 +1873,109 @@ class Database:
     def list_review(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM movies WHERE match_status = 'review' ORDER BY lower(title)"
+                f"SELECT * FROM movies WHERE {IN_REVIEW} ORDER BY lower(title)"
             ).fetchall()
             out = []
             for r in rows:
                 movie = self._hydrate_movie(conn, r)
                 movie["candidates"] = json.loads(r["candidates_json"] or "[]")
                 movie["cover_candidates"] = json.loads(r["cover_candidates_json"] or "[]")
+                if movie["candidates"] or movie["cover_candidates"]:
+                    movie["reason"] = "choice"
+                else:
+                    movie["reason"] = "not_found" if not movie["scraper_source"] else "no_cover"
                 out.append(movie)
         out.sort(key=lambda m: _natural_key(m["title"]))
         return out
+
+    def _measure_cover(self, conn: sqlite3.Connection, movie_id: int, poster_path: str) -> None:
+        try:
+            info = image_info((self.posters_dir / poster_path).read_bytes()) if poster_path else None
+        except OSError:
+            info = None
+        if info:
+            conn.execute("UPDATE movies SET poster_width=?, poster_height=? WHERE id=?", (info[1], info[2], movie_id))
+
+    def measure_covers(self) -> None:
+        """Read the size of covers saved by earlier versions."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT id, poster_path FROM movies WHERE poster_path != '' AND poster_width = 0").fetchall()
+        for r in rows:
+            with _lock, self.connect() as conn:
+                self._measure_cover(conn, r["id"], r["poster_path"])
+                conn.commit()
+
+    def _cover_columns(self, movie_id: int) -> dict[str, Any]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT poster_url, poster_path, back_path FROM movies WHERE id=?", (movie_id,)).fetchone()
+        return dict(row) if row else {"poster_url": "", "poster_path": "", "back_path": ""}
+
+    def cover_url(self, movie_id: int) -> str:
+        """The address the cover came from."""
+        return self._cover_columns(movie_id)["poster_url"] or ""
+
+    def cover_file(self, movie_id: int) -> bytes | None:
+        name = self._cover_columns(movie_id)["poster_path"]
+        try:
+            return (self.posters_dir / name).read_bytes() if name else None
+        except OSError:
+            return None
+
+    def back_file_name(self, movie_id: int) -> str:
+        return self._cover_columns(movie_id)["back_path"] or ""
+
+    def movies_without_back(self) -> list[dict[str, Any]]:
+        """Movies whose cover comes from a known address, and whose back cover was not looked for yet."""
+        with self.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, title, poster_url FROM movies
+                    WHERE COALESCE(back_path, '') = '' AND poster_url LIKE 'http%' AND back_checked_url != poster_url
+                    ORDER BY id DESC
+                    """
+                ).fetchall()
+            ]
+
+    def movies_to_improve(self, sources: list[str], good_width: int) -> list[dict[str, Any]]:
+        """Movies with a small cover or without a back cover, that were not searched on all these sites yet."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, title, year, organized, poster_url, poster_path, poster_width, back_path, improve_sources FROM movies
+                WHERE poster_path != '' AND match_status != 'review'
+                  AND ((organized = 0 AND poster_width < ?) OR COALESCE(back_path, '') = '')
+                ORDER BY poster_width, id DESC
+                """,
+                (good_width,),
+            ).fetchall()
+        return [dict(r) for r in rows if not set(sources) <= set((r["improve_sources"] or "").split("|"))]
+
+    def unify_series_titles(self) -> int:
+        """Write the volumes of a series in one way: "Title 2" becomes "Title #2" when other volumes have the #."""
+        groups: dict[tuple[str, ...], list[sqlite3.Row]] = {}
+        renamed = 0
+        with _lock, self.connect() as conn:
+            for r in conn.execute("SELECT id, title FROM movies").fetchall():
+                parsed = parse_title(r["title"])
+                if parsed.number is not None and parsed.number < 1000:
+                    groups.setdefault(parsed.words, []).append(r)
+            for rows in groups.values():
+                if not any(re.search(r"#\d+$", r["title"]) for r in rows):
+                    continue
+                for r in rows:
+                    m = re.fullmatch(r"(.*[^\s#\d.:-])\s+(\d{1,3})", r["title"])
+                    if not m:
+                        continue
+                    title = f"{m.group(1)} #{int(m.group(2))}"
+                    try:
+                        conn.execute("UPDATE movies SET title=?, sort_title=? WHERE id=?", (title, title.lower(), r["id"]))
+                        renamed += 1
+                    except sqlite3.IntegrityError:
+                        pass  # both spellings exist for this year
+            conn.commit()
+        return renamed
 
     def remote_covers(self) -> list[dict[str, Any]]:
         """Covers that are only linked, or that are saved in the small size although a larger one may exist."""
@@ -1897,10 +2059,12 @@ class Database:
             return {
                 "movies": count(f"movies WHERE {HAS_FILES}"),
                 "wishlist": count("movies WHERE wanted != ''"),
-                "no_cover": count(f"movies WHERE {HAS_FILES} AND COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = ''"),
+                "no_cover": count(f"movies WHERE {HAS_FILES} AND {NO_POSTER}"),
+                "small_cover": count(f"movies WHERE {HAS_FILES} AND poster_width > 0 AND poster_width < {SMALL_COVER_WIDTH}"),
+                "no_back": count(f"movies WHERE {HAS_FILES} AND NOT ({NO_POSTER}) AND COALESCE(back_path, '') = ''"),
                 "no_metadata": count(f"movies WHERE {HAS_FILES} AND COALESCE(scraper_source, '') = ''"),
-                "review_owned": count(f"movies WHERE {HAS_FILES} AND match_status = 'review'"),
-                "review": count("movies WHERE match_status = 'review'"),
+                "review_owned": count(f"movies WHERE {HAS_FILES} AND {IN_REVIEW}"),
+                "review": count(f"movies WHERE {IN_REVIEW}"),
                 "unused_performers": count("performers WHERE id NOT IN (SELECT performer_id FROM movie_performers)"),
                 "formats": [r[0] for r in conn.execute("SELECT DISTINCT disc_type FROM media_files").fetchall()],
                 "extensions": sorted({r[0].upper() for r in conn.execute("SELECT DISTINCT ext FROM media_files").fetchall()}),

@@ -15,15 +15,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import net
+
 try:
     import yaml  # type: ignore
 except ImportError:
     yaml = None
-
-try:
-    import requests  # type: ignore
-except ImportError:
-    requests = None
 
 try:
     from lxml import html as lxml_html  # type: ignore
@@ -61,9 +58,7 @@ def _load_yaml(path_str: str) -> dict[str, Any]:
 
 
 def _fetch_html(url: str, timeout: int = 18) -> str:
-    if requests is None:
-        raise RuntimeError("requests library is not installed.")
-    resp = requests.get(url, headers=_HEADERS, timeout=timeout, allow_redirects=True)
+    resp = net.get(url, headers=_HEADERS, timeout=timeout, allow_redirects=True)
     if resp.status_code >= 400:
         raise RuntimeError(f"HTTP {resp.status_code} fetching {url}")
     return resp.text

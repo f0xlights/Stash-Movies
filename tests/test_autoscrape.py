@@ -18,7 +18,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import autoscrape, image_search, scrapers, server as server_mod  # noqa: E402
+from app import autoscrape, image_search, logger, net, scrapers, server as server_mod  # noqa: E402
+import requests  # noqa: E402
 from PIL import Image  # noqa: E402
 
 from app.db import Database  # noqa: E402
@@ -97,6 +98,24 @@ class CoverSearchTests(unittest.TestCase):
         self.assertIn("https://vod.jeedoo.com/600/6_1.webp", [i["image_url"] for i in res["items"]])
         self.assertEqual(len(res["items"]), 4)
 
+    def test_proxied_sites_are_read_with_their_back_covers(self) -> None:
+        empire = image_search.parse_empire(
+            '<a href=" /1234567/shift-2-movies.html" class="boxcover"><img src="https://x/movie/1234567" alt="Shift 2 Boxcover"></a>'
+            '<a href="/account/" class="boxcover"><img alt="Banner"></a>'
+        )
+        aebn = image_search.parse_aebn(
+            '<a href="/straight/movies/1/x"><img src="//pic.aebn.net/dis/i/Stream/Movie/BoxCovers/a15_xlf.jpg?s=430h" title="Shift 2"></a>'
+        )
+        self.assertEqual(
+            [(i["title"], i["image_url"], i["back_url"]) for i in empire + aebn],
+            [
+                ("Shift 2", "https://imgs1cdn.adultempire.com/products/67/1234567h.jpg", "https://imgs1cdn.adultempire.com/products/67/1234567bh.jpg"),
+                ("Shift 2", "https://pic.aebn.net/dis/i/Stream/Movie/BoxCovers/a15_xlf.jpg", "https://pic.aebn.net/dis/i/Stream/Movie/BoxCovers/a15_xlb.jpg"),
+            ],
+        )
+        self.assertEqual(image_search.back_cover_url("https://img1.jeedoo.com/600/5.webp"), "https://img1.jeedoo.com/600/5_1.webp")
+        self.assertEqual(image_search.back_cover_url("https://vod.jeedoo.com/600/6_1.webp"), "")
+
     def test_one_source_down_does_not_hide_the_other(self) -> None:
         def _get(url: str, **kwargs: object) -> mock.Mock:
             if "jeedoo" in url:
@@ -126,12 +145,13 @@ class AutoScrapeTests(unittest.TestCase):
             conn.execute("UPDATE scrapers SET enabled = 0 WHERE name != 'IAFD'")
         self.server = server_mod.AppServer(("127.0.0.1", 0), self.db, Path(tmp.name))
         self.scraper = self.server.scraper
-        for pace in (self.scraper._admp_pace, self.scraper._jeedoo_pace, self.scraper._source_pace):
+        for pace in (self.scraper._admp_pace, self.scraper._jeedoo_pace, self.scraper._source_pace, self.scraper._proxied_pace):
             pace.seconds = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.sites: dict[str, list[dict]] = {"iafd": [], "jeedoo.com": [], "AdultDVDMarketplace": []}
+        self.sites: dict[str, list[dict]] = {"iafd": [], "jeedoo.com": [], "AdultDVDMarketplace": [], "Adult Empire": [], "AEBN": []}
+        self.addCleanup(net.configure, {})
         self.images: dict[str, bytes] = {}
         self.queries: list[str] = []
         patches = [
@@ -142,7 +162,7 @@ class AutoScrapeTests(unittest.TestCase):
             mock.patch.object(autoscrape, "search_performers", lambda db, name: []),
             mock.patch.dict(
                 autoscrape.COVER_SOURCES,
-                {n: (lambda q, n=n: self._covers(n)) for n in ("jeedoo.com", "AdultDVDMarketplace")},
+                {n: (lambda q, n=n: self._covers(n)) for n in ("jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN")},
             ),
         ]
         for p in patches:
@@ -169,6 +189,8 @@ class AutoScrapeTests(unittest.TestCase):
         return self.sites[name]
 
     def _image(self, url: str) -> tuple:
+        if url not in self.images:
+            raise requests.HTTPError("404")
         data = self.images[url]
         return data, *image_search.image_info(data)
 
@@ -465,6 +487,126 @@ class AutoScrapeTests(unittest.TestCase):
             self.assertEqual(self._wait(chosen)["status"], "done")
             self.assertEqual(self._wait(automatic)["done"], 5)
         self.assertEqual(order.index(999), 1)
+
+    # ---------- Order, performers, review ----------
+    def test_titles_with_and_without_a_hash_are_in_order(self) -> None:
+        for title in ("Shift #10", "Shift 2", "Shift #1", "Shift: Extra", "Shaft 3"):
+            self._add(title, 2000)
+        titles = lambda: [m["title"] for m in self.db.list_movies()]
+        self.assertEqual(titles(), ["Shaft 3", "Shift #1", "Shift 2", "Shift #10", "Shift: Extra"])
+        self.assertEqual(self.db.unify_series_titles(), 1)
+        self.assertEqual(titles()[2], "Shift #2")
+        self.assertEqual(titles()[0], "Shaft 3")
+
+    def test_unify_keeps_both_when_both_spellings_exist(self) -> None:
+        self._add("Shift 2", 2000), self._add("Shift #2", 2000)
+        self.assertEqual(self.db.unify_series_titles(), 0)
+
+    def test_movies_and_performers_come_in_pages(self) -> None:
+        cast = [{"name": f"Person {n:02}", "gender": "Woman" if n % 2 else "MALE", "country": "Italy" if n < 4 else ""} for n in range(10)]
+        for n in range(1, 6):
+            self.db.update_movie(self._add(f"Shift #{n}", 2000), {"performers": cast[: n * 2]})
+        page = self._request("GET", "/api/movies?per_page=2&page=3")[1]
+        self.assertEqual((page["total"], [m["title"] for m in page["items"]]), (5, ["Shift #5"]))
+        page = self._request("GET", "/api/performers?per_page=3&page=2&sort=movies")[1]
+        self.assertEqual((page["total"], [(p["name"], p["movie_count"], p["dvd5"]) for p in page["items"]]),
+                         (10, [("Person 03", 4, 4), ("Person 04", 3, 3), ("Person 05", 3, 3)]))
+        self.assertEqual((page["genders"], page["countries"]), (["Female", "Male"], ["Italy"]))
+        self.assertEqual(self._request("GET", "/api/performers?gender=Female&country=Italy")[1]["total"], 2)
+        self.assertEqual(self._request("GET", "/api/performers?min_movies=5&search=person")[1]["total"], 2)
+
+    def test_movies_not_found_are_in_review_until_handled(self) -> None:
+        missing, no_cover = self._add("Unknown", 2001), self._add("Shift #2", 2005)
+        self.sites["iafd"] = [{"title": "Shift 2", "year": 2005, "scraper_id": "http://iafd/2"}]
+        self._wait(self.scraper.start())
+        items = self._request("GET", "/api/review")[1]["items"]
+        self.assertEqual({m["id"]: m["reason"] for m in items}, {missing: "not_found", no_cover: "no_cover"})
+        self.assertEqual(self._request("GET", "/api/summary")[1]["review"], 2)
+        self._request("PATCH", f"/api/movies/{missing}", {"scraper_source": "IAFD", "scraper_id": "http://iafd/9", "poster_url": ""})
+        self.assertEqual(self.db.get_movie(missing)["match_status"], "matched")
+        self._request("POST", f"/api/movies/{no_cover}/review", {"action": "dismiss"})
+        self.assertNotIn(no_cover, [m["id"] for m in self.db.list_review()])
+
+    def test_finished_tasks_leave_the_list(self) -> None:
+        done, failed = logger.start_task("Done"), logger.start_task("Failed")
+        logger.finish_task(done), logger.finish_task(failed, "error", "x")
+        shown = lambda: {t["id"] for t in self._request("GET", "/api/tasks")[1]["items"]}
+        self.assertLessEqual({done, failed}, shown())
+        with mock.patch.object(logger, "SHOW_FINISHED_SECONDS", -1):
+            self.assertNotIn(done, shown())
+            self.assertIn(failed, shown())
+            self._request("DELETE", f"/api/tasks/{failed}")
+            self.assertNotIn(failed, shown())
+
+    # ---------- Back covers and better covers ----------
+    A_FRONT = "http://a/images/ivd_large_front_image/{}.jpg"
+    A_BACK = "http://a/images/ivd_large_back_image/{}.jpg"
+
+    def _with_cover(self, title: str, url: str, seed: int, width: int) -> int:
+        mid = self._add(title, 2005)
+        self._drawn_cover(title, url, seed, width)
+        name = image_search.save_cover(self.db.posters_dir, mid, url, self.images[url], ".jpg")
+        self.db.update_movie(mid, {"poster_url": url, "poster_path": name, "scraper_source": "IAFD"})
+        return mid
+
+    def test_back_cover_is_added_to_existing_covers(self) -> None:
+        mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        other = self._with_cover("Shift #3", self.A_FRONT.format(2), 2, 800)
+        self._drawn_cover("", self.A_BACK.format(1), 7, 800)
+        self._drawn_cover("", self.A_BACK.format(2), 2, 800)  # the front once more
+        self._wait(self.scraper.start())
+        self.assertTrue(self.db.get_movie(mid)["back_url"].startswith("/assets/posters/"))
+        self.assertEqual(self.db.get_movie(other)["back_url"], "")
+        self.assertEqual(self.db.movies_without_back(), [])
+
+    def test_same_cover_in_a_larger_size_replaces_a_small_one(self) -> None:
+        mid = self._with_cover("Shift #2", "http://t/small", 1, 300)
+        wrong = self._with_cover("Shift #3", "http://t/other", 5, 300)
+        self.sites["AdultDVDMarketplace"] = [
+            self._drawn_cover("Shift 2", self.A_FRONT.format(8), 9, 800),  # another edition
+            self._drawn_cover("Shift 2", self.A_FRONT.format(9), 1, 800),
+            self._drawn_cover("Shift 3", self.A_FRONT.format(10), 6, 800),
+        ]
+        self._drawn_cover("", self.A_BACK.format(9), 7, 800)
+        self._wait(self.scraper.start())
+        movie = self.db.get_movie(mid)
+        self.assertEqual((movie["poster_width"], self.db.cover_url(mid)), (800, self.A_FRONT.format(9)))
+        self.assertTrue(movie["back_url"])
+        self.assertEqual(self.db.get_movie(wrong)["poster_width"], 300)
+        sources = self.scraper.cover_sources()
+        self.assertEqual(self.db.movies_to_improve(sources, 700), [])
+        self.assertEqual(len(self.db.movies_to_improve([*sources, "AEBN"], 700)), 1)  # a new site is worth a look
+
+    def test_a_new_cover_drops_the_old_back(self) -> None:
+        mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        self._drawn_cover("", self.A_BACK.format(1), 7, 800)
+        self._wait(self.scraper.start())
+        self.db.update_movie(mid, {"poster_url": "http://x/1.jpg", "poster_path": ""})
+        self.assertEqual(self.db.get_movie(mid)["back_url"], "")
+
+    # ---------- Proxy ----------
+    def test_proxy_settings(self) -> None:
+        self.assertNotIn("AEBN", self.scraper.cover_sources())
+        with self.assertRaises(net.ProxyRequired):
+            net.proxies_for("https://straight.aebn.com/x")
+        form = {"enabled": True, "type": "socks5", "host": "10.0.0.1", "port": "1080", "username": "u@x", "password": "p:1"}
+        status, res = self._request("PATCH", "/api/settings", {"proxy": form})
+        self.assertEqual((status, res["proxy"]["has_password"]), (200, True))
+        self.assertNotIn("password", res["proxy"])
+        self.assertEqual(net.proxies_for("https://www.adultempire.com/")["https"], "socks5h://u%40x:p%3A1@10.0.0.1:1080")
+        self.assertIsNone(net.proxies_for("https://www.iafd.com/"))
+        self.assertIsNone(net.proxies_for("https://notaebn.com/"))
+        self.assertIn("AEBN", self.scraper.cover_sources())
+        self._request("PATCH", "/api/settings", {"proxy": {**form, "password": "", "type": "http", "scope": "all"}})
+        self.assertEqual(net.proxies_for("https://www.iafd.com/")["https"], "http://u%40x:p%3A1@10.0.0.1:1080")
+        self.assertEqual(net.script_env()["HTTPS_PROXY"], "http://u%40x:p%3A1@10.0.0.1:1080")
+        self.assertEqual(self._request("PATCH", "/api/settings", {"proxy": {**form, "port": ""}})[0], 400)
+        self._request("PATCH", "/api/settings", {"proxy": {**form, "username": ""}})
+        self.assertEqual(self.db.get_settings()["proxy"]["password"], "")
+
+    def test_remote_images_are_only_for_the_proxied_sites(self) -> None:
+        for url in ("https://example.com/a.jpg", "http://pic.aebn.net/a.jpg", "https://aebn.net.evil.test/a.jpg"):
+            self.assertEqual(self._request("GET", "/api/images/remote?url=" + url)[0], 400)
 
     def test_settings_are_checked_and_saved(self) -> None:
         body = {"auto_scrape": False, "scan_interval_hours": 6, "cover_sources": ["jeedoo.com", "other"]}

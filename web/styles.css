@@ -195,11 +195,14 @@ td.right, th.right { text-align: right; }
 .task-bar .task-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .progress { flex: 0 0 160px; height: 6px; border-radius: 999px; background: var(--secondary); overflow: hidden; }
 .progress > div { height: 100%; background: var(--primary); }
-.cover-row { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; }
-.cover-option { flex: 0 0 120px; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg); cursor: pointer; text-align: left; }
-.cover-option:hover { border-color: var(--primary); }
-.cover-option img { width: 100%; height: 168px; object-fit: contain; display: block; background: #0a0e16; }
-.cover-option span { display: block; padding: 4px 6px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cover-flip { position: relative; display: block; width: 100%; padding: 0; border: none; background: none; cursor: zoom-in; }
+.cover-flip .cover-back { position: absolute; inset: 0; opacity: 0; transition: opacity .2s; }
+.cover-flip .poster-box { aspect-ratio: 5 / 7; }
+@media (hover: hover) { .cover-flip:hover .cover-back { opacity: 1; } }
+.cover-zoom { position: fixed; inset: 0; z-index: 70; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 16px; background: rgba(0,0,0,.88); cursor: zoom-out; }
+.cover-zoom.hidden { display: none; }
+.cover-zoom img { max-width: 100%; height: calc(100vh - 90px); object-fit: contain; }
+.zoom-bar { display: flex; gap: 8px; }
 .advanced summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0; }
 
 /* Responsive */

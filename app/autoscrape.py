@@ -12,12 +12,17 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import requests
+
+from . import net
 from .db import Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
 from .image_search import (
     ADMP,
     COVER_SOURCES,
     JEEDOO,
+    PROXY_ONLY,
     Pacer,
+    back_cover_url,
     fetch_image,
     larger_cover_url,
     picture_hash,
@@ -33,6 +38,8 @@ from .transcode import prune_previews
 RETRY_AFTER = timedelta(days=30)
 GOOD_COVER_WIDTH = 400  # stop looking for a better cover from here on
 MIN_COVER_WIDTH = 150
+SHARP_COVER_WIDTH = 700  # covers below this are compared with the ones on other sites
+BETTER_COVER_RATIO = 1.2  # how much wider a cover must be to replace the same picture
 MAX_FAILURES = 5  # movies in a row that no source answered for
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
 
@@ -49,6 +56,7 @@ def run_scan(db: Database) -> dict[str, Any]:
         try:
             res = scan_library(db)
             prune_previews(db.previews_dir, {r["id"] for r in db.list_media_file_paths()})
+            db.unify_series_titles()
             db.set_setting("last_scan_at", utc_now())
         except Exception as exc:
             finish_task(tid, "error", str(exc))
@@ -72,6 +80,24 @@ def cache_cover(db: Database, movie: dict[str, Any]) -> bool:
     return True
 
 
+def save_back_cover(db: Database, movie_id: int, front_url: str) -> bool:
+    """Save the back that belongs to the movie's front cover, or to the same front on another site."""
+    movie = db.get_movie(movie_id)
+    url = back_cover_url(front_url)
+    if not movie or not url:
+        return False
+    try:
+        data, ext, width, height = fetch_image(url)
+    except requests.HTTPError:
+        return False  # this disc has no scan of the back
+    front = db.cover_file(movie_id)
+    same_shape = abs(width / height - movie["poster_width"] / (movie["poster_height"] or 1)) < 0.15
+    if width < MIN_COVER_WIDTH or not same_shape or (front and same_picture(picture_hash(front), picture_hash(data))):
+        return False  # a photo of the disc, or the front once more
+    db.set_match(movie_id, back_url=url, back_path=save_cover(db.posters_dir, movie_id, url, data, ext))
+    return True
+
+
 class AutoScraper:
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -83,6 +109,7 @@ class AutoScraper:
         self._admp_pace = Pacer(10)  # the site asks crawlers for 10 seconds between requests
         self._jeedoo_pace = Pacer(2)
         self._source_pace = Pacer(1)
+        self._proxied_pace = Pacer(3)
 
     # ---------- Jobs ----------
     def start(self, ids: list[int] | None = None) -> int | None:
@@ -170,6 +197,8 @@ class AutoScraper:
                 return finish_task(tid, "cancelled", summary())
             try:
                 status, cover = self.scrape_movie(movie_id)
+                if not automatic:
+                    self.improve_cover(movie_id)
                 down_in_a_row = 0
                 counts["covers"] += cover
                 if status in counts:
@@ -186,8 +215,9 @@ class AutoScraper:
             update_task(tid, done=i + 1, detail=summary())
         if automatic:
             self._maintain(tid, summary())
-            if self._stop.is_set():
-                return finish_task(tid, "cancelled", summary())
+            extra = self._improve_all(tid, summary()) if self.db.get_settings()["improve_covers"] else ""
+            update_task(tid, done=len(ids), total=len(ids))
+            return finish_task(tid, "cancelled" if self._stop.is_set() else "done", summary() + extra)
         finish_task(tid, "done", summary())
 
     # ---------- One movie ----------
@@ -250,6 +280,8 @@ class AutoScraper:
         cover_added = False
         if not movie["poster_url"]:
             cover_added, covers, complete = self._find_cover(movie, posters)
+            if cover_added:
+                self._add_back(movie_id)
             if covers and not cover_added:
                 status = "review"
             self.db.set_match(
@@ -260,6 +292,14 @@ class AutoScraper:
                 **({"cover_searched_at": now} if cover_added or complete else {}),
             )
         return status, cover_added
+
+    def _add_back(self, movie_id: int) -> None:
+        url = self.db.cover_url(movie_id)
+        try:
+            save_back_cover(self.db, movie_id, url)
+            self.db.set_match(movie_id, back_checked_url=url)
+        except Exception as exc:
+            log("WARN", "cover", f"Could not look for the back cover: {exc}")
 
     def fill(self, movie_id: int, details: dict[str, Any]) -> None:
         """Copy details into the fields of a movie that are still empty."""
@@ -304,7 +344,7 @@ class AutoScraper:
         complete = True
         candidates: list[dict[str, Any]] = []
         best: tuple[int, str, bytes, str] | None = None  # (width, url, data, extension)
-        for source in ("TPDB", JEEDOO, ADMP):
+        for source in ("TPDB", *self.cover_sources()):
             if source not in enabled:
                 continue
             if self._stop.is_set():
@@ -359,7 +399,7 @@ class AutoScraper:
         for c in candidates:
             fingerprint = None
             if not self._stop.is_set():
-                {JEEDOO: self._jeedoo_pace, ADMP: self._admp_pace}.get(c["source"], self._source_pace).wait(self._stop)
+                self._pace(c["source"]).wait(self._stop)
                 try:
                     fingerprint = picture_hash(fetch_image(c["thumbnail_url"])[0])
                 except Exception as exc:
@@ -408,13 +448,121 @@ class AutoScraper:
             )
         return added
 
+    def cover_sources(self) -> list[str]:
+        """The cover sites that are switched on and can be reached."""
+        enabled = self.db.get_settings()["cover_sources"]
+        return [s for s in COVER_SOURCES if s in enabled and (s not in PROXY_ONLY or net.proxy_enabled())]
+
+    def _pace(self, source: str) -> Pacer:
+        if source in PROXY_ONLY:
+            return self._proxied_pace
+        return {JEEDOO: self._jeedoo_pace, ADMP: self._admp_pace}.get(source, self._source_pace)
+
+    # ---------- Better covers and back covers ----------
+    def improve_cover(self, movie_id: int, skip: set[str] | None = None) -> tuple[bool, bool]:
+        """Look for the same front cover in a larger size, and for its back.
+
+        Only the same picture is accepted, so a cover is never replaced by the one of another movie or edition.
+        Returns (larger cover saved, back cover saved). Sites that fail are added to skip.
+        """
+        movie = self.db.get_movie(movie_id)
+        front = self.db.cover_file(movie_id)
+        current = picture_hash(front) if front else None
+        if not movie or current is None:
+            return False, False
+        width = movie["poster_width"]
+        best: tuple[int, str, bytes, str] | None = None
+        backs: list[tuple[int, str]] = []
+        searched = set()
+        for source in self.cover_sources():
+            if self._stop.is_set():
+                return False, False
+            if skip is not None and source in skip:
+                continue
+            try:
+                found = [{**c, "score": self._cover_score(movie, c)} for c in self._search_covers(source, movie)]
+                found = sorted((c for c in found if c["score"] >= 60), key=lambda c: -c["score"])[:3]
+                for c in found:
+                    self._pace(source).wait(self._stop)
+                    if not same_picture(current, picture_hash(fetch_image(c["thumbnail_url"])[0])):
+                        continue
+                    data, ext, new_width, _ = fetch_image(c["image_url"])
+                    if same_picture(current, picture_hash(data)):
+                        backs.append((new_width, c["image_url"]))
+                        if new_width >= max(width * BETTER_COVER_RATIO, best[0] + 1 if best else 0):
+                            best = (new_width, c["image_url"], data, ext)
+                        break
+                searched.add(source)
+            except Exception as exc:
+                log("WARN", "cover", f"{source} failed for '{movie['title']}': {exc}")
+                if skip is not None:
+                    skip.add(source)
+        if self._stop.is_set():
+            return False, False
+        if best and not movie["organized"]:
+            back = {"back_url": movie["back_url"], "back_path": self.db.back_file_name(movie_id)}
+            path = save_cover(self.db.posters_dir, movie_id, best[1], best[2], best[3])
+            self.db.update_movie(movie_id, {"poster_url": best[1], "poster_path": path})
+            self.db.set_match(movie_id, **back)
+            log("INFO", "cover", f"Replaced the {width} px cover of '{movie['title']}' with a {best[0]} px one")
+        else:
+            best = None
+        back_saved = False
+        if not movie["back_url"]:
+            for _, url in sorted(backs, reverse=True):
+                back_saved = back_saved or save_back_cover(self.db, movie_id, url)
+        done = set((movie["improve_sources"] or "").split("|")) | searched
+        self.db.set_match(movie_id, improve_sources="|".join(sorted(done - {""})))
+        return bool(best), back_saved
+
+    def _improve_all(self, tid: int, summary: str) -> str:
+        """Returns the text to add to the summary."""
+        better = backs = 0
+
+        def waiting() -> bool:
+            with self._cond:  # new movies are more important, the next run continues from here
+                return self._stop.is_set() or any(ids is None for _, ids in self._jobs)
+
+        movies = self.db.movies_without_back()
+        for i, movie in enumerate(movies):
+            self._run_requested(tid)
+            if waiting():
+                break
+            update_task(tid, done=i, total=len(movies), detail=f"{summary}. Back covers: {backs} added")
+            source = ADMP if "adultdvdmarketplace" in movie["poster_url"] else ""
+            if back_cover_url(movie["poster_url"]):
+                self._pace(source).wait(self._stop)
+                try:
+                    backs += save_back_cover(self.db, movie["id"], movie["poster_url"])
+                except Exception as exc:
+                    log("WARN", "cover", f"Could not look for the back cover of '{movie['title']}': {exc}")
+                    continue  # tried again on the next run
+            self.db.set_match(movie["id"], back_checked_url=movie["poster_url"])
+
+        failing: dict[str, int] = {}
+        sources = self.cover_sources()
+        movies = self.db.movies_to_improve(sources, SHARP_COVER_WIDTH) if sources else []
+        for i, movie in enumerate(movies):
+            self._run_requested(tid)
+            if waiting() or all(failing.get(s, 0) >= MAX_FAILURES for s in sources):
+                break
+            update_task(tid, done=i, total=len(movies), detail=f"{summary}. Better covers: {better}, back covers: {backs}")
+            off = {s for s in sources if failing.get(s, 0) >= MAX_FAILURES}
+            skip = set(off)
+            res = self.improve_cover(movie["id"], skip)
+            better += res[0]
+            backs += res[1]
+            for s in sources:
+                failing[s] = failing.get(s, 0) + 1 if s in skip else 0
+        return f", {better} better covers, {backs} back covers" if better or backs else ""
+
     def _search_covers(self, source: str, movie: dict[str, Any]) -> list[dict[str, Any]]:
         queries = search_queries(movie["title"])
         if parse_title(movie["title"]).number == 1 and len(queries) > 1:
             queries = [queries[0], queries[-1]]  # the first volume is often listed without its number
         else:
             queries = queries[:1]
-        pace = self._jeedoo_pace if source == JEEDOO else self._admp_pace
+        pace = self._pace(source)
         found: list[dict[str, Any]] = []
         for query in queries:
             pace.wait(self._stop)
@@ -436,6 +584,9 @@ class AutoScraper:
                 saved += cache_cover(self.db, movie)
             except Exception as exc:
                 log("WARN", "cover", f"Could not save the cover of '{movie['title']}': {exc}")
+        renamed = self.db.unify_series_titles()
+        if renamed:
+            log("INFO", "auto-scrape", f"Wrote {renamed} title(s) like the rest of their series, with # before the number")
         photos = self.db.cache_performer_photos()
         tags = self.db.merge_synonym_tags()
         if saved or photos or tags:
@@ -473,6 +624,7 @@ def start_scheduler(db: Database, scraper: AutoScraper) -> threading.Thread:
 
     def _loop() -> None:
         pause = threading.Event()
+        db.measure_covers()
         pause.wait(30)
         if db.get_settings()["auto_scrape"]:
             scraper.start()

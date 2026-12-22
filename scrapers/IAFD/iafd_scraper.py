@@ -85,6 +85,14 @@ def _bio_map(tree: Any) -> dict[str, str]:
     return out
 
 
+def _heading(tree: Any) -> str:
+    found = tree.xpath("//h1")
+    text = _clean(found[0].text_content()) if found else ""
+    if text.lower() == "invalid or outdated page":  # sent as a normal page
+        raise ValueError("This page no longer exists on IAFD")
+    return text
+
+
 def _title_rows(searchtype: str, query: str) -> list[Any]:
     url = f"{BASE}/results.asp?searchtype={searchtype}&searchstring={urllib.parse.quote_plus(query)}"
     r = _SESSION.get(url, timeout=18, allow_redirects=False)
@@ -131,8 +139,7 @@ def search_movies(query: str) -> list[dict[str, Any]]:
 def fetch_movie(url: str, skip_performers: tuple[str, ...] = (), with_cast_details: bool = True) -> dict[str, Any] | None:
     url = _abs_url(url)
     tree = lxml_html.fromstring(_get(url))
-    h1_list = tree.xpath("//h1")
-    raw_h1 = _clean(h1_list[0].text_content()) if h1_list else ""
+    raw_h1 = _heading(tree)
     year = None
     title = raw_h1
     ym = re.match(r"^(.*?)\s*\((\d{4})\)\s*$", raw_h1)
@@ -283,8 +290,7 @@ def search_performers(query: str) -> list[dict[str, Any]]:
 def fetch_performer(url: str, timeout: int = 12) -> dict[str, Any] | None:
     url = _abs_url(url)
     tree = lxml_html.fromstring(_get(url, timeout=timeout))
-    h1_list = tree.xpath("//h1")
-    name = _clean(h1_list[0].text_content()) if h1_list else ""
+    name = _heading(tree)
     bio = _bio_map(tree)
     imgs = [_abs_url(s) for s in tree.xpath('//img[contains(@src,"/graphics/headshots/")]/@src') if "nophoto" not in s.lower()]
     imgs = list(dict.fromkeys(imgs))

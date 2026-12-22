@@ -106,6 +106,13 @@ class TitleSearchTests(unittest.TestCase):
         self.assertEqual(self._titles_found(50, 0), (50, 2))
         self.assertEqual(self._titles_found(50, None), (50, 2))
 
+    def test_outdated_iafd_pages_are_an_error(self) -> None:
+        iafd = self._iafd()
+        with mock.patch.object(iafd, "_get", return_value="<h1>invalid or outdated page</h1>"):
+            for read in (iafd.fetch_movie, iafd.fetch_performer):
+                with self.assertRaisesRegex(ValueError, autoscrape.PAGE_GONE):
+                    read(self.LINK)
+
     def test_script_errors_show_the_reason(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "x.yml").write_text("name: X\nexec: [python3, x.py]\n")
@@ -714,6 +721,24 @@ class AutoScrapeTests(unittest.TestCase):
             self._wait(self.scraper.start())
         found = [self.db.get_performer(i) for i in ids]
         self.assertEqual([(p["born"], bool(p["image_url"])) for p in found], [("1971-01-01", False), ("1972-01-01", True)])
+
+    def test_outdated_pages_change_nothing(self) -> None:
+        mid = self._add("Shift #1", 2000)
+        self.db.update_movie(mid, {"performers": self._cast(("Veronica", "1", "1971-01-01"))})
+        pid = self._ids(mid)[0]
+        self.db.set_setting("performers_to_check", [pid])
+        gone = (None, "ValueError: This page no longer exists on IAFD")
+        with mock.patch.object(autoscrape, "fetch_performer_preview", return_value=gone):
+            self._wait(self.scraper.start())
+        self.assertEqual((self.db.get_performer(pid)["name"], self.db.get_settings()["performers_to_check"]), ("Veronica", []))
+        # Entries that were already overwritten come back
+        self.db.backup()
+        with self.db.connect() as conn:
+            conn.execute("UPDATE performers SET name = 'invalid or outdated page', born = ''")
+            conn.commit()
+        self.db.backup()
+        found = Database(self.db.config_dir).get_performer(pid)
+        self.assertEqual((found["name"], found["born"]), ("Veronica", "1971-01-01"))
 
     def test_common_names_take_no_details_from_a_namesake(self) -> None:
         mid = self._add("Shift #1", 2000)

@@ -236,6 +236,7 @@ class Database:
         self.scrapers_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir = config_dir / "backups"
         self._init_schema()
+        self._restore_overwritten_performers()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30, check_same_thread=False)
@@ -272,6 +273,30 @@ class Database:
                 raise
             finally:
                 conn.close()
+
+    def _restore_overwritten_performers(self) -> None:
+        """One version saved IAFD's page for outdated links as a performer. Bring those back from the backups."""
+        wrong = "invalid or outdated page"
+        with self.connect() as conn:
+            lost = {r["id"] for r in conn.execute("SELECT id FROM performers WHERE lower(name) = ?", (wrong,))}
+        for backup in self.list_backups() if lost else []:
+            old = sqlite3.connect(str(self.backups_dir / backup["name"]))
+            old.row_factory = sqlite3.Row
+            try:
+                marks = ", ".join("?" * len(lost))
+                rows = old.execute(f"SELECT * FROM performers WHERE id IN ({marks}) AND lower(name) != ?", (*lost, wrong)).fetchall()
+            except sqlite3.DatabaseError:
+                continue  # a damaged backup
+            finally:
+                old.close()
+            with _lock, self.connect() as conn:
+                for r in rows:
+                    columns = [c for c in r.keys() if c != "id"]
+                    conn.execute(f"UPDATE performers SET {', '.join(f'{c}=?' for c in columns)} WHERE id=?", [*(r[c] for c in columns), r["id"]])
+                    lost.discard(r["id"])
+                conn.commit()
+            if not lost:
+                break
 
     def _init_schema(self) -> None:
         self._allow_equal_performer_names()
@@ -1923,6 +1948,7 @@ class Database:
         finally:
             src.close()
         self._init_schema()
+        self._restore_overwritten_performers()
         return previous
 
     # ---------- Automatic scraping ----------

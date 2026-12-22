@@ -39,6 +39,7 @@ from .transcode import prune_previews
 RETRY_AFTER = timedelta(days=30)
 MIN_COVER_WIDTH = 150
 MAX_FAILURES = 5  # movies in a row that no source answered for
+PAGE_GONE = "no longer exists"  # from the IAFD script
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
 
 _scan_lock = threading.Lock()
@@ -677,7 +678,12 @@ class AutoScraper:
             return False
         if len(perf["pages"]) == 1:
             [(key, url)] = perf["pages"].items()
-            details = self._iafd_details(url, perf["name"])
+            try:
+                details = self._iafd_details(url, perf["name"])
+            except RuntimeError as exc:
+                if PAGE_GONE in str(exc):
+                    return False
+                raise
             born, known = perf["born"][:4], str(details.get("born") or "")[:4]
             if born == known and (born or not perf["image_url"] or "iafd.com" in perf["image_url"]):
                 return False
@@ -710,8 +716,8 @@ class AutoScraper:
         try:
             return search_movies(self.db, link)[0].get("performers") or []
         except Exception as exc:
-            if "404" in str(exc):
-                return []  # the page is gone
+            if "404" in str(exc) or PAGE_GONE in str(exc):
+                return []
             raise
 
     def _complete_performer(self, perf: dict[str, Any]) -> None:

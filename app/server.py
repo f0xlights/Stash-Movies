@@ -729,9 +729,16 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             mid = int(m.group(1))
             img_url = str(body.get("url") or "").strip()
+            back = body.get("side") == "back"
+            if back and not img_url:
+                self.server.db.set_back_cover(mid, "", "")
+                return self._send_json(self.server.db.get_movie(mid))
             if not img_url.startswith(("http://", "https://")):
                 return self._send_json({"error": "Valid image URL required"}, 400)
             try:
+                if back:
+                    self.server.db.set_back_cover(mid, img_url, download_cover_image(self.server.db.posters_dir, mid, img_url))
+                    return self._send_json(self.server.db.get_movie(mid))
                 fname = download_cover_image(self.server.db.posters_dir, mid, img_url)
                 self.server.db.update_movie(mid, {"poster_path": fname, "poster_url": img_url})
                 self._add_back(mid, img_url)

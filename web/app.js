@@ -549,7 +549,8 @@ function renderMovieDetailView() {
                       <button type="button" id="moviePageBtn" class="btn btn-secondary">Get Data</button>
                     </div>
                   </div>
-                  <label class="field"><span>Poster / Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
+                  <label class="field"><span>Front Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
+                  <label class="field"><span>Back Cover URL</span><input name="back_url" class="input mono" placeholder="https://..." value="${esc(m.back_url)}" /></label>
                   <label class="field"><span>Description</span><textarea name="summary" rows="3" class="textarea">${esc(m.summary)}</textarea></label>
                   <div class="row gap-sm">
                     <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -599,7 +600,13 @@ function renderMovieDetailView() {
                 </div>
               </div>
               <form id="quickCoverForm" class="stack gap-xs divider-top pt-md">
-                <span class="kv-label small">Set Cover by URL</span>
+                <div class="row justify-between">
+                  <span class="kv-label small">Set Cover by URL</span>
+                  <div class="row gap-sm small">
+                    <label class="row gap-xs" style="cursor:pointer"><input type="radio" name="side" value="front" checked /> Front</label>
+                    <label class="row gap-xs" style="cursor:pointer"><input type="radio" name="side" value="back" /> Back</label>
+                  </div>
+                </div>
                 <div class="row gap-xs">
                   <input id="quickCoverUrl" class="input flex-1 mono" style="font-size:11.5px" placeholder="https://.../cover.jpg" value="${esc(m.poster_url && m.poster_url.startsWith('http') ? m.poster_url : '')}" />
                   <button type="submit" class="btn btn-secondary" style="padding:6px 10px">Save</button>
@@ -1581,6 +1588,7 @@ function bindEvents() {
   if (editMovieForm) editMovieForm.onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(editMovieForm);
+    const oldBack = state.selectedMovie.back_url || "";
     try {
       state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
         method: "PATCH",
@@ -1595,6 +1603,8 @@ function bindEvents() {
           tags: String(fd.get("tags") || "").split(",").map((t) => t.trim()).filter(Boolean),
         }),
       });
+      const back = String(fd.get("back_url") || "").trim();
+      if (back !== oldBack) state.selectedMovie = await setBackCover(state.selectedMovie.id, back);
       toast("Movie saved");
       render();
     } catch (err) { toast(err.message); }
@@ -1605,6 +1615,14 @@ function bindEvents() {
     e.preventDefault();
     const url = document.getElementById("quickCoverUrl").value.trim();
     if (!url) return;
+    if (quickCoverForm.side.value === "back") {
+      try {
+        state.selectedMovie = await setBackCover(state.selectedMovie.id, url);
+        toast(state.selectedMovie.poster_url ? "Back cover saved" : "Back cover saved. It is shown once there is a front cover");
+        render();
+      } catch (err) { toast(err.message); }
+      return;
+    }
     try {
       state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/cover-from-url`, {
         method: "POST",
@@ -2057,6 +2075,8 @@ document.getElementById("confirmClearDbBtn").onclick = async () => {
 };
 
 // ---------- Stash-Style Scrape With Preview Modal ----------
+const setBackCover = (id, url) => api(`/api/movies/${id}/cover-from-url`, { method: "POST", body: JSON.stringify({ url, side: "back" }) });
+
 const isLink = (text) => /^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}\/\S+$/i.test(text.trim());
 
 async function openScrapeModal(kind, entity, link = "") {

@@ -88,7 +88,7 @@ def save_back_cover(db: Database, movie_id: int, front_url: str) -> bool:
     """Save the back that belongs to the movie's front cover, or to the same front on another site."""
     movie = db.get_movie(movie_id)
     url = back_cover_url(front_url)
-    if not movie or not url:
+    if not movie or not url or db.has_manual_back(movie_id):
         return False
     try:
         data, ext, width, height = fetch_image(url)
@@ -487,7 +487,7 @@ class AutoScraper:
             return False, False
         order = self.cover_order()
         url, old_back = self.db.cover_url(movie_id), self.db.back_file_name(movie_id)
-        wanted = self._sites_to_search({**movie, "poster_url": url, "back_path": old_back}, order)
+        wanted = self._sites_to_search({**movie, "poster_url": url, "back_path": old_back or self.db.has_manual_back(movie_id)}, order)
         sources = [s for s in wanted if (sources is None or s in sources) and s not in (skip or ())]
         if not sources:
             return False, False

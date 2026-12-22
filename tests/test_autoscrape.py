@@ -890,6 +890,27 @@ class AutoScrapeTests(unittest.TestCase):
         self.db.update_movie(mid, {"poster_url": "http://x/1.jpg", "poster_path": ""})
         self.assertEqual(self.db.get_movie(mid)["back_url"], "")
 
+    def test_a_back_cover_set_by_hand_is_kept(self) -> None:
+        self._proxy_on()
+        mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        self._drawn_cover("", self.A_BACK.format(1), 7, 800)
+        self._drawn_cover("", "http://t/back", 9, 800)
+        self.sites["AEBN"] = [self._drawn_cover("Shift 2", self.AEBN.format(2), 1, 380)]
+        self._drawn_cover("", self.AEBN.format(2).replace("_xlf", "_xlb"), 7, 380)
+        send = lambda **body: self._request("POST", f"/api/movies/{mid}/cover-from-url", body)
+        with mock.patch.object(image_search, "fetch_image", self._image):
+            self.assertEqual(send(url="nonsense", side="back")[0], 400)
+            self.assertEqual(send(url="http://t/back", side="back")[0], 200)
+            self.assertEqual((self.db.cover_url(mid), self._back_url(mid)), (self.A_FRONT.format(1), "http://t/back"))
+            back = self.db.get_movie(mid)["back_url"]
+            self._wait(self.scraper.start())
+            self.assertEqual((self.db.cover_url(mid), self.db.get_movie(mid)["back_url"]), (self.AEBN.format(2), back))
+            send(url=self.A_FRONT.format(1))  # another front, by hand
+            self.assertEqual(self.db.get_movie(mid)["back_url"], back)
+            send(url="", side="back")
+            self._wait(self.scraper.start())
+        self.assertEqual(self.db.get_movie(mid)["back_url"], "")
+
     # ---------- Proxy ----------
     def test_proxy_settings(self) -> None:
         self.assertNotIn("AEBN", self.scraper.cover_order())

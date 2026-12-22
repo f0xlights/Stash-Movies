@@ -45,6 +45,7 @@ DEFAULT_SETTINGS = {
     "improve_covers": True,
     "proxy": net.DEFAULT_PROXY,
 }
+MANUAL_BACK = "manual"  # in back_checked_url: the user chose the back cover, or removed it
 SMALL_COVER_WIDTH = 300  # narrower covers look blurred on the movie page
 GENDERS = {"woman": "Female", "female": "Female", "f": "Female", "man": "Male", "male": "Male", "m": "Male",
            "transgender_female": "Trans", "transgender_male": "Trans", "trans": "Trans", "transsexual": "Trans"}
@@ -1211,10 +1212,10 @@ class Database:
 
             if (poster_url or "", poster_path or "") != (row["poster_url"] or "", row["poster_path"] or ""):
                 # The back cover and the size belong to the previous picture
+                conn.execute("UPDATE movies SET improve_sources='', poster_width=0, poster_height=0 WHERE id=?", (movie_id,))
                 conn.execute(
-                    "UPDATE movies SET back_url='', back_path='', back_checked_url='', improve_sources='', "
-                    "poster_width=0, poster_height=0 WHERE id=?",
-                    (movie_id,),
+                    "UPDATE movies SET back_url='', back_path='', back_checked_url='' WHERE id=? AND back_checked_url != ?",
+                    (movie_id, MANUAL_BACK),
                 )
                 self._measure_cover(conn, movie_id, poster_path)
 
@@ -2037,6 +2038,15 @@ class Database:
         except OSError:
             return None
 
+    def set_back_cover(self, movie_id: int, url: str, path: str) -> None:
+        """Save the back cover the user chose, or none. Automatic runs leave it alone."""
+        self.set_match(movie_id, back_url=url, back_path=path, back_checked_url=MANUAL_BACK)
+
+    def has_manual_back(self, movie_id: int) -> bool:
+        with self.connect() as conn:
+            row = conn.execute("SELECT back_checked_url FROM movies WHERE id = ?", (movie_id,)).fetchone()
+        return bool(row) and row[0] == MANUAL_BACK
+
     def back_file_name(self, movie_id: int) -> str:
         return self._cover_columns(movie_id)["back_path"] or ""
 
@@ -2048,7 +2058,7 @@ class Database:
                 for r in conn.execute(
                     """
                     SELECT id, title, poster_url FROM movies
-                    WHERE COALESCE(back_path, '') = '' AND poster_url LIKE 'http%' AND back_checked_url != poster_url
+                    WHERE COALESCE(back_path, '') = '' AND poster_url LIKE 'http%' AND back_checked_url NOT IN (poster_url, 'manual')
                     ORDER BY id DESC
                     """
                 ).fetchall()
@@ -2059,7 +2069,8 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, title, organized, poster_url, poster_width, COALESCE(back_path, '') AS back_path, improve_sources
+                SELECT id, title, organized, poster_url, poster_width, improve_sources,
+                    CASE WHEN back_checked_url = 'manual' THEN 'manual' ELSE COALESCE(back_path, '') END AS back_path
                 FROM movies WHERE poster_path != '' AND match_status != 'review' ORDER BY id DESC
                 """
             ).fetchall()

@@ -1,6 +1,6 @@
 # StashMovies Lite
 
-A lightweight, **Stash-inspired full-movie organizer** built for large libraries of `.mp4` files and full DVD disc images (`.iso`, `.img`, `.bin`, `.mds`) — with **zero bloat** (no sprite generation, no animated previews, no VTT thumbnails).
+A lightweight, **Stash-inspired full-movie organizer** built for large libraries of `.mp4` files and full DVD disc images (`.iso`, `.img`, `.bin`, `.mds`). Preview images are small, created only for the discs you open, and can be turned off.
 
 [![Build and Publish Docker Image](https://github.com/f0xlights/Stash-Movies/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/f0xlights/Stash-Movies/actions/workflows/docker-publish.yml)
 
@@ -13,7 +13,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 3. **Automatic `DVD9` / `DVD5` detection** — Reads ISO-9660/UDF headers and payload size (`> 4.70 GB → DVD9`, otherwise `DVD5`) and automatically pairs multi-file disc images (`.mds+.mdf`, `.bin+.cue`).
 4. **Hybrid playback directly from the browser**:
    - **MP4 files**: instant native HTML5 playback with HTTP `Range` seeking.
-   - **DVD images (`.iso`, `.img`, `.bin`, `.mds`)**: choose between **Play Main Feature in Browser** (on-the-fly FFmpeg stream, no temp sprites) or **Open Full Disc (VLC / M3U)** (downloads a `.m3u` playlist to launch the full disc with menus in VLC/Kodi/MPV).
+   - **DVD images (`.iso`, `.img`, `.bin`, `.mds`)**: choose between **Play Main Feature in Browser** (live FFmpeg conversion on the CPU or Intel iGPU, exact seeking, seek-bar thumbnails) or **Open Full Disc (VLC / M3U)** (downloads a `.m3u` playlist to launch the full disc with menus in VLC/Kodi/MPV).
 5. **Flexible Scraping (Built-in & External)** — Configure **TMDB** and **OMDb** API keys **inside the app UI** (no keys in the Unraid template), or drop Stash-compatible **YAML scrapers** into `/config/scrapers`, connect **Stash-Box GraphQL**, **External CLI scripts**, or **HTTP JSON APIs**. Every scraper includes a **Test** button.
 
 ---
@@ -76,6 +76,18 @@ services:
 
 ---
 
+### Intel iGPU (optional)
+
+DVDs are converted to H.264 while they play. To do that on an Intel iGPU instead of the CPU:
+
+1. On Unraid, open **Docker** → **StashMovies-Lite** → **Edit** → **Add another Path, Port, Variable, Label or Device**.
+2. Choose **Device**, enter `/dev/dri` as the value, and click **Apply**.
+3. Play a DVD. The player shows `iGPU` or `CPU` next to the time, and **Tasks & Logs** gives the reason when the iGPU cannot be used.
+
+Add the device only if `/dev/dri` exists on the server, otherwise the container does not start. With Docker Compose, uncomment the `devices` lines.
+
+---
+
 ## First-Run Setup
 
 1. Open `http://<UNRAID_IP>:9998`.
@@ -108,6 +120,8 @@ Then register them in **Scraper & Scan → Add External Scraper** with type `YAM
 | `/config` | `/config` | SQLite database (`stash_movies.db`), cached posters/portraits, and `scrapers/` folder |
 | `/media` | `/media` | Root media path mounted read-only (only selected subfolders are scanned) |
 | `PORT` | `9998` | Web UI & API port |
+| `HWACCEL` | `auto` | `auto` uses the iGPU when `/dev/dri` is available and working; `off` always uses the CPU |
+| `PREVIEWS` | `auto` | `auto` creates a still frame and seek-bar thumbnails on first use in `/config/previews`; `off` disables them |
 
 ---
 

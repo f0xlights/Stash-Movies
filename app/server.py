@@ -7,7 +7,6 @@ import mimetypes
 import os
 import re
 import shutil
-import subprocess
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database, DuplicateMovieError
+from .disc import open_disc
+from .dvd import DvdImage
 from .image_search import download_cover_image, search_ddg_images
 from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
 from .repo_scrapers import (
@@ -33,7 +34,17 @@ from .scrapers import (
     search_performers,
     test_scraper,
 )
+from .transcode import (
+    SPRITE_COLS,
+    SPRITE_ROWS,
+    gpu_args,
+    preview_file,
+    previews_enabled,
+    prune_previews,
+    stream_mp4,
+)
 
+DEFAULT_DVD_SECONDS = 5400.0
 STATIC_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
@@ -135,155 +146,77 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(buf)
 
-    def _find_main_vobs_in_iso(self, iso_path: Path) -> tuple[list[str], int]:
-        """Inspect a DVD ISO/IMG with 7z and return (ordered VTS_XX_1..N.VOB entries, total bytes)."""
-        seven_z = shutil.which("7z")
-        if not seven_z:
-            return [], 0
-        proc = subprocess.run([seven_z, "l", "-slt", str(iso_path)], text=True, capture_output=True, timeout=20)
-        if proc.returncode != 0:
-            log("ERROR", "dvd-stream", f"7z could not list {iso_path.name}: {proc.stderr.strip()[:240]}")
-            return [], 0
-        groups: dict[str, list[tuple[str, int]]] = {}
-        cur_path = ""
-        cur_size = 0
-        for line in proc.stdout.splitlines():
-            if line.startswith("Path = "):
-                cur_path = line[7:].strip()
-            elif line.startswith("Size = "):
-                try:
-                    cur_size = int(line[7:].strip())
-                except ValueError:
-                    cur_size = 0
-                m = re.search(r"(VIDEO_TS/VTS_(\d{2})_([1-9])\.VOB)$", cur_path.replace("\\", "/"), re.IGNORECASE)
-                if m:
-                    groups.setdefault(m.group(2), []).append((cur_path, cur_size))
-        if not groups:
-            return [], 0
-        best_ts = max(groups.keys(), key=lambda ts: sum(sz for _, sz in groups[ts]))
-        ordered = sorted(groups[best_ts], key=lambda x: x[0])
-        total_bytes = sum(sz for _, sz in ordered)
-        return [p for p, _ in ordered], total_bytes
+    # ---------- DVD playback ----------
+    def _movie_file(self, file_id: int) -> tuple[dict[str, Any], Path] | None:
+        mf = self.server.db.get_media_file(file_id)
+        if mf and Path(mf["path"]).is_file():
+            return mf, Path(mf["path"])
+        self._send_json({"error": "File not found"}, 404)
+        return None
 
-    def _stream_dvd_ffmpeg(self, file_path: Path, start_sec: float = 0.0, duration_sec: float = 0.0) -> None:
-        ffmpeg = shutil.which("ffmpeg")
-        if not ffmpeg:
-            msg = "FFmpeg is not installed. Use the Docker image or Open Full Disc (M3U/VLC)."
-            log("ERROR", "dvd-stream", msg)
-            self._send_json({"error": msg}, 501)
-            return
+    def _dvd_duration(self, mf: dict[str, Any], image: DvdImage | None) -> tuple[float, bool]:
+        """Return (seconds, exact). Discs with unreadable navigation use the scraped runtime."""
+        if image and image.duration > 0:
+            return image.duration, True
+        movie = self.server.db.get_movie(mf["movie_id"])
+        return float((movie or {}).get("runtime") or 0) * 60 or DEFAULT_DVD_SECONDS, False
 
-        ext = file_path.suffix.lower()
-        seven_z = shutil.which("7z")
-        vobs: list[str] = []
-        total_vob_bytes = 0
-        if ext in (".iso", ".img") and seven_z:
-            vobs, total_vob_bytes = self._find_main_vobs_in_iso(file_path)
-            if not vobs:
-                msg = f"No playable VIDEO_TS/VTS_XX_1.VOB found inside {file_path.name}. Try Open Full Disc (VLC / M3U)."
-                log("ERROR", "dvd-stream", msg)
-                self._send_json({"error": msg}, 422)
-                return
-        elif ext in (".iso", ".img", ".bin"):
-            msg = f"In-browser DVD streaming requires 7z (p7zip-full) for {ext} images. Use Open Full Disc (VLC / M3U)."
-            log("ERROR", "dvd-stream", msg)
-            self._send_json({"error": msg}, 501)
-            return
+    def _playback_info(self, mf: dict[str, Any], fp: Path) -> dict[str, Any]:
+        if mf["disc_type"] == "MP4":
+            return {"ok": True, "previews": previews_enabled()}
+        disc = open_disc(fp)
+        duration, exact = self._dvd_duration(mf, disc.image)
+        return {
+            "ok": not disc.error,
+            "error": disc.error,
+            "duration": duration,
+            "exact": exact,
+            "encoder": "iGPU" if gpu_args() else "CPU",
+            "previews": previews_enabled() and disc.image is not None and not disc.error,
+            "sprite": {"cols": SPRITE_COLS, "rows": SPRITE_ROWS},
+        }
 
-        # Fast byte-offset seeking aligned to 2048-byte MPEG-2 DVD packs
-        skip_bytes = 0
-        if start_sec > 0 and total_vob_bytes > 0:
-            est_duration = duration_sec if duration_sec > 0 else 5400.0
-            ratio = max(0.0, min(0.98, start_sec / est_duration))
-            skip_bytes = (int(total_vob_bytes * ratio) // 2048) * 2048
+    def _send_preview(self, mf: dict[str, Any], fp: Path, kind: str) -> None:
+        image = None
+        duration = 0.0
+        available = previews_enabled()
+        if mf["disc_type"] == "MP4":
+            available = available and kind == "poster"
+        elif available:
+            disc = open_disc(fp)
+            image = disc.image
+            available = image is not None and not disc.error
+            duration, _ = self._dvd_duration(mf, image)
+        preview = preview_file(self.server.db.previews_dir, mf["id"], kind, fp, image, duration) if available else None
+        if not preview:
+            return self._send_json({"error": "No preview available"}, 404)
+        self._serve_file(preview, content_type="image/jpeg")
 
-        log("INFO", "dvd-stream", f"Streaming {file_path.name} ({', '.join(vobs)}) start={int(start_sec)}s skip={skip_bytes // (1024*1024)}MB")
-        extractor = subprocess.Popen([seven_z, "e", "-so", str(file_path), *vobs], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        cmd = [
-            ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "+genpts",
-            "-i",
-            "pipe:0",
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "160k",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ]
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "video/mp4")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-
-        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-        def _feeder() -> None:
-            try:
-                assert extractor.stdout is not None and proc.stdin is not None
-                rem = skip_bytes
-                while rem > 0:
-                    skipped = extractor.stdout.read(min(1024 * 1024, rem))
-                    if not skipped:
-                        break
-                    rem -= len(skipped)
-                while True:
-                    buf = extractor.stdout.read(65536)
-                    if not buf:
-                        break
-                    proc.stdin.write(buf)
-            except (BrokenPipeError, OSError, ValueError):
-                pass
-            finally:
-                try:
-                    if proc.stdin:
-                        proc.stdin.close()
-                except OSError:
-                    pass
-
-        import threading as _t
-        feeder = _t.Thread(target=_feeder, daemon=True)
-        feeder.start()
+    def _stream_dvd(self, mf: dict[str, Any], fp: Path, start_sec: float) -> None:
+        disc = open_disc(fp)
+        error = disc.error if shutil.which("ffmpeg") else "FFmpeg is not installed. Use the Docker image or Open Full Disc (M3U/VLC)."
+        if error:
+            log("ERROR", "dvd-stream", f"{fp.name}: {error}")
+            return self._send_json({"error": error}, 422)
+        duration, _ = self._dvd_duration(mf, disc.image)
+        log("INFO", "dvd-stream", f"Streaming {fp.name} from {int(start_sec)}s of {int(duration)}s")
+        started = False
+        chunks = stream_mp4(fp.name, lambda: disc.read_from(start_sec, duration), self.connection)
         try:
-            assert proc.stdout is not None
-            while True:
-                chunk = proc.stdout.read(65536)
-                if not chunk:
-                    break
+            for chunk in chunks:
+                if not started:
+                    started = True
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
                 self.wfile.write(chunk)
+            if not started:
+                self._send_json({"error": "FFmpeg could not read any video from this disc. See Tasks & Logs."}, 500)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            pass  # the player was closed or moved to another position
         finally:
-            for p in (proc, extractor):
-                try:
-                    p.terminate()
-                except OSError:
-                    pass
-                try:
-                    p.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-            if proc.returncode not in (0, -15, None) and proc.stderr:
-                err_txt = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                if err_txt:
-                    log("ERROR", "dvd-stream", f"{file_path.name}: {err_txt[:300]}")
+            chunks.close()
 
     # ---------- HTTP Verbs ----------
     def do_GET(self) -> None:  # noqa: N802
@@ -396,15 +329,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self._serve_file(fp, content_type="video/mp4")
             if q("mode") == "raw":
                 return self._serve_file(fp, content_type="application/octet-stream")
+            if not fp.is_file():
+                return self._send_json({"error": "File not found"}, 404)
             try:
-                start_sec = float(q("start", "0") or 0)
+                start_sec = max(0.0, float(q("start", "0") or 0))
             except ValueError:
                 start_sec = 0.0
-            try:
-                duration_sec = float(q("duration", "0") or 0)
-            except ValueError:
-                duration_sec = 0.0
-            return self._stream_dvd_ffmpeg(fp, start_sec=start_sec, duration_sec=duration_sec)
+            return self._stream_dvd(mf, fp, start_sec)
+
+        m = re.fullmatch(r"/api/files/(\d+)/(playback|poster\.jpg|sprite\.jpg)", path)
+        if m:
+            found = self._movie_file(int(m.group(1)))
+            if not found:
+                return None
+            if m.group(2) == "playback":
+                return self._send_json(self._playback_info(*found))
+            return self._send_preview(*found, kind=m.group(2).removesuffix(".jpg"))
 
         m = re.fullmatch(r"/api/files/(\d+)/playlist\.m3u", path)
         if m:
@@ -453,6 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             tid = start_task("Scan Library", "Scanning selected /media subfolders")
             try:
                 res = scan_library(self.server.db)
+                prune_previews(self.server.db.previews_dir, {r["id"] for r in self.server.db.list_media_file_paths()})
                 finish_task(tid, "done", f"{res['folders_scanned']} folder(s), +{res['files_added']} added, {res['files_updated']} updated, {res['files_removed']} removed" + "".join(f"; {e}" for e in res["errors"]))
                 return self._send_json(res)
             except Exception as exc:

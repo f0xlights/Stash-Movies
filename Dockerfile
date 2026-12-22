@@ -10,9 +10,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     CONFIG_DIR=/config \
     MEDIA_DIR=/media
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      ffmpeg \
-      p7zip-full \
+# Intel iGPU drivers exist only for amd64: the first is for Broadwell and newer, i965 for older chips
+RUN sed -i 's/^Components: main$/Components: main non-free/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && intel="" \
+    && if [ "$(dpkg --print-architecture)" = "amd64" ]; then intel="intel-media-va-driver-non-free i965-va-driver"; fi \
+    && apt-get install -y --no-install-recommends ffmpeg p7zip-full $intel \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

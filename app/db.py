@@ -170,6 +170,7 @@ class Database:
         self.db_path = get_db_path(config_dir)
         self.posters_dir = config_dir / "posters"
         self.performers_dir = config_dir / "performers"
+        self.previews_dir = config_dir / "previews"
         self.scrapers_dir = config_dir / "scrapers"
         self.posters_dir.mkdir(parents=True, exist_ok=True)
         self.performers_dir.mkdir(parents=True, exist_ok=True)
@@ -1596,7 +1597,7 @@ class Database:
     def clear_database(self, include_config: bool = False) -> dict[str, int]:
         """Delete all library rows and cached poster/performer files."""
         removed_files = 0
-        for folder in (self.posters_dir, self.performers_dir):
+        for folder in (self.posters_dir, self.performers_dir, self.previews_dir):
             if folder.exists():
                 for item in folder.iterdir():
                     if item.is_file():

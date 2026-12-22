@@ -13,3 +13,6 @@ services:
     volumes:
       - ./config:/config
       - /mnt/user/media:/media:ro
+    # Intel iGPU encoding for DVD playback. Remove the # only if /dev/dri exists on the host.
+    # devices:
+    #   - /dev/dri:/dev/dri

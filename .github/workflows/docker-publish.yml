@@ -12,7 +12,22 @@ permissions:
   packages: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t stash-movies:test .
+
+      - name: Run tests with the image's own FFmpeg
+        run: |
+          docker run --rm -v "$PWD/tests:/app/tests:ro" stash-movies:test python -m unittest discover -s tests
+          docker run --rm stash-movies:test sh -c 'ls /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so && ffmpeg -hide_banner -encoders | grep h264_vaapi'
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

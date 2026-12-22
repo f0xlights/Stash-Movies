@@ -88,12 +88,30 @@ class TitleSearchTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
-    def test_all_titles_are_read_from_iafd(self) -> None:
+    def _titles_found(self, comprehensive: int, title: int | None) -> tuple[int, int]:
+        """Returns (movies found, requests). None is the redirect to a broken address."""
+        def _get(url: str, **kwargs: object) -> mock.Mock:
+            self.assertFalse(kwargs["allow_redirects"])
+            count = comprehensive if "searchtype=comprehensive" in url else title
+            rows = "".join(f'<tr><td><a href="/title.rme/id={i}">Shift {i}</a></td><td>2002</td><td>One</td><td></td></tr>' for i in range(count or 0))
+            return mock.Mock(is_redirect=count is None, text=f'<table id="titleresult"><tbody>{rows}</tbody></table>')
+
         iafd = self._iafd()
-        rows = "".join(f'<tr><td><a href="/title.rme/id={i}">A Shift {i}</a></td><td>2002</td><td>One</td><td></td></tr>' for i in range(150))
-        with mock.patch.object(iafd, "_get", return_value=f'<table id="titleresult"><tbody>{rows}</tbody></table>') as get:
-            self.assertEqual(len(iafd.search_movies("Shift 2")), 150)
-        self.assertIn("searchtype=title", get.call_args[0][0])
+        with mock.patch.object(iafd._SESSION, "get", side_effect=_get) as get:
+            return len(iafd.search_movies("Shift 2")), get.call_count
+
+    def test_all_titles_are_read_from_iafd(self) -> None:
+        self.assertEqual(self._titles_found(1, None), (1, 1))
+        self.assertEqual(self._titles_found(50, 150), (150, 2))
+        self.assertEqual(self._titles_found(50, 0), (50, 2))
+        self.assertEqual(self._titles_found(50, None), (50, 2))
+
+    def test_script_errors_show_the_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "x.yml").write_text("name: X\nexec: [python3, x.py]\n")
+            Path(folder, "x.py").write_text("raise ValueError('the reason')")
+            with self.assertRaisesRegex(RuntimeError, "^ValueError: the reason$"):
+                scrapers._yaml_exec_only(f"{folder}/x.yml", "search", "q")
 
     def test_a_link_gives_the_movie_without_reading_the_cast_pages(self) -> None:
         iafd = self._iafd()
@@ -125,7 +143,7 @@ class TitleSearchTests(unittest.TestCase):
         folder = self.db.posters_dir.parent
         self.assertEqual(Database(folder).movies_to_scrape("5"), [])
         with self.db.connect() as conn:
-            conn.execute("DELETE FROM settings WHERE key = 'full_title_search'")
+            conn.execute("DELETE FROM settings WHERE key = 'iafd_search_fixed'")
             conn.commit()
         self.assertEqual(Database(folder).movies_to_scrape("5"), [mid])
 

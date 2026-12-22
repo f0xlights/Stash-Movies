@@ -85,15 +85,26 @@ def _bio_map(tree: Any) -> dict[str, str]:
     return out
 
 
+def _title_rows(searchtype: str, query: str) -> list[Any]:
+    url = f"{BASE}/results.asp?searchtype={searchtype}&searchstring={urllib.parse.quote_plus(query)}"
+    r = _SESSION.get(url, timeout=18, allow_redirects=False)
+    r.raise_for_status()
+    if r.is_redirect or not r.text.strip():
+        return []  # query too short, or the broken address that the "title" search gives for a single result
+    return lxml_html.fromstring(r.text).xpath('//table[@id="titleresult"]//tbody/tr')
+
+
 def search_movies(query: str) -> list[dict[str, Any]]:
     if query.startswith("http"):
         movie = fetch_movie(query, with_cast_details=False)
         return [movie] if movie and movie["title"] else []
-    # The "comprehensive" search stops after the first 50 titles in alphabetical order. This one lists them all
-    url = f"{BASE}/results.asp?searchtype=title&searchstring={urllib.parse.quote_plus(query)}"
-    tree = lxml_html.fromstring(_get(url))
+    # The "comprehensive" search stops after the first 50 titles in alphabetical order. The "title" search lists
+    # them all, but finds nothing for very common words
+    rows = _title_rows("comprehensive", query)
+    if len(rows) >= 50:
+        rows = _title_rows("title", query) or rows
     results: list[dict[str, Any]] = []
-    for tr in tree.xpath('//table[@id="titleresult"]//tbody/tr'):
+    for tr in rows:
         links = tr.xpath("./td[1]//a")
         if not links:
             continue

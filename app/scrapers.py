@@ -860,7 +860,8 @@ def _yaml_exec_only(
             parsed = json.loads(proc.stdout)
             return parsed if isinstance(parsed, list) else [parsed]
         if proc.stderr.strip():
-            raise RuntimeError(proc.stderr.strip()[:260])
+            # The last line of a traceback says what went wrong
+            raise RuntimeError(net.hide_password(proc.stderr.strip().splitlines()[-1])[:260])
     return []
 
 

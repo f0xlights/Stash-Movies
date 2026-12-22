@@ -450,10 +450,10 @@ class Database:
                 # Earlier versions preferred the largest cover: look again on the sites that are preferred now
                 conn.execute("UPDATE movies SET improve_sources = ''")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('cover_order', ?)", (json.dumps(COVER_ORDER),))
-            if not conn.execute("SELECT 1 FROM settings WHERE key = 'full_title_search'").fetchone():
-                # Earlier versions saw only the first 50 titles on IAFD: search again for what was not found
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'iafd_search_fixed'").fetchone():
+                # Earlier versions missed titles on IAFD, common or unique ones: search again for what was not found
                 conn.execute("UPDATE movies SET scraped_at = '' WHERE match_status = 'missing'")
-                conn.execute("INSERT INTO settings (key, value) VALUES ('full_title_search', 'true')")
+                conn.execute("INSERT INTO settings (key, value) VALUES ('iafd_search_fixed', 'true')")
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'performers_to_check'").fetchone():
                 # Earlier versions joined performers with the same name. The next runs check these against IAFD
                 rows = [(r, len(_person_pages(r))) for r in conn.execute("SELECT * FROM performers ORDER BY id").fetchall()]

@@ -84,7 +84,7 @@ function priorityClass(p) {
 
 function formatBadge(m) {
   const owned = m.status.best_format ? `<span class="${badgeClass(m.status.best_format)}">${m.status.best_format}</span>` : "";
-  const wanted = m.wanted ? `<span class="badge badge-dark" title="In your Wishlist">Wanted${m.wanted === "Any DVD" ? "" : ": " + esc(m.wanted)}</span>` : "";
+  const wanted = m.wanted ? `<span class="badge" title="In your Wishlist">Wanted${m.wanted === "Any DVD" ? "" : ": " + esc(m.wanted)}</span>` : "";
   return owned + (owned && wanted ? " " : "") + wanted;
 }
 
@@ -323,27 +323,24 @@ function renderMoviesView() {
     html += `<div class="poster-grid">
       ${pageMovies.map((m) => {
         const st = m.status;
-        const primary = m.files[0] || { ext: "" };
         const isSel = state.selectedIds.has(m.id);
         return `
           <button class="movie-card" style="${isSel ? "border-color:var(--primary);box-shadow:0 0 0 2px var(--primary)" : ""}" data-open-movie="${m.id}">
             <div style="position:relative">
               ${posterHtml(m)}
-              <div class="badges-tl">
-                ${state.selectMode ? `<span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span>` : ""}
-                ${formatBadge(m)}
-                ${st.dvd_count > 1 ? `<span class="badge badge-dark">${st.dvd_count} Discs</span>` : ""}
-                ${st.has_both ? `<span class="badge badge-dark">+MP4</span>` : ""}
-                ${m.organized ? `<span class="badge badge-dvd9" title="Organized">✓</span>` : ""}
-              </div>
-              ${primary.ext ? `<span class="badge badge-dark badge-tr mono">${esc(primary.ext)}</span>` : ""}
+              ${state.selectMode ? `<div class="badges-tl"><span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span></div>` : ""}
             </div>
             <div class="card-body">
               <div class="card-title">${esc(m.title)}</div>
               <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
               <div class="card-foot">
                 ${wishlist ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
-                <span>${esc(m.scraper_source || "Unscraped")}</span>
+                <div class="card-badges">
+                  ${formatBadge(m)}
+                  ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
+                  ${st.has_both ? `<span class="badge">+MP4</span>` : ""}
+                  ${m.organized ? `<span class="badge badge-dvd9">✓ Organized</span>` : ""}
+                </div>
               </div>
             </div>
           </button>`;
@@ -734,13 +731,11 @@ function renderPerformerDetailView() {
             <div class="poster-grid" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr))">
               ${(p.movies || []).map((m) => `
                 <button class="movie-card" data-open-movie="${m.id}">
-                  <div style="position:relative">
-                    ${posterHtml(m)}
-                    <div class="badges-tl">${formatBadge(m)}</div>
-                  </div>
+                  ${posterHtml(m)}
                   <div class="card-body">
                     <div class="card-title">${esc(m.title)}</div>
                     <div class="muted small">${m.year || "—"} ${m.role ? "· as " + esc(m.role) : ""}</div>
+                    <div class="card-badges" style="justify-content:flex-start">${formatBadge(m)}</div>
                   </div>
                 </button>`).join("")}
             </div>

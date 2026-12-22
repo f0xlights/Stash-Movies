@@ -78,6 +78,24 @@ def _build_source_url(source: str, ext_id: str) -> str:
     return ""
 
 
+def _build_performer_url(source: str, ext_id: str) -> str:
+    s = (source or "").lower()
+    eid = str(ext_id or "").strip()
+    if not eid:
+        return ""
+    if eid.startswith(("http://", "https://")):
+        return eid
+    if "tmdb" in s:
+        pid = eid.replace("person/", "").strip()
+        if pid.isdigit():
+            return f"https://www.themoviedb.org/person/{pid}"
+    if "stashdb" in s:
+        return f"https://stashdb.org/performers/{eid}"
+    if "tpdb" in s or "theporndb" in s:
+        return f"https://theporndb.net/performers/{eid}"
+    return ""
+
+
 def _short_source_label(source: str, url: str) -> str:
     low = f"{source} {url}".lower()
     if "iafd" in low:
@@ -288,6 +306,12 @@ class Database:
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
+            mp_cols = {r[1] for r in conn.execute("PRAGMA table_info(movie_performers)").fetchall()}
+            if "tags_json" not in mp_cols:
+                conn.execute("ALTER TABLE movie_performers ADD COLUMN tags_json TEXT DEFAULT '[]'")
+            perf_cols = {r[1] for r in conn.execute("PRAGMA table_info(performers)").fetchall()}
+            if "urls_json" not in perf_cols:
+                conn.execute("ALTER TABLE performers ADD COLUMN urls_json TEXT DEFAULT '[]'")
 
             now = utc_now()
             # Pre-seed StashApp CommunityScrapers repository if none exist
@@ -495,7 +519,7 @@ class Database:
 
         perf_rows = conn.execute(
             """
-            SELECT p.id, p.name, p.born, p.image_url, p.image_path, mp.role
+            SELECT p.id, p.name, p.born, p.image_url, p.image_path, mp.role, mp.tags_json AS cast_tags_json
             FROM movie_performers mp
             JOIN performers p ON p.id = mp.performer_id
             WHERE mp.movie_id = ?
@@ -512,6 +536,10 @@ class Database:
                 calc = int(movie_year) - int(born_str[:4])
                 if 10 <= calc <= 110:
                     age_at_movie = calc
+            try:
+                cast_tags = json.loads(p["cast_tags_json"] or "[]")
+            except json.JSONDecodeError:
+                cast_tags = []
             performers.append(
                 {
                     "id": p["id"],
@@ -519,6 +547,7 @@ class Database:
                     "born": born_str,
                     "age_at_movie": age_at_movie,
                     "role": p["role"] or "",
+                    "tags": cast_tags if isinstance(cast_tags, list) else [],
                     "image_url": self._asset_url("performers", p["image_path"], p["image_url"]),
                 }
             )
@@ -763,8 +792,11 @@ class Database:
                     pheight = str(p.get("height", "")) if isinstance(p, dict) else ""
                     pgender = str(p.get("gender", "")) if isinstance(p, dict) else ""
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
+                    ptags = p.get("tags", []) if isinstance(p, dict) else []
+                    ptags_json = json.dumps(ptags if isinstance(ptags, list) else [])
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
+                    new_purl = _build_performer_url(psrc or "", pid_ext or "")
                     prow = self._find_performer_match(conn, pname, paliases, pborn)
                     cached_pimg = _cache_performer_image(self.performers_dir, pimg) if pimg else ""
                     if prow:
@@ -775,6 +807,15 @@ class Database:
                             pname,
                             paliases,
                         )
+                        try:
+                            existing_purls = json.loads(prow["urls_json"] or "[]") if "urls_json" in prow.keys() else []
+                        except json.JSONDecodeError:
+                            existing_purls = []
+                        old_purl = _build_performer_url(prow["scraper_source"] or "", prow["scraper_id"] or "") if "scraper_source" in prow.keys() else ""
+                        merged_purls = _merge_source_urls(existing_purls, prow["scraper_source"] if "scraper_source" in prow.keys() else "", old_purl)
+                        merged_purls = _merge_source_urls(merged_purls, psrc or "", new_purl)
+                        merged_purls_json = json.dumps(merged_purls)
+
                         updates = []
                         params: list[Any] = []
                         for col, val in (
@@ -791,25 +832,29 @@ class Database:
                         if merged_aliases != (prow["aliases"] or ""):
                             updates.append("aliases=?")
                             params.append(merged_aliases)
+                        if merged_purls_json != (prow["urls_json"] or "[]"):
+                            updates.append("urls_json=?")
+                            params.append(merged_purls_json)
                         if updates:
                             updates.extend(["scraper_source=?", "scraper_id=?", "updated_at=?"])
                             params.extend([psrc, pid_ext, now, perf_id])
                             conn.execute(f"UPDATE performers SET {', '.join(updates)} WHERE id=?", params)
                     else:
+                        init_purls = _merge_source_urls([], psrc or "", new_purl)
                         cur = conn.execute(
                             """
-                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, scraper_source, scraper_id, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, urls_json, scraper_source, scraper_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, psrc, pid_ext, now, now),
+                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
                         )
                         perf_id = cur.lastrowid
                     conn.execute(
                         """
-                        INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order)
-                        VALUES (?, ?, ?, ?)
+                        INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json)
+                        VALUES (?, ?, ?, ?, ?)
                         """,
-                        (movie_id, perf_id, prole, idx),
+                        (movie_id, perf_id, prole, idx, ptags_json),
                     )
             conn.commit()
         return self.get_movie(movie_id)
@@ -887,6 +932,12 @@ class Database:
             tags = json.loads(r["tags_json"] or "[]")
         except json.JSONDecodeError:
             tags = []
+        try:
+            urls = json.loads(r["urls_json"] or "[]") if "urls_json" in r.keys() else []
+        except json.JSONDecodeError:
+            urls = []
+        cur_url = _build_performer_url(r["scraper_source"] or "", r["scraper_id"] or "")
+        urls = _merge_source_urls(urls, r["scraper_source"] or "", cur_url)
         return {
             "id": r["id"],
             "name": r["name"],
@@ -898,6 +949,7 @@ class Database:
             "bio": r["bio"] or "",
             "image_url": self._asset_url("performers", r["image_path"], r["image_url"]),
             "tags": tags,
+            "urls": urls,
             "scraper_source": r["scraper_source"] or "",
             "scraper_id": r["scraper_id"] or "",
             "movie_count": movie_count,
@@ -927,7 +979,7 @@ class Database:
 
         # 1. Exact case-insensitive name match (with birth-year sanity check when both known)
         rows = conn.execute(
-            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id FROM performers WHERE lower(name) = lower(?)",
             (clean_name,),
         ).fetchall()
         for r in rows:
@@ -942,7 +994,7 @@ class Database:
         any_incoming = {a for a in all_incoming if len(a) >= 3}
 
         for r in conn.execute(
-            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers"
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id FROM performers"
         ).fetchall():
             eb = (r["born"] or "").strip()
             ex_born_full = eb[:10] if len(eb) >= 10 else ""
@@ -1107,11 +1159,20 @@ class Database:
             else:
                 new_img_url = r["image_url"]
                 new_img_path = r["image_path"]
+            try:
+                existing_purls = json.loads(r["urls_json"] or "[]") if "urls_json" in r.keys() else []
+            except json.JSONDecodeError:
+                existing_purls = []
+            old_purl = _build_performer_url(r["scraper_source"] or "", r["scraper_id"] or "")
+            existing_purls = _merge_source_urls(existing_purls, r["scraper_source"] or "", old_purl)
+            nsrc = data.get("scraper_source", r["scraper_source"])
+            nid = data.get("scraper_id", r["scraper_id"])
+            merged_purls = _merge_source_urls(existing_purls, nsrc or "", _build_performer_url(nsrc or "", nid or ""))
             conn.execute(
                 """
                 UPDATE performers
                 SET name=?, born=?, country=?, height=?, gender=?, aliases=?, bio=?,
-                    image_url=?, image_path=?, tags_json=?, scraper_source=?, scraper_id=?, updated_at=?
+                    image_url=?, image_path=?, tags_json=?, urls_json=?, scraper_source=?, scraper_id=?, updated_at=?
                 WHERE id=?
                 """,
                 (
@@ -1125,8 +1186,9 @@ class Database:
                     new_img_url,
                     new_img_path,
                     tags_json,
-                    data.get("scraper_source", r["scraper_source"]),
-                    data.get("scraper_id", r["scraper_id"]),
+                    json.dumps(merged_purls),
+                    nsrc,
+                    nid,
                     now,
                     perf_id,
                 ),
@@ -1148,6 +1210,79 @@ class Database:
                     if not q or q in t.lower():
                         counts[t] = counts.get(t, 0) + 1
         return [{"name": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+
+    def delete_tag(self, name: str) -> int:
+        target = name.strip().lower()
+        if not target:
+            return 0
+        updated = 0
+        with _lock, self.connect() as conn:
+            for row in conn.execute("SELECT id, tags_json FROM movies").fetchall():
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                except json.JSONDecodeError:
+                    continue
+                new_tags = [t for t in tags if t.strip().lower() != target]
+                if len(new_tags) != len(tags):
+                    conn.execute("UPDATE movies SET tags_json=? WHERE id=?", (json.dumps(new_tags), row["id"]))
+                    updated += 1
+            for row in conn.execute("SELECT movie_id, performer_id, tags_json FROM movie_performers").fetchall():
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                except json.JSONDecodeError:
+                    continue
+                new_tags = [t for t in tags if t.strip().lower() != target]
+                if len(new_tags) != len(tags):
+                    conn.execute(
+                        "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?",
+                        (json.dumps(new_tags), row["movie_id"], row["performer_id"]),
+                    )
+            conn.commit()
+        return updated
+
+    def merge_tags(self, source: str, target: str) -> int:
+        src_low = source.strip().lower()
+        tgt_clean = target.strip()
+        if not src_low or not tgt_clean or src_low == tgt_clean.lower():
+            return 0
+        updated = 0
+
+        def _replace(tags: list[str]) -> tuple[list[str], bool]:
+            changed = False
+            out: list[str] = []
+            seen: set[str] = set()
+            for t in tags:
+                val = tgt_clean if t.strip().lower() == src_low else t
+                if val != t:
+                    changed = True
+                if val.strip().lower() not in seen:
+                    seen.add(val.strip().lower())
+                    out.append(val)
+            return out, changed
+
+        with _lock, self.connect() as conn:
+            for row in conn.execute("SELECT id, tags_json FROM movies").fetchall():
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                except json.JSONDecodeError:
+                    continue
+                new_tags, changed = _replace(tags)
+                if changed:
+                    conn.execute("UPDATE movies SET tags_json=? WHERE id=?", (json.dumps(new_tags), row["id"]))
+                    updated += 1
+            for row in conn.execute("SELECT movie_id, performer_id, tags_json FROM movie_performers").fetchall():
+                try:
+                    tags = json.loads(row["tags_json"] or "[]")
+                except json.JSONDecodeError:
+                    continue
+                new_tags, changed = _replace(tags)
+                if changed:
+                    conn.execute(
+                        "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?",
+                        (json.dumps(new_tags), row["movie_id"], row["performer_id"]),
+                    )
+            conn.commit()
+        return updated
 
     # ---------- Wishlist ----------
     def list_wishlist(self, search: str = "") -> list[dict[str, Any]]:

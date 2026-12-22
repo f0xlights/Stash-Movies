@@ -547,6 +547,14 @@ class Handler(BaseHTTPRequestHandler):
             updated = self.server.db.update_performer(pid, res)
             return self._send_json(updated)
 
+        if path == "/api/tags/delete":
+            count = self.server.db.delete_tag(str(body.get("name") or ""))
+            return self._send_json({"updated": count})
+
+        if path == "/api/tags/merge":
+            count = self.server.db.merge_tags(str(body.get("source") or ""), str(body.get("target") or ""))
+            return self._send_json({"updated": count})
+
         if path == "/api/performers/merge":
             try:
                 source_id = int(body.get("source_id"))

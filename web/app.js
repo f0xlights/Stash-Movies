@@ -461,6 +461,7 @@ function renderMovieDetailView() {
                               <div class="card-body">
                                 <div class="card-title">${esc(p.name)}</div>
                                 <div class="muted small">${esc(p.role || "Cast")}${p.age_at_movie ? ` · <strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
+                                ${(p.tags && p.tags.length) ? `<div class="row wrap gap-xs" style="margin-top:4px">${p.tags.map((t) => `<span class="badge" style="font-size:10.5px;padding:1px 6px">${esc(t)}</span>`).join("")}</div>` : ""}
                               </div>
                             </button>
                           </div>
@@ -605,7 +606,14 @@ function renderPerformerDetailView() {
             <div class="kv"><span class="kv-label">Height</span><span>${esc(p.height || "—")}</span></div>
             <div class="kv"><span class="kv-label">Gender</span><span>${esc(p.gender || "—")}</span></div>
             <div class="kv"><span class="kv-label">Aliases</span><span>${esc(p.aliases || "—")}</span></div>
-            <div class="kv divider-top pt-md"><span class="kv-label">Scraper</span><span class="mono small">${esc(p.scraper_source || "—")}${p.scraper_id ? ":" + esc(p.scraper_id) : ""}</span></div>
+            <div class="kv divider-top pt-md" style="align-items:flex-start">
+              <span class="kv-label">Sources</span>
+              <div class="row wrap gap-xs" style="justify-content:flex-end">
+                ${(p.urls && p.urls.length)
+                  ? p.urls.map((u) => `<a class="badge" href="${esc(u.url)}" target="_blank" rel="noopener noreferrer" title="${esc(u.url)}">${esc(u.label)} ↗</a>`).join("")
+                  : scraperLinkHtml(p.scraper_source, p.scraper_id)}
+              </div>
+            </div>
             ${p.bio ? `<p class="muted small divider-top pt-md" style="margin:0">${esc(p.bio)}</p>` : ""}
             <div class="row wrap gap-xs divider-top pt-md">
               <span class="badge badge-dvd9">${p.dvd9} DVD9</span>
@@ -684,9 +692,28 @@ function renderTagsView() {
     return `<div class="empty"><h3>No tags yet</h3><p>Tags are automatically imported when you scrape movies.</p></div>`;
   }
   return `
-    <div class="panel stack gap-md">
-      <div class="row wrap gap-sm">
-        ${state.tags.map((t) => `<button class="chip" data-filter-tag="${esc(t.name)}"># ${esc(t.name)} <span class="badge">${t.count}</span></button>`).join("")}
+    <div class="stack gap-md">
+      <form id="mergeTagsForm" class="toolbar">
+        <div class="row wrap gap-sm flex-1">
+          <strong class="small">Merge Tags</strong>
+          <select id="mergeTagSource" class="select">
+            <option value="">Source tag…</option>
+            ${state.tags.map((t) => `<option value="${esc(t.name)}">${esc(t.name)} (${t.count})</option>`).join("")}
+          </select>
+          <span class="muted small">→</span>
+          <input id="mergeTagTarget" class="input" style="max-width:220px" placeholder="Target tag (e.g. Creampie)" required />
+          <button type="submit" class="btn btn-primary">Merge</button>
+        </div>
+      </form>
+      <div class="panel stack gap-md">
+        <div class="row wrap gap-sm">
+          ${state.tags.map((t) => `
+            <span class="chip" style="padding-right:6px">
+              <button type="button" data-filter-tag="${esc(t.name)}" style="background:none;border:none;padding:0;cursor:pointer;color:inherit"># ${esc(t.name)}</button>
+              <span class="badge">${t.count}</span>
+              <button type="button" data-del-tag="${esc(t.name)}" title="Delete tag" style="background:none;border:none;padding:0 3px;cursor:pointer;color:var(--muted);font-size:14px">×</button>
+            </span>`).join("")}
+        </div>
       </div>
     </div>`;
 }
@@ -1261,7 +1288,7 @@ function bindEvents() {
   const clBtn = document.getElementById("clearLogsBtn");
   if (clBtn) clBtn.onclick = async () => { await api("/api/logs", { method: "DELETE" }); toast("Logs cleared"); loadCurrentTab(); };
 
-  // Tags filter
+  // Tags filter, delete & merge
   document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
     state.selectedMovie = null;
     state.selectedPerformer = null;
@@ -1269,6 +1296,28 @@ function bindEvents() {
     state.tab = "movies";
     loadCurrentTab();
   }));
+  document.querySelectorAll("[data-del-tag]").forEach((b) => (b.onclick = async (e) => {
+    e.stopPropagation();
+    const name = b.dataset.delTag;
+    if (!confirm(`Delete tag "${name}" from all movies?`)) return;
+    try {
+      const res = await api("/api/tags/delete", { method: "POST", body: JSON.stringify({ name }) });
+      toast(`Deleted tag "${name}" from ${res.updated} movie(s)`);
+      loadCurrentTab();
+    } catch (err) { toast(err.message); }
+  }));
+  const mergeTagsForm = document.getElementById("mergeTagsForm");
+  if (mergeTagsForm) mergeTagsForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const source = document.getElementById("mergeTagSource").value;
+    const target = document.getElementById("mergeTagTarget").value.trim();
+    if (!source || !target) return;
+    try {
+      const res = await api("/api/tags/merge", { method: "POST", body: JSON.stringify({ source, target }) });
+      toast(`Merged "${source}" → "${target}" across ${res.updated} movie(s)`);
+      loadCurrentTab();
+    } catch (err) { toast(err.message); }
+  };
 
   // Wishlist delete
   document.querySelectorAll("[data-del-wl]").forEach((b) => (b.onclick = async () => {

@@ -140,6 +140,7 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
         tags.append("Compilation")
 
     performers: list[dict[str, Any]] = []
+    movie_tag_seen: dict[str, str] = {t.lower(): t for t in tags}
     seen: set[str] = set()
     for box in tree.xpath('//div[contains(@class,"castbox")]'):
         links = box.xpath(".//a[contains(@href,'person.rme/')]")
@@ -155,17 +156,37 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
         pimg = _abs_url(imgs[0]) if imgs else ""
         if "nophoto" in pimg.lower() or "no_photo" in pimg.lower():
             pimg = ""
-        # Extract "(Credited: ...)" directly from castbox as an alias
-        credited_alias = ""
-        box_txt = _clean(box.text_content())
-        cm = re.search(r"\(Credited:\s*([^)]+)\)", box_txt, re.IGNORECASE)
-        if cm:
-            credited_alias = _clean(cm.group(1))
+
+        # Extract per-performer category tags (e.g. "Anal", "Creampie", "Bald", "A2M")
+        # Ignoring the performer link text and ignoring "(Credited: ...)" completely
+        perf_tags: list[str] = []
+        raw_texts: list[str] = []
+        for tnode in box.xpath(".//text()"):
+            parent = tnode.getparent()
+            if parent is not None and parent.tag.lower() in ("a", "i", "em"):
+                continue
+            txt = _clean(str(tnode)).replace("\xa0", " ").strip()
+            if not txt:
+                continue
+            if txt.lower().startswith("(credited"):
+                continue
+            raw_texts.append(txt)
+        tag_blob = " ".join(raw_texts)
+        for tok in tag_blob.split():
+            cleaned_tok = tok.strip(",;:/|")
+            if not cleaned_tok or cleaned_tok.lower().startswith("credited"):
+                continue
+            if cleaned_tok.lower() not in {x.lower() for x in perf_tags}:
+                perf_tags.append(cleaned_tok)
+            if cleaned_tok.lower() not in movie_tag_seen:
+                movie_tag_seen[cleaned_tok.lower()] = cleaned_tok
+                tags.append(cleaned_tok)
+
         performers.append(
             {
                 "name": pname,
                 "role": "",
-                "aliases": credited_alias,
+                "tags": perf_tags,
                 "image_url": pimg,
                 "scraper_source": "IAFD",
                 "scraper_id": phref,
@@ -180,18 +201,11 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
         try:
             detail = fetch_performer(purl, timeout=8)
             if detail:
-                for k in ("born", "country", "height", "gender", "image_urls"):
+                for k in ("born", "country", "height", "gender", "aliases", "image_urls"):
                     if detail.get(k):
                         p[k] = detail[k]
                 if detail.get("image_url") and not p.get("image_url"):
                     p["image_url"] = detail["image_url"]
-                # Merge credited alias with profile AKA aliases
-                alias_parts = []
-                for src in (p.get("aliases", ""), detail.get("aliases", "")):
-                    for part in [x.strip() for x in src.split(",") if x.strip()]:
-                        if part.lower() != p["name"].lower() and part.lower() not in [z.lower() for z in alias_parts]:
-                            alias_parts.append(part)
-                p["aliases"] = ", ".join(alias_parts[:8])
         except Exception:
             pass
         return p

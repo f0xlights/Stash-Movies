@@ -858,14 +858,20 @@ class Database:
                             conn.execute(f"UPDATE performers SET {', '.join(updates)} WHERE id=?", params)
                     else:
                         init_purls = _merge_source_urls([], psrc or "", new_purl)
-                        cur = conn.execute(
-                            """
-                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, urls_json, scraper_source, scraper_id, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
-                        )
-                        perf_id = cur.lastrowid
+                        try:
+                            cur = conn.execute(
+                                """
+                                INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, urls_json, scraper_source, scraper_id, created_at, updated_at)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
+                            )
+                            perf_id = cur.lastrowid
+                        except sqlite3.IntegrityError:
+                            existing = conn.execute("SELECT id FROM performers WHERE lower(name) = lower(?)", (pname,)).fetchone()
+                            if not existing:
+                                raise
+                            perf_id = existing["id"]
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json)
@@ -994,14 +1000,15 @@ class Database:
                 return abs(int(in_born_yr) - int(ex_yr)) <= 1
             return True
 
-        # 1. Exact case-insensitive name match (with birth-year sanity check when both known)
-        rows = conn.execute(
+        # 1. Exact case-insensitive name match.
+        #    Because `performers.name` is UNIQUE in SQLite, always link to the existing row
+        #    (even if IAFD and StashDB disagree on birth year, like Kaiya Lynn: 1977 vs 1980).
+        row = conn.execute(
             "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id FROM performers WHERE lower(name) = lower(?)",
             (clean_name,),
-        ).fetchall()
-        for r in rows:
-            if _born_compatible(r["born"] or ""):
-                return r
+        ).fetchone()
+        if row:
+            return row
 
         # 2. Alias match: ONLY allow strong multi-word aliases (>= 6 chars with a space),
         #    OR exact alias + exact same full birthdate (YYYY-MM-DD).

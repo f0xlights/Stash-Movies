@@ -2213,13 +2213,8 @@ async function previewScrapeCandidate(idx) {
             grid.innerHTML = `<div class="muted small" style="grid-column:1/-1">No covers found for "${esc(q)}".</div>`;
             return;
           }
-          grid.innerHTML = items.slice(0, 20).map((it, i) => `
-            <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;flex:0 0 180px;width:180px">
-              <div style="width:180px;height:260px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
-                <img src="${esc(imgSrc(it.thumbnail_url || it.image_url))}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block" />
-              </div>
-              <div style="padding:6px 8px;font-size:11.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}<br /><span class="muted">${esc(it.source)} · ${it.width} × ${it.height}</span></div>
-            </button>`).join("");
+          grid.innerHTML = items.slice(0, 20).map((it, i) => coverCardHtml(it, `data-sm-cover-pick="${i}"`, "flex:0 0 180px;width:180px")).join("");
+          bindCoverCards(grid);
           grid.querySelectorAll("[data-sm-cover-pick]").forEach((btn) => (btn.onclick = () => {
             const picked = items[Number(btn.dataset.smCoverPick)];
             ctx.preview.poster_url = picked.image_url;
@@ -2402,6 +2397,36 @@ document.getElementById("closeRepoModal").onclick = () => document.getElementByI
 document.getElementById("repoSearchBtn").onclick = loadRepoItems;
 document.getElementById("repoSearchInput").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); loadRepoItems(); } };
 
+// ---------- Covers to choose from ----------
+function coverCardHtml(it, attrs, style = "") {
+  return `
+    <button type="button" class="movie-card cover-card" ${attrs} title="${esc(it.title)}" style="${style}">
+      <div class="cover-full"><img src="${esc(imgSrc(it.image_url))}" data-fallback="${esc(imgSrc(it.thumbnail_url))}" alt="" loading="lazy" /></div>
+      <div class="card-body">
+        <div class="card-title">${esc(it.title || "Untitled")}</div>
+        <div class="muted small">${esc(it.source)}</div>
+        <div class="small mono" data-cover-size>…</div>
+      </div>
+    </button>`;
+}
+
+// Shows the size of the image that was really received: some sites list a large scan that they do not have
+function bindCoverCards(root) {
+  root.querySelectorAll(".cover-card").forEach((card) => {
+    const img = card.querySelector("img");
+    const size = card.querySelector("[data-cover-size]");
+    const show = () => { size.textContent = `${img.naturalWidth} × ${img.naturalHeight}`; };
+    img.onload = show;
+    img.onerror = () => {
+      if (img.dataset.fallback && !img.dataset.failed) {
+        img.dataset.failed = "1";
+        img.src = img.dataset.fallback;
+      } else size.textContent = "Not available";
+    };
+    if (img.complete && img.naturalWidth) show();
+  });
+}
+
 // ---------- Online Cover Search Modal (No API Key) ----------
 async function runDdgSearch() {
   const q = document.getElementById("ddgQueryInput").value.trim();
@@ -2418,16 +2443,8 @@ async function runDdgSearch() {
       grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">No images found for "${esc(q)}".</div>`;
       return;
     }
-    grid.innerHTML = items.map((it, i) => `
-      <button type="button" class="movie-card" data-ddg-pick="${i}" title="${esc(it.title)}" style="display:block;width:100%">
-        <div style="width:100%;height:300px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
-          <img src="${esc(imgSrc(it.thumbnail_url || it.image_url))}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:100%;object-fit:contain;display:block" />
-        </div>
-        <div class="card-body" style="min-height:48px">
-          <div class="card-title" style="font-size:12.5px;white-space:normal;line-height:1.3">${esc(it.title || it.source || "Image")}</div>
-          <div class="muted small">${esc(it.source)} · ${it.width} × ${it.height}</div>
-        </div>
-      </button>`).join("");
+    grid.innerHTML = items.map((it, i) => coverCardHtml(it, `data-ddg-pick="${i}"`)).join("");
+    bindCoverCards(grid);
     grid.querySelectorAll("[data-ddg-pick]").forEach((btn) => (btn.onclick = async () => {
       const picked = items[Number(btn.dataset.ddgPick)];
       toast("Downloading cover image…");

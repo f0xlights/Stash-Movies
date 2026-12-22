@@ -116,6 +116,12 @@ class CoverSearchTests(unittest.TestCase):
         self.assertEqual(image_search.back_cover_url("https://img1.jeedoo.com/600/5.webp"), "https://img1.jeedoo.com/600/5_1.webp")
         self.assertEqual(image_search.back_cover_url("https://vod.jeedoo.com/600/6_1.webp"), "")
 
+    def test_other_volumes_come_before_unrelated_titles(self) -> None:
+        items = [image_search._cover(t, f"http://x/{t}", "", "x", (w, 1)) for t, w in (("Other", 900), ("Shift 9", 200), ("The Shift 2", 200))]
+        with mock.patch.dict(image_search.COVER_SOURCES, {"jeedoo.com": lambda q: items, "AdultDVDMarketplace": lambda q: []}):
+            found = image_search.search_cover_images("Shift 2")["items"]
+        self.assertEqual([i["title"] for i in found], ["The Shift 2", "Shift 9", "Other"])
+
     def test_one_source_down_does_not_hide_the_other(self) -> None:
         def _get(url: str, **kwargs: object) -> mock.Mock:
             if "jeedoo" in url:

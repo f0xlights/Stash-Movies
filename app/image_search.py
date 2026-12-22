@@ -20,7 +20,7 @@ from lxml import html as lxml_html
 
 from . import net
 from .logger import log
-from .matching import clean_quotes, score_title
+from .matching import clean_quotes, parse_title, score_title
 
 HEADERS = {
     "User-Agent": (
@@ -216,8 +216,14 @@ def search_cover_images(query: str, limit: int = 36) -> dict[str, Any]:
                 log("WARN", "cover", f"{name} search failed: {exc}")
                 errors.append(f"{name} is not available right now")
     unique = list({i["image_url"]: i for i in items}.values())
-    # Exact titles first, then the largest images. Sorting is stable, so each site's own order is kept
-    unique.sort(key=lambda i: (-score_title(query, None, i["title"], None), -i["width"]))
+    words = parse_title(query).words
+
+    def _order(item: dict[str, Any]) -> tuple[int, bool, int]:
+        # Exact titles first, then the other volumes of the series, then the largest images.
+        # Sorting is stable, so each site's own order is kept
+        return -score_title(query, None, item["title"], None), parse_title(item["title"]).words != words, -item["width"]
+
+    unique.sort(key=_order)
     return {"items": unique[:limit], "errors": errors}
 
 

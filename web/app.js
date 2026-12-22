@@ -543,6 +543,12 @@ function renderMovieDetailView() {
                     <label class="field"><span>Runtime (min)</span><input name="runtime" type="number" class="input" value="${m.runtime || 0}" /></label>
                     <label class="field"><span>Tags (comma separated)</span><input name="tags" class="input" value="${esc(m.tags.join(", "))}" /></label>
                   </div>
+                  <div class="field"><label for="moviePageLink">Get the data from a movie page</label>
+                    <div class="row gap-sm">
+                      <input id="moviePageLink" class="input mono flex-1" style="min-width:0" placeholder="https://www.iafd.com/title.rme/..." />
+                      <button type="button" id="moviePageBtn" class="btn btn-secondary">Get Data</button>
+                    </div>
+                  </div>
                   <label class="field"><span>Poster / Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
                   <label class="field"><span>Description</span><textarea name="summary" rows="3" class="textarea">${esc(m.summary)}</textarea></label>
                   <div class="row gap-sm">
@@ -1544,6 +1550,15 @@ function bindEvents() {
   if (smBtn) smBtn.onclick = scrapeMovie;
   const esmBtn = document.getElementById("editScrapeBtn");
   if (esmBtn) esmBtn.onclick = scrapeMovie;
+  const pageLink = document.getElementById("moviePageLink");
+  if (pageLink) {
+    const getData = () => {
+      if (isLink(pageLink.value)) openScrapeModal("movie", state.selectedMovie, pageLink.value.trim());
+      else toast("Paste the address of a movie page on iafd.com");
+    };
+    document.getElementById("moviePageBtn").onclick = getData;
+    pageLink.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); getData(); } };
+  }
   const movieToWl = document.getElementById("movieToWishlistBtn");
   if (movieToWl) movieToWl.onclick = async () => {
     const m = state.selectedMovie;
@@ -2042,16 +2057,18 @@ document.getElementById("confirmClearDbBtn").onclick = async () => {
 };
 
 // ---------- Stash-Style Scrape With Preview Modal ----------
-async function openScrapeModal(kind, entity) {
+const isLink = (text) => /^(https?:\/\/)?([\w-]+\.)+[a-z]{2,}\/\S+$/i.test(text.trim());
+
+async function openScrapeModal(kind, entity, link = "") {
   if (!state.scrapers.length) {
     try {
       const s = await api("/api/scrapers");
       state.scrapers = s.items || [];
     } catch (e) {}
   }
-  state.scrapeCtx = { kind, id: entity.id, candidates: [], preview: null };
+  state.scrapeCtx = { kind, id: entity.id, year: entity.year, candidates: [], preview: null };
   document.getElementById("scrapeModalTitle").textContent = kind === "movie" ? `Scrape Movie: ${entity.title}` : `Scrape Performer: ${entity.name}`;
-  document.getElementById("smQueryInput").value = sanitizeQuery(kind === "movie" ? entity.title : entity.name);
+  document.getElementById("smQueryInput").value = link || sanitizeQuery(kind === "movie" ? entity.title : entity.name);
   const sel = document.getElementById("smScraperSelect");
   const enabled = state.scrapers.filter((s) => {
     if (!s.enabled) return false;
@@ -2076,7 +2093,7 @@ async function runScrapeSearch() {
   box.innerHTML = `<div class="muted small" style="padding:8px">Searching…</div>`;
   try {
     const endpoint = ctx.kind === "movie" ? "/api/scrapers/search" : "/api/scrapers/search-performers";
-    const data = await api(`${endpoint}?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}`);
+    const data = await api(`${endpoint}?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}${ctx.kind === "movie" && ctx.year ? `&year=${ctx.year}` : ""}`);
     ctx.candidates = data.items || [];
     if (!ctx.candidates.length) {
       box.innerHTML = `<div class="muted small" style="padding:8px">No matches found for "${esc(q)}". Try editing the query or picking another scraper.</div>`;
@@ -2092,6 +2109,7 @@ async function runScrapeSearch() {
         </div>
       </button>`).join("");
     box.querySelectorAll("[data-sm-pick]").forEach((btn) => (btn.onclick = () => previewScrapeCandidate(Number(btn.dataset.smPick))));
+    if (ctx.kind === "movie" && isLink(q)) previewScrapeCandidate(0);
   } catch (e) {
     box.innerHTML = `<div class="muted small" style="padding:8px;color:var(--danger-fg)">${esc(e.message)}</div>`;
   }

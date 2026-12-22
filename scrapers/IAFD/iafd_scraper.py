@@ -2,7 +2,7 @@
 """Stash-compatible IAFD scraper plugin (stdin JSON -> stdout JSON).
 
 Supports modes:
-- search / search_movie: search titles via iafd.com/results.asp
+- search / search_movie: search titles via iafd.com/results.asp, or read the title page behind a link
 - movie / movie_by_url: scrape full movie details + cast with headshots
 - search_performer / performer: search performers
 - performer_by_url: scrape full performer bio, birthday, country, height, aliases, headshot
@@ -86,10 +86,14 @@ def _bio_map(tree: Any) -> dict[str, str]:
 
 
 def search_movies(query: str) -> list[dict[str, Any]]:
-    url = f"{BASE}/results.asp?searchtype=comprehensive&searchstring={urllib.parse.quote_plus(query)}"
+    if query.startswith("http"):
+        movie = fetch_movie(query, with_cast_details=False)
+        return [movie] if movie and movie["title"] else []
+    # The "comprehensive" search stops after the first 50 titles in alphabetical order. This one lists them all
+    url = f"{BASE}/results.asp?searchtype=title&searchstring={urllib.parse.quote_plus(query)}"
     tree = lxml_html.fromstring(_get(url))
     results: list[dict[str, Any]] = []
-    for tr in tree.xpath('//table[@id="titleresult"]//tbody/tr')[:100]:
+    for tr in tree.xpath('//table[@id="titleresult"]//tbody/tr'):
         links = tr.xpath("./td[1]//a")
         if not links:
             continue
@@ -113,7 +117,7 @@ def search_movies(query: str) -> list[dict[str, Any]]:
     return results
 
 
-def fetch_movie(url: str, skip_performers: tuple[str, ...] = ()) -> dict[str, Any] | None:
+def fetch_movie(url: str, skip_performers: tuple[str, ...] = (), with_cast_details: bool = True) -> dict[str, Any] | None:
     url = _abs_url(url)
     tree = lxml_html.fromstring(_get(url))
     h1_list = tree.xpath("//h1")
@@ -214,7 +218,7 @@ def fetch_movie(url: str, skip_performers: tuple[str, ...] = ()) -> dict[str, An
             pass
         return p
 
-    if performers:
+    if performers and with_cast_details:
         with ThreadPoolExecutor(max_workers=3) as ex:
             performers = list(ex.map(_enrich, performers[:18])) + performers[18:]
 

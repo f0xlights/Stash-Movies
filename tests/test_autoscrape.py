@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import random
@@ -16,7 +17,8 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 from app import autoscrape, image_search, logger, net, scrapers, server as server_mod  # noqa: E402
 import requests  # noqa: E402
@@ -67,6 +69,64 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(search_queries("Jack\u2019s Trip #13")[0], "Jack's Trip 13")
         self.assertIn("Mr. Smith Returns 7", search_queries("Mr Smith Returns #7"))
         self.assertEqual(scrapers._sanitize_query("Jack\u2019s Trip #13"), "Jack's Trip 13")
+
+
+class TitleSearchTests(unittest.TestCase):
+    LINK = "https://www.iafd.com/title.rme/id=1"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(Path(tmp.name))
+        with self.db.connect() as conn:
+            conn.execute("UPDATE scrapers SET enabled = 0 WHERE name != 'IAFD'")
+
+    def _iafd(self) -> object:
+        spec = importlib.util.spec_from_file_location("iafd", ROOT / "scrapers" / "IAFD" / "iafd_scraper.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_all_titles_are_read_from_iafd(self) -> None:
+        iafd = self._iafd()
+        rows = "".join(f'<tr><td><a href="/title.rme/id={i}">A Shift {i}</a></td><td>2002</td><td>One</td><td></td></tr>' for i in range(150))
+        with mock.patch.object(iafd, "_get", return_value=f'<table id="titleresult"><tbody>{rows}</tbody></table>') as get:
+            self.assertEqual(len(iafd.search_movies("Shift 2")), 150)
+        self.assertIn("searchtype=title", get.call_args[0][0])
+
+    def test_a_link_gives_the_movie_without_reading_the_cast_pages(self) -> None:
+        iafd = self._iafd()
+        page = '<h1>Shift 2 (2002)</h1><div class="castbox"><a href="/person.rme/id=2">Person One</a></div>'
+        with mock.patch.object(iafd, "_get", return_value=page) as get:
+            movie = iafd.search_movies(self.LINK)[0]
+        self.assertEqual((movie["title"], movie["year"], get.call_count), ("Shift 2", 2002, 1))
+
+    def test_the_closest_titles_come_first(self) -> None:
+        items = [{"title": f"Big Shift {i}", "year": 2002} for i in range(100)]
+        items += [{"title": "Shift 2", "year": 1995}, {"title": "Shift 2", "year": 2002}]
+        with mock.patch.object(scrapers, "search_one", return_value=items):
+            found = scrapers.search_movies(self.db, "Shift #2", year=2002)
+        self.assertEqual([(i["title"], i["year"]) for i in found[:2]], [("Shift 2", 2002), ("Shift 2", 1995)])
+
+    def test_links_are_read_only_from_supported_sites(self) -> None:
+        with mock.patch.object(scrapers, "_yaml_exec_only", return_value=[{"title": "Shift 2"}]) as run:
+            found = scrapers.search_movies(self.db, "www.iafd.com/title.rme/id=1")
+            self.assertEqual((found[0]["scraper_id"], bool(found[0]["scraper_db_id"])), (self.LINK, True))
+            run.reset_mock()
+            for link in ("https://evil.test/iafd.com/title.rme/id=1", "https://www.iafd.com.evil.test/title.rme/1", "https://www.iafd.com/person.rme/id=1"):
+                with self.subTest(link=link), self.assertRaises(ValueError):
+                    scrapers.search_movies(self.db, link)
+            run.assert_not_called()
+
+    def test_movies_not_found_are_searched_again_once_after_the_update(self) -> None:
+        mid = self.db.upsert_movie_with_file("Shift #2", 2002, {"path": "/m/a.iso", "ext": "ISO", "size_bytes": 1, "disc_type": "DVD9"})[0]
+        self.db.set_match(mid, match_status="missing", scraped_at="9", cover_searched_at="9")
+        folder = self.db.posters_dir.parent
+        self.assertEqual(Database(folder).movies_to_scrape("5"), [])
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'full_title_search'")
+            conn.commit()
+        self.assertEqual(Database(folder).movies_to_scrape("5"), [mid])
 
 
 class CoverSearchTests(unittest.TestCase):

@@ -13,9 +13,10 @@ from typing import Any
 from . import net
 from .db import Database
 from .logger import log
-from .matching import clean_quotes, confident, rank, search_queries
+from .matching import clean_quotes, confident, rank, score_title, search_queries
 from .xpath_scraper import (
     fetch_scene_by_url_yaml,
+    movie_page_patterns,
     search_performers_yaml,
     search_scenes_yaml,
 )
@@ -65,7 +66,28 @@ def _sanitize_query(query: str) -> str:
     return q or (query or "").strip()
 
 
-def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
+_LINK = re.compile(r"(?:https?://)?(?:[\w-]+\.)+[a-z]{2,}/\S+", re.IGNORECASE)
+
+
+def _linked_movie(db: Database, link: str) -> dict[str, Any]:
+    """The movie on a page of a site that one of the YAML scrapers can read."""
+    link = link if link.lower().startswith("http") else f"https://{link}"
+    address = re.sub(r"^https?://(?:www\.)?", "", link, flags=re.IGNORECASE).lower()
+    for s in db.list_scrapers():
+        if s["type"] != "YAML" or not any(address.startswith(p) for p in movie_page_patterns(s["source"])):
+            continue
+        found = _yaml_exec_only(s["source"], "search", link) or _yaml_exec_only(s["source"], "movie_by_url", link)
+        movie = found[0] if found else fetch_scene_by_url_yaml(s["source"], link)
+        if not movie or not movie.get("title"):
+            raise ValueError(f"No movie found on this {s['name']} page")
+        return {**movie, "scraper_db_id": s["id"], "scraper_id": link}
+    raise ValueError("This link is not supported. Paste the address of a movie page on iafd.com")
+
+
+def search_movies(db: Database, query: str, scraper_name: str = "ALL", year: int | None = None) -> list[dict[str, Any]]:
+    """Search by title, best match first, or read the movie page behind a link."""
+    if _LINK.fullmatch(query.strip()):
+        return [_linked_movie(db, query.strip())]
     query = _sanitize_query(query)
     if not query:
         return []
@@ -85,7 +107,13 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
         except Exception as exc:
             log("WARN", "scraper", f"Search failed on {s['name']}: {exc}")
             continue
-    return results[:30]
+    # Sites list common titles alphabetically, so the right one can be far down
+
+    def _score(item: dict[str, Any]) -> int:
+        names = [item.get("title") or "", *(item.get("aka") or [])]
+        return max(score_title(query, year, name, item.get("year")) for name in names)
+
+    return sorted(results, key=_score, reverse=True)[:60]
 
 
 def search_one(s: dict[str, Any], query: str) -> list[dict[str, Any]]:

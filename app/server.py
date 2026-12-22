@@ -484,7 +484,10 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         if path == "/api/scrapers/search":
-            items = search_movies(self.server.db, q("q"), q("scraper", "ALL"))
+            try:
+                items = search_movies(self.server.db, q("q"), q("scraper", "ALL"), _int(q("year")) or None)
+            except Exception as exc:  # only for links: a title search reports its errors in the log
+                return self._send_json({"error": str(exc)}, 400)
             return self._send_json({"items": items})
 
         if path == "/api/scrapers/search-performers":

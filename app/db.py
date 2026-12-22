@@ -408,6 +408,10 @@ class Database:
                 # Earlier versions preferred the largest cover: look again on the sites that are preferred now
                 conn.execute("UPDATE movies SET improve_sources = ''")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('cover_order', ?)", (json.dumps(COVER_ORDER),))
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'full_title_search'").fetchone():
+                # Earlier versions saw only the first 50 titles on IAFD: search again for what was not found
+                conn.execute("UPDATE movies SET scraped_at = '' WHERE match_status = 'missing'")
+                conn.execute("INSERT INTO settings (key, value) VALUES ('full_title_search', 'true')")
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")

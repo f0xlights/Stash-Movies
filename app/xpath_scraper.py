@@ -57,6 +57,17 @@ def _load_yaml(path_str: str) -> dict[str, Any]:
     return yaml.safe_load(p.read_text(encoding="utf-8")) or {}
 
 
+def movie_page_patterns(path_str: str) -> list[str]:
+    """The addresses of movie pages that a scraper can read, like "iafd.com/title.rme/"."""
+    try:
+        spec = _load_yaml(path_str)
+    except Exception:
+        return []  # one broken file must not stop the others
+    entries = [e for key in ("groupByURL", "movieByURL", "sceneByURL") for e in spec.get(key) or [] if isinstance(e, dict)]
+    urls = [str(u) for e in entries for u in e.get("url") or []]
+    return [re.sub(r"^(?:https?://)?(?:www\.)?", "", u, flags=re.IGNORECASE).lower() for u in urls if "/" in u or "." in u]
+
+
 def _fetch_html(url: str, timeout: int = 18) -> str:
     resp = net.get(url, headers=_HEADERS, timeout=timeout, allow_redirects=True)
     if resp.status_code >= 400:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import html as htmllib
 import re
 import struct
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import requests
+from PIL import Image
 from lxml import html as lxml_html
 
 from .logger import log
@@ -28,6 +30,7 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 MAX_IMAGE_BYTES = 15_000_000
+SAME_PICTURE_BITS = 24  # of 256. Different covers differ by about 100
 ADMP = "AdultDVDMarketplace"
 JEEDOO = "jeedoo.com"
 JEEDOO_HOME = "https://www.jeedoo.com/"
@@ -180,6 +183,24 @@ def image_info(data: bytes) -> tuple[str, int, int] | None:
     except (struct.error, IndexError):
         pass
     return None
+
+
+def picture_hash(data: bytes) -> int | None:
+    """A 256-bit fingerprint that stays nearly the same when a picture is resized or compressed again."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            pixels = list(img.convert("L").resize((17, 16), Image.Resampling.LANCZOS).tobytes())
+    except Exception:
+        return None
+    bits = 0
+    for y in range(16):
+        for x in range(16):
+            bits = bits << 1 | (pixels[y * 17 + x] > pixels[y * 17 + x + 1])
+    return bits
+
+
+def same_picture(a: int | None, b: int | None) -> bool:
+    return a is not None and b is not None and (a ^ b).bit_count() <= SAME_PICTURE_BITS
 
 
 def fetch_image(url: str) -> tuple[bytes, str, int, int]:

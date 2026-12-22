@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import random
 import struct
 import sys
 import tempfile
@@ -17,6 +19,8 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app import autoscrape, image_search, scrapers, server as server_mod  # noqa: E402
+from PIL import Image  # noqa: E402
+
 from app.db import Database  # noqa: E402
 from app.logger import get_tasks  # noqa: E402
 from app.matching import ACCEPT_SCORE, confident, rank, score_title, search_queries  # noqa: E402
@@ -261,6 +265,41 @@ class AutoScrapeTests(unittest.TestCase):
         self.assertEqual(self.db.get_movie(still)["poster_url"], "")
         movie = self.db.get_movie(plain)
         self.assertEqual((movie["poster_url"], movie["match_status"]), ("", "review"))
+
+    def _drawn_cover(self, title: str, url: str, seed: int, width: int = 400, quality: int = 90) -> dict:
+        rng = random.Random(seed)
+        img = Image.new("L", (8, 12))
+        img.putdata([rng.randrange(256) for _ in range(96)])
+        out = io.BytesIO()
+        img.resize((width, width * 3 // 2), Image.Resampling.BICUBIC).convert("RGB").save(out, "JPEG", quality=quality)
+        self.images[url] = out.getvalue()
+        return {"title": title, "image_url": url, "thumbnail_url": url, "source": "x"}
+
+    def test_repeated_listings_of_the_first_volume_need_no_choice(self) -> None:
+        mid = self._add("Shift #1", 2003)
+        self.sites["jeedoo.com"] = [
+            self._drawn_cover("Shift", f"http://j/{i}", 1, width, quality)
+            for i, (width, quality) in enumerate([(400, 90), (200, 60), (300, 75), (400, 40)])
+        ]
+        self._wait(self.scraper.start())
+        movie = self.db.get_movie(mid)
+        self.assertTrue(movie["poster_url"].startswith("/assets/posters/"))
+        self.assertNotEqual(movie["match_status"], "review")
+
+    def test_only_different_covers_are_offered(self) -> None:
+        mid = self._add("Shift #1", 2003)
+        self.sites["jeedoo.com"] = [self._drawn_cover("Shift", f"http://j/{i}", seed) for i, seed in enumerate((1, 1, 2, 2))]
+        self._wait(self.scraper.start())
+        self.assertEqual([c["image_url"] for c in self.db.get_candidates(mid)[1]], ["http://j/0", "http://j/2"])
+
+    def test_choices_saved_by_earlier_versions_are_cleaned(self) -> None:
+        mid = self._add("Shift #1", 2003)
+        covers = [self._drawn_cover("Shift", f"http://j/{i}", 1) for i in range(4)]
+        self.db.set_match(mid, match_status="review", cover_candidates_json=json.dumps(covers), scraped_at="9999", cover_searched_at="9999")
+        self._wait(self.scraper.start())
+        movie = self.db.get_movie(mid)
+        self.assertEqual(movie["match_status"], "matched")
+        self.assertTrue(movie["poster_url"])
 
     def test_run_stops_when_no_source_answers(self) -> None:
         for n in range(1, 9):

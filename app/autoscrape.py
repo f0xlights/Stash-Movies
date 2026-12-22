@@ -20,6 +20,8 @@ from .image_search import (
     Pacer,
     fetch_image,
     larger_cover_url,
+    picture_hash,
+    same_picture,
     save_cover,
 )
 from .logger import finish_task, log, start_task, update_task
@@ -153,8 +155,9 @@ class AutoScraper:
         if ids:
             log("INFO", "auto-scrape", f"Database saved as {self.db.backup()}")
         update_task(tid, total=len(ids), detail="Starting")
+        rechecked = self._recheck_reviews() if automatic else 0
 
-        counts = {"matched": 0, "review": 0, "missing": 0, "covers": 0, "failed": 0}
+        counts = {"matched": 0, "review": 0, "missing": 0, "covers": rechecked, "failed": 0}
         summary = lambda: (
             f"{counts['matched']} matched, {counts['covers']} covers added, {counts['review']} to review, "
             f"{counts['missing']} not found" + (f", {counts['failed']} failed (see logs)" if counts["failed"] else "")
@@ -252,7 +255,7 @@ class AutoScraper:
             self.db.set_match(
                 movie_id,
                 match_status=status,
-                cover_candidates_json=json.dumps([] if cover_added else covers[:12]),
+                cover_candidates_json=json.dumps([] if cover_added else [{**c, "compared": True} for c in covers[:12]]),
                 # A source that was down is tried again on the next run
                 **({"cover_searched_at": now} if cover_added or complete else {}),
             )
@@ -337,7 +340,73 @@ class AutoScraper:
             self.db.update_movie(movie["id"], {"poster_url": url, "poster_path": path})
             log("INFO", "cover", f"Added a {width} px cover to '{movie['title']}'")
             return True, [], True
-        return False, sorted(candidates, key=lambda c: -c["score"]), complete
+        if self._stop.is_set():
+            return False, candidates, False
+        candidates = self._distinct_covers(sorted(candidates, key=lambda c: -c["score"]))
+        if self._use_only_cover(movie, candidates):
+            return True, [], True
+        return False, candidates, complete
+
+    def _distinct_covers(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Shops list the same disc several times. Keep each picture once, so there is a real choice."""
+        by_url: dict[str, dict[str, Any]] = {}
+        for c in candidates:
+            by_url.setdefault(c["image_url"], c)
+        candidates = list(by_url.values())
+        if len(candidates) < 2:
+            return candidates
+        kept: list[tuple[int | None, dict[str, Any]]] = []
+        for c in candidates:
+            fingerprint = None
+            if not self._stop.is_set():
+                {JEEDOO: self._jeedoo_pace, ADMP: self._admp_pace}.get(c["source"], self._source_pace).wait(self._stop)
+                try:
+                    fingerprint = picture_hash(fetch_image(c["thumbnail_url"])[0])
+                except Exception as exc:
+                    log("WARN", "cover", f"Could not compare a cover from {c['source']}: {exc}")
+            if not any(same_picture(fingerprint, other) for other, _ in kept):
+                kept.append((fingerprint, c))
+        return [c for _, c in kept]
+
+    def _use_only_cover(self, movie: dict[str, Any], candidates: list[dict[str, Any]]) -> bool:
+        """The first volume is often listed without its number: use that cover if there is only one."""
+        ours = parse_title(movie["title"])
+        same = [c for c in candidates if parse_title(c["title"]).words == ours.words]
+        if ours.number != 1 or len(same) != 1:
+            return False
+        try:
+            data, ext, width, height = fetch_image(same[0]["image_url"])
+        except Exception as exc:
+            log("WARN", "cover", f"Could not download a cover for '{movie['title']}': {exc}")
+            return False
+        if width >= height or width < MIN_COVER_WIDTH:
+            return False
+        path = save_cover(self.db.posters_dir, movie["id"], same[0]["image_url"], data, ext)
+        self.db.update_movie(movie["id"], {"poster_url": same[0]["image_url"], "poster_path": path})
+        log("INFO", "cover", f"Added the only cover found to '{movie['title']}'")
+        return True
+
+    def _recheck_reviews(self) -> int:
+        """Remove repeated covers from choices saved by earlier versions. Returns the covers added."""
+        added = 0
+        for movie in self.db.list_review():
+            covers = movie["cover_candidates"]
+            if self._stop.is_set():
+                break
+            if not covers or movie["poster_url"] or all(c.get("compared") for c in covers):
+                continue
+            covers = self._distinct_covers(covers)
+            if self._stop.is_set():
+                break
+            used = self._use_only_cover(movie, covers)
+            added += used
+            waiting = movie["candidates"] or not used
+            self.db.set_match(
+                movie["id"],
+                match_status="review" if waiting else "matched",
+                cover_candidates_json=json.dumps([] if used else [{**c, "compared": True} for c in covers]),
+            )
+        return added
 
     def _search_covers(self, source: str, movie: dict[str, Any]) -> list[dict[str, Any]]:
         queries = search_queries(movie["title"])

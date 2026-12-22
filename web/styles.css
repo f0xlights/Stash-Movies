@@ -163,6 +163,8 @@ td.right, th.right { text-align: right; }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); font-size: 12px; cursor: pointer; }
 .chip:hover { border-color: var(--primary); }
 .list-item { padding: 11px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.list-item.cover-site { align-items: center; padding: 4px 12px; gap: 4px; }
+.icon-btn:disabled { opacity: 0.3; cursor: default; background: transparent; }
 .list-item.excluded { opacity: 0.65; }
 .list-item.excluded .folder-path { text-decoration: line-through; }
 

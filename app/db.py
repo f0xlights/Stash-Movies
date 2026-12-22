@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import net
-from .image_search import image_info
+from .image_search import COVER_ORDER, image_info
 from .matching import ACCEPT_SCORE, parse_title, score_title, series_name
 
 _lock = threading.Lock()
@@ -40,11 +40,12 @@ TAG_SYNONYMS = {
 DEFAULT_SETTINGS = {
     "auto_scrape": True,
     "scan_interval_hours": 24,
-    "cover_sources": ["TPDB", "jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN"],
+    "cover_sources": list(COVER_ORDER),  # the ones switched on
+    "cover_order": list(COVER_ORDER),  # all of them, the preferred one first
     "improve_covers": True,
     "proxy": net.DEFAULT_PROXY,
 }
-SMALL_COVER_WIDTH = 500  # narrower covers look blurred on the movie page
+SMALL_COVER_WIDTH = 300  # narrower covers look blurred on the movie page
 GENDERS = {"woman": "Female", "female": "Female", "f": "Female", "man": "Male", "male": "Male", "m": "Male",
            "transgender_female": "Trans", "transgender_male": "Trans", "trans": "Trans", "transsexual": "Trans"}
 NO_POSTER = "COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = ''"
@@ -403,6 +404,10 @@ class Database:
                     """
                 )
             self._move_old_wishlist(conn)
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'cover_order'").fetchone():
+                # Earlier versions preferred the largest cover: look again on the sites that are preferred now
+                conn.execute("UPDATE movies SET improve_sources = ''")
+                conn.execute("INSERT INTO settings (key, value) VALUES ('cover_order', ?)", (json.dumps(COVER_ORDER),))
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
@@ -1792,6 +1797,16 @@ class Database:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
             conn.commit()
 
+    def set_cover_order(self, order: list[Any]) -> None:
+        """Save the preferred order of the cover sites. Sites that are missing from it go last."""
+        order = list(dict.fromkeys([*(s for s in order if s in COVER_ORDER), *COVER_ORDER]))
+        if order == self.get_settings()["cover_order"]:
+            return
+        self.set_setting("cover_order", order)
+        with _lock, self.connect() as conn:  # a site that was less preferred may now have the better cover
+            conn.execute("UPDATE movies SET improve_sources = ''")
+            conn.commit()
+
     # ---------- Backups ----------
     def backup(self) -> str:
         """Copy the database to /config/backups and keep the latest copies."""
@@ -1938,19 +1953,16 @@ class Database:
                 ).fetchall()
             ]
 
-    def movies_to_improve(self, sources: list[str], good_width: int) -> list[dict[str, Any]]:
-        """Movies with a small cover or without a back cover, that were not searched on all these sites yet."""
+    def covers_to_improve(self) -> list[dict[str, Any]]:
+        """What is known about the cover of every movie that has one and is not waiting for a choice."""
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, title, year, organized, poster_url, poster_path, poster_width, back_path, improve_sources FROM movies
-                WHERE poster_path != '' AND match_status != 'review'
-                  AND ((organized = 0 AND poster_width < ?) OR COALESCE(back_path, '') = '')
-                ORDER BY poster_width >= 500 AND COALESCE(back_path, '') != '', poster_width, id DESC
-                """,
-                (good_width,),
+                SELECT id, title, organized, poster_url, poster_width, COALESCE(back_path, '') AS back_path, improve_sources
+                FROM movies WHERE poster_path != '' AND match_status != 'review' ORDER BY id DESC
+                """
             ).fetchall()
-        return [dict(r) for r in rows if not set(sources) <= set((r["improve_sources"] or "").split("|"))]
+        return [dict(r) for r in rows]
 
     def unify_series_titles(self) -> int:
         """Write the volumes of a series in one way: "Title 2" becomes "Title #2" when other volumes have the #."""

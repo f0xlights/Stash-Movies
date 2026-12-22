@@ -10,6 +10,7 @@ import struct
 import threading
 import time
 import urllib.parse
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,8 @@ EMPIRE = "Adult Empire"
 AEBN = "AEBN"
 PROXY_ONLY = (EMPIRE, AEBN)
 JEEDOO = "jeedoo.com"
+# The preferred order of the cover sites until the user changes it. The best looking scans are not the largest ones
+COVER_ORDER = (AEBN, EMPIRE, "TPDB", JEEDOO, ADMP)
 JEEDOO_HOME = "https://www.jeedoo.com/"
 # AdultDVDMarketplace serves these two sizes of the same scan: 200 px and 800 px wide
 _ADMP_SMALL = "/ivd_med_front_image/"
@@ -45,6 +48,15 @@ _ADMP_LARGE = "/ivd_large_front_image/"
 
 def larger_cover_url(url: str) -> str:
     return url.replace(_ADMP_SMALL, _ADMP_LARGE)
+
+
+def cover_site(url: str) -> str:
+    """The site a cover came from, or "" if it is not one of the cover sites."""
+    if _ADMP_LARGE in url or _ADMP_SMALL in url:
+        return ADMP
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    names = {"aebn.net": AEBN, "adultempire.com": EMPIRE, "theporndb.net": "TPDB", "jeedoo.com": JEEDOO}
+    return next((site for name, site in names.items() if host == name or host.endswith(f".{name}")), "")
 
 
 def back_cover_url(url: str) -> str:
@@ -156,8 +168,7 @@ def search_aebn(query: str) -> list[dict[str, Any]]:
     return parse_aebn(_get(AEBN_SEARCH, params={"query": query}, cookies={"ageGated": "true"}).text)
 
 
-# In the order they are searched: the sites with the largest covers first
-COVER_SOURCES = {ADMP: search_admp, JEEDOO: search_jeedoo, EMPIRE: search_empire, AEBN: search_aebn}
+COVER_SOURCES = {AEBN: search_aebn, EMPIRE: search_empire, JEEDOO: search_jeedoo, ADMP: search_admp}
 
 
 def test_sites() -> list[dict[str, Any]]:
@@ -196,7 +207,7 @@ def _cover(title: str, url: str, thumbnail: str, source: str, size: tuple[int, i
     }
 
 
-def search_cover_images(query: str, limit: int = 36) -> dict[str, Any]:
+def search_cover_images(query: str, order: Sequence[str] = COVER_ORDER, limit: int = 36) -> dict[str, Any]:
     """Search every source at once. A source that fails is reported and does not hide the others."""
     query = _clean_query(query)
     if not query:
@@ -219,9 +230,9 @@ def search_cover_images(query: str, limit: int = 36) -> dict[str, Any]:
     words = parse_title(query).words
 
     def _order(item: dict[str, Any]) -> tuple[int, bool, int]:
-        # Exact titles first, then the other volumes of the series, then the largest images.
+        # Exact titles first, then the other volumes of the series, then the preferred sites.
         # Sorting is stable, so each site's own order is kept
-        return -score_title(query, None, item["title"], None), parse_title(item["title"]).words != words, -item["width"]
+        return -score_title(query, None, item["title"], None), parse_title(item["title"]).words != words, order.index(item["source"])
 
     unique.sort(key=_order)
     return {"items": unique[:limit], "errors": errors}

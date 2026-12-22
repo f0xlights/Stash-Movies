@@ -17,12 +17,13 @@ from typing import Any
 import requests
 
 from . import net
-from .db import Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
+from .db import SMALL_COVER_WIDTH, Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
 from .image_search import (
     COVER_SOURCES,
     PROXY_ONLY,
     Pacer,
     back_cover_url,
+    cover_site,
     fetch_image,
     larger_cover_url,
     picture_hash,
@@ -36,10 +37,7 @@ from .scrapers import _scraper_allows, fetch_movie_preview, find_movie, search_p
 from .transcode import prune_previews
 
 RETRY_AFTER = timedelta(days=30)
-GOOD_COVER_WIDTH = 400  # stop looking for a better cover from here on
 MIN_COVER_WIDTH = 150
-SHARP_COVER_WIDTH = 700  # covers below this are compared with the ones on other sites
-BETTER_COVER_RATIO = 1.2  # how much wider a cover must be to replace the same picture
 MAX_FAILURES = 5  # movies in a row that no source answered for
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
 
@@ -344,13 +342,10 @@ class AutoScraper:
         self, movie: dict[str, Any], posters: list[dict[str, Any]]
     ) -> tuple[bool, list[dict[str, Any]], bool]:
         """Returns (saved, covers to choose from, whether every source answered)."""
-        enabled = self.db.get_settings()["cover_sources"]
         complete = True
         candidates: list[dict[str, Any]] = []
         best: tuple[int, str, bytes, str] | None = None  # (width, url, data, extension)
-        for source in ("TPDB", *self.cover_sources()):
-            if source not in enabled:
-                continue
+        for source in self.cover_order():
             if self._stop.is_set():
                 complete = False
                 break
@@ -376,8 +371,8 @@ class AutoScraper:
                 continue  # a scene still or a placeholder, not a front cover
             if not best or width > best[0]:
                 best = (width, sure["image_url"], data, ext)
-            if width >= GOOD_COVER_WIDTH:
-                break
+            if width >= SMALL_COVER_WIDTH:
+                break  # the sites that follow are less preferred
         if best:
             width, url, data, ext = best
             path = save_cover(self.db.posters_dir, movie["id"], url, data, ext)
@@ -452,25 +447,48 @@ class AutoScraper:
             )
         return added
 
-    def cover_sources(self) -> list[str]:
-        """The cover sites that are switched on and can be reached."""
-        enabled = self.db.get_settings()["cover_sources"]
-        return [s for s in COVER_SOURCES if s in enabled and (s not in PROXY_ONLY or net.proxy_enabled())]
+    def cover_order(self) -> list[str]:
+        """The cover sites that are switched on and can be reached, the preferred one first."""
+        settings = self.db.get_settings()
+        enabled = settings["cover_sources"]
+        return [s for s in settings["cover_order"] if s in enabled and (s not in PROXY_ONLY or net.proxy_enabled())]
 
     # ---------- Better covers and back covers ----------
+    @staticmethod
+    def _rank(url: str, order: list[str]) -> int:
+        """The place of a cover's site in the preferred order. 0 is the best."""
+        site = cover_site(url)
+        return order.index(site) if site in order else len(order)
+
+    def _sites_to_search(self, movie: dict[str, Any], order: list[str]) -> list[str]:
+        """The sites that may have a better front than the current one, or the back if it is missing."""
+        sites = order
+        if movie["back_path"]:
+            if movie["organized"] or not movie["poster_url"]:
+                return []  # nothing to replace: the movie is finished, or the cover was uploaded
+            if movie["poster_width"] >= SMALL_COVER_WIDTH:
+                sites = order[: self._rank(movie["poster_url"], order)]
+        done = (movie["improve_sources"] or "").split("|")
+        return [s for s in sites if s in COVER_SOURCES and s not in done]
+
     def improve_cover(
         self, movie_id: int, skip: set[str] | None = None, sources: list[str] | None = None
     ) -> tuple[bool, bool]:
-        """Look for the same front cover in a larger size, and for its back, on several sites at once.
+        """Look for the same front cover on a preferred site, and for its back, on several sites at once.
 
         Only the same picture is accepted, so a cover is never replaced by the one of another movie or edition.
-        Returns (larger cover saved, back cover saved). Sites that fail are added to skip.
+        Returns (front cover replaced, back cover saved). Sites that fail are added to skip.
         """
         movie = self.db.get_movie(movie_id)
         front = self.db.cover_file(movie_id)
         current = picture_hash(front) if front else None
-        sources = [s for s in (sources or self.cover_sources()) if s not in (skip or ())]
-        if not movie or current is None or not sources:
+        if not movie or current is None:
+            return False, False
+        order = self.cover_order()
+        url, old_back = self.db.cover_url(movie_id), self.db.back_file_name(movie_id)
+        wanted = self._sites_to_search({**movie, "poster_url": url, "back_path": old_back}, order)
+        sources = [s for s in wanted if (sources is None or s in sources) and s not in (skip or ())]
+        if not sources:
             return False, False
 
         def _same_cover(source: str) -> tuple[int, str, bytes, str] | None:
@@ -502,19 +520,27 @@ class AutoScraper:
                     skip.add(source)
         if self._stop.is_set():
             return False, False
-        covers.sort(key=lambda c: -c[0])
-        best = covers[0] if covers and covers[0][0] >= width * BETTER_COVER_RATIO else None
-        if best and not movie["organized"]:
-            back = {"back_url": movie["back_url"], "back_path": self.db.back_file_name(movie_id)}
+        covers.sort(key=lambda c: (c[0] < SMALL_COVER_WIDTH, self._rank(c[1], order)))
+        best = covers[0] if covers and url and not movie["organized"] else None
+        if best:
+            preferred = best[0] >= SMALL_COVER_WIDTH and self._rank(best[1], order) < self._rank(url, order)
+            if not preferred and not (width < SMALL_COVER_WIDTH and best[0] > width):
+                best = None
+        if best:
+            back = {"back_url": movie["back_url"], "back_path": old_back}
             path = save_cover(self.db.posters_dir, movie_id, best[1], best[2], best[3])
             self.db.update_movie(movie_id, {"poster_url": best[1], "poster_path": path})
             self.db.set_match(movie_id, **back)
-            log("INFO", "cover", f"Replaced the {width} px cover of '{movie['title']}' with a {best[0]} px one")
-        else:
-            best = None
+            log("INFO", "cover", f"Replaced the cover of '{movie['title']}' with the one from {cover_site(best[1])}")
         back_saved = False
-        if not movie["back_url"]:
-            back_saved = any(save_back_cover(self.db, movie_id, url) for _, url, _, _ in covers)
+        # A new front brings its own back. The old back stays if the site has none
+        for _, front_url, _, _ in covers[:1] if best and old_back else covers if not old_back else []:
+            try:
+                back_saved = save_back_cover(self.db, movie_id, front_url)
+            except Exception as exc:
+                log("WARN", "cover", f"Could not save the back cover of '{movie['title']}': {exc}")
+            if back_saved:
+                break
         done = set((movie["improve_sources"] or "").split("|")) | searched
         self.db.set_match(movie_id, improve_sources="|".join(sorted(done - {""})))
         return bool(best), back_saved
@@ -542,19 +568,21 @@ class AutoScraper:
                     continue  # tried again on the next run
             self.db.set_match(movie["id"], back_checked_url=movie["poster_url"])
 
-        sources = self.cover_sources()
-        movies = self.db.movies_to_improve(sources, SHARP_COVER_WIDTH) if sources else []
+        order = self.cover_order()
+        sources = [s for s in order if s in COVER_SOURCES]
+        movies = [m for m in self.db.covers_to_improve() if self._sites_to_search(m, order)]
+        movies.sort(key=lambda m: (m["poster_width"] >= SMALL_COVER_WIDTH, -self._rank(m["poster_url"], order)))
         failing = dict.fromkeys(sources, 0)
         started = time.monotonic()
         for i, movie in enumerate(movies):
             self._run_requested(tid)
-            active = [s for s in sources if failing[s] < MAX_FAILURES]
-            if waiting() or not active:
+            if waiting() or all(count >= MAX_FAILURES for count in failing.values()):
                 break
+            active = [s for s in self._sites_to_search(movie, order) if failing[s] < MAX_FAILURES]
             left = f", {_duration((time.monotonic() - started) / i * (len(movies) - i))} left" if i >= 5 else ""
             update_task(
                 tid, done=i, total=len(movies),
-                detail=f"Looking for larger and back covers{left}. {better} larger, {backs} backs so far. {summary}",
+                detail=f"Looking for better and back covers{left}. {better} better, {backs} backs so far. {summary}",
             )
             failed: set[str] = set()
             res = self.improve_cover(movie["id"], failed, active)

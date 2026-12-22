@@ -18,7 +18,7 @@ from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
-from .image_search import COVER_SOURCES, PROXY_ONLY, download_cover_image, fetch_image, search_cover_images, test_sites
+from .image_search import COVER_ORDER, PROXY_ONLY, download_cover_image, fetch_image, search_cover_images, test_sites
 from .logger import clear_logs, dismiss_task, finish_task, get_logs, get_tasks, log, start_task, visible_tasks
 from .repo_scrapers import (
     check_repo_updates,
@@ -501,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": self.server.db.list_scraper_repos()})
 
         if path == "/api/images/search":
-            return self._send_json(search_cover_images(q("q")))
+            return self._send_json(search_cover_images(q("q"), self.server.db.get_settings()["cover_order"]))
 
         m = re.fullmatch(r"/api/scraper-repos/(\d+)/items", path)
         if m:
@@ -861,7 +861,9 @@ class Handler(BaseHTTPRequestHandler):
                     # The sites that needed it are now of use
                     db.set_setting("cover_sources", list(dict.fromkeys([*before["cover_sources"], *PROXY_ONLY])))
             if isinstance(body.get("cover_sources"), list):
-                db.set_setting("cover_sources", [c for c in ("TPDB", *COVER_SOURCES) if c in body["cover_sources"]])
+                db.set_setting("cover_sources", [c for c in COVER_ORDER if c in body["cover_sources"]])
+            if isinstance(body.get("cover_order"), list):
+                db.set_cover_order(body["cover_order"])
             return self._send_json(_public_settings(db.get_settings()))
 
         m = re.fullmatch(r"/api/performers/(\d+)", path)

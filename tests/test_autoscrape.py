@@ -91,8 +91,8 @@ class CoverSearchTests(unittest.TestCase):
         self.assertEqual(
             [(i["source"], i["image_url"]) for i in res["items"][:2]],
             [
-                ("AdultDVDMarketplace", "https://x.test/images/ivd_large_front_image/1.jpg"),
                 ("jeedoo.com", "https://img1.jeedoo.com/600/5.webp"),
+                ("AdultDVDMarketplace", "https://x.test/images/ivd_large_front_image/1.jpg"),
             ],
         )
         self.assertIn("https://vod.jeedoo.com/600/6_1.webp", [i["image_url"] for i in res["items"]])
@@ -117,7 +117,7 @@ class CoverSearchTests(unittest.TestCase):
         self.assertEqual(image_search.back_cover_url("https://vod.jeedoo.com/600/6_1.webp"), "")
 
     def test_other_volumes_come_before_unrelated_titles(self) -> None:
-        items = [image_search._cover(t, f"http://x/{t}", "", "x", (w, 1)) for t, w in (("Other", 900), ("Shift 9", 200), ("The Shift 2", 200))]
+        items = [image_search._cover(t, f"http://x/{t}", "", "jeedoo.com", (w, 1)) for t, w in (("Other", 900), ("Shift 9", 200), ("The Shift 2", 200))]
         with mock.patch.dict(image_search.COVER_SOURCES, {"jeedoo.com": lambda q: items, "AdultDVDMarketplace": lambda q: []}):
             found = image_search.search_cover_images("Shift 2")["items"]
         self.assertEqual([i["title"] for i in found], ["The Shift 2", "Shift 9", "Other"])
@@ -229,7 +229,7 @@ class AutoScrapeTests(unittest.TestCase):
                 return exc.code, json.load(exc)
 
     # ---------- Tests ----------
-    def test_metadata_and_largest_cover_are_filled_in(self) -> None:
+    def test_metadata_and_cover_are_filled_in(self) -> None:
         mid = self._add("Shift #2", 2005)
         self.db.update_movie(mid, {"director": "Typed By Hand"})
         self.sites["iafd"] = [
@@ -565,9 +565,70 @@ class AutoScrapeTests(unittest.TestCase):
         self.assertEqual(self.db.get_movie(other)["back_url"], "")
         self.assertEqual(self.db.movies_without_back(), [])
 
+    AEBN = "https://pic.aebn.net/{}_xlf.jpg"
+
+    def _proxy_on(self) -> None:
+        self.db.set_setting("proxy", {**net.DEFAULT_PROXY, "enabled": True, "host": "10.0.0.1", "port": 1080})
+        self.db.apply_proxy()
+
+    def test_the_first_site_in_the_order_is_used_whatever_its_size(self) -> None:
+        self._proxy_on()
+        for title, order, width in (("Shift #2", ["AEBN"], 380), ("Shift #3", ["AdultDVDMarketplace"], 800)):
+            self.db.set_cover_order(order)
+            name = title.replace("#", "")
+            self.sites["AEBN"] = [self._drawn_cover(name, self.AEBN.format(title[-1]), 1, 380)]
+            self.sites["AdultDVDMarketplace"] = [self._drawn_cover(name, self.A_FRONT.format(title[-1]), 1, 800)]
+            mid = self._add(title, 2005)
+            self.db.set_setting("improve_covers", False)
+            self._wait(self.scraper.start())
+            self.assertEqual(self.db.get_movie(mid)["poster_width"], width)
+
+    def test_a_preferred_site_replaces_a_larger_cover_and_its_back(self) -> None:
+        self._proxy_on()
+        mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        self._drawn_cover("", self.A_BACK.format(1), 7, 800)
+        self.sites["AEBN"] = [self._drawn_cover("Shift 2", self.AEBN.format(2), 1, 380)]
+        self._drawn_cover("", self.AEBN.format(2).replace("_xlf", "_xlb"), 7, 380)
+        self._wait(self.scraper.start())
+        self.assertEqual(self.db.cover_url(mid), self.AEBN.format(2))
+        self.assertIn("_xlb", self._back_url(mid))
+        # Another order brings the other one back
+        self.sites["AdultDVDMarketplace"] = [self._drawn_cover("Shift 2", self.A_FRONT.format(1), 1, 800)]
+        self._request("PATCH", "/api/settings", {"cover_order": ["AdultDVDMarketplace", "nonsense"]})
+        self.assertEqual(self.db.get_settings()["cover_order"][:2], ["AdultDVDMarketplace", "AEBN"])
+        self._wait(self.scraper.start())
+        self.assertEqual(self.db.cover_url(mid), self.A_FRONT.format(1))
+
+    def test_uploaded_and_organized_covers_are_kept(self) -> None:
+        self._proxy_on()
+        uploaded = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        organized = self._with_cover("Shift #3", self.A_FRONT.format(1), 1, 800)
+        with self.db.connect() as conn:
+            conn.execute("UPDATE movies SET poster_url = '' WHERE id = ?", (uploaded,))
+            conn.execute("UPDATE movies SET organized = 1 WHERE id = ?", (organized,))
+            conn.commit()
+        self.sites["AEBN"] = [self._drawn_cover(f"Shift {n}", self.AEBN.format(n), 1, 380) for n in (2, 3)]
+        self._wait(self.scraper.start())
+        self.assertEqual([self.db.get_movie(i)["poster_width"] for i in (uploaded, organized)], [800, 800])
+
+    def _back_url(self, mid: int) -> str:
+        with self.db.connect() as conn:
+            return conn.execute("SELECT back_url FROM movies WHERE id = ?", (mid,)).fetchone()[0]
+
+    def test_update_looks_again_for_covers(self) -> None:
+        mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)
+        self.db.set_match(mid, improve_sources="AEBN")
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'cover_order'")
+            conn.commit()
+        db = Database(self.db.posters_dir.parent)
+        self.assertEqual(db.covers_to_improve()[0]["improve_sources"], "")
+        db.set_match(mid, improve_sources="AEBN")
+        self.assertEqual(Database(db.posters_dir.parent).covers_to_improve()[0]["improve_sources"], "AEBN")
+
     def test_same_cover_in_a_larger_size_replaces_a_small_one(self) -> None:
-        mid = self._with_cover("Shift #2", "http://t/small", 1, 300)
-        wrong = self._with_cover("Shift #3", "http://t/other", 5, 300)
+        mid = self._with_cover("Shift #2", "http://t/small", 1, 200)
+        wrong = self._with_cover("Shift #3", "http://t/other", 5, 200)
         self.sites["AdultDVDMarketplace"] = [
             self._drawn_cover("Shift 2", self.A_FRONT.format(8), 9, 800),  # another edition
             self._drawn_cover("Shift 2", self.A_FRONT.format(9), 1, 800),
@@ -578,10 +639,15 @@ class AutoScrapeTests(unittest.TestCase):
         movie = self.db.get_movie(mid)
         self.assertEqual((movie["poster_width"], self.db.cover_url(mid)), (800, self.A_FRONT.format(9)))
         self.assertTrue(movie["back_url"])
-        self.assertEqual(self.db.get_movie(wrong)["poster_width"], 300)
-        sources = self.scraper.cover_sources()
-        self.assertEqual(self.db.movies_to_improve(sources, 700), [])
-        self.assertEqual(len(self.db.movies_to_improve([*sources, "AEBN"], 700)), 1)  # a new site is worth a look
+        self.assertEqual(self.db.get_movie(wrong)["poster_width"], 200)
+
+        def left() -> dict[int, list[str]]:
+            order = self.scraper.cover_order()
+            return {m["id"]: self.scraper._sites_to_search(m, order) for m in self.db.covers_to_improve()}
+
+        self.assertEqual(left(), {mid: [], wrong: []})
+        self._proxy_on()  # new sites are worth a look
+        self.assertEqual(left(), {mid: ["AEBN", "Adult Empire"], wrong: ["AEBN", "Adult Empire"]})
 
     def test_every_site_is_searched_once(self) -> None:
         self._with_cover("Shift #2", "http://t/2", 1, 300)
@@ -600,7 +666,7 @@ class AutoScrapeTests(unittest.TestCase):
 
     # ---------- Proxy ----------
     def test_proxy_settings(self) -> None:
-        self.assertNotIn("AEBN", self.scraper.cover_sources())
+        self.assertNotIn("AEBN", self.scraper.cover_order())
         with self.assertRaises(net.ProxyRequired):
             net.proxies_for("https://straight.aebn.com/x")
         form = {"enabled": True, "type": "socks5", "host": "10.0.0.1", "port": "1080", "username": "u@x", "password": "p:1"}
@@ -610,7 +676,7 @@ class AutoScrapeTests(unittest.TestCase):
         self.assertEqual(net.proxies_for("https://www.adultempire.com/")["https"], "socks5h://u%40x:p%3A1@10.0.0.1:1080")
         self.assertIsNone(net.proxies_for("https://www.iafd.com/"))
         self.assertIsNone(net.proxies_for("https://notaebn.com/"))
-        self.assertIn("AEBN", self.scraper.cover_sources())
+        self.assertEqual(self.scraper.cover_order()[0], "AEBN")
         self._request("PATCH", "/api/settings", {"proxy": {**form, "password": "", "type": "http", "scope": "all"}})
         self.assertEqual(net.proxies_for("https://www.iafd.com/")["https"], "http://u%40x:p%3A1@10.0.0.1:1080")
         self.assertEqual(net.script_env()["HTTPS_PROXY"], "http://u%40x:p%3A1@10.0.0.1:1080")

@@ -986,13 +986,18 @@ function renderSettingsView() {
           </select>
         </label>
         <div class="stack gap-xs small">
-          <span class="muted">Automatic covers from</span>
-          <div class="row wrap gap-md">
-            ${["TPDB", "jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN"].map((c) => `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>`).join("")}
+          <span class="muted">Cover sites, the preferred one first</span>
+          <div class="stack gap-xs">
+            ${(auto.cover_order || []).map((c, i, all) => `
+              <div class="list-item cover-site">
+                <label class="row gap-sm flex-1" style="cursor:pointer"><span class="muted">${i + 1}</span><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>
+                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="-1" title="Move up" aria-label="Move ${c} up" ${i ? "" : "disabled"}>↑</button>
+                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="1" title="Move down" aria-label="Move ${c} down" ${i < all.length - 1 ? "" : "disabled"}>↓</button>
+              </div>`).join("")}
           </div>
-          <span class="muted">Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
+          <span class="muted">The first site that has the cover is used, whatever its size. After you change the order, the next run checks the covers again. TPDB is used only for movies without a cover. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
         </div>
-        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Look for larger versions of the same cover, and for back covers</label>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Replace a cover when a site higher in the list has the same picture, and look for back covers</label>
       </div>
 
       <!-- Proxy -->
@@ -1326,6 +1331,14 @@ function bindAutomation() {
   on("autoScrapeChk", (el) => save({ auto_scrape: el.checked }));
   on("scanIntervalSelect", (el) => save({ scan_interval_hours: Number(el.value) }));
   each("[data-cover-source]", () => save({ cover_sources: [...document.querySelectorAll("[data-cover-source]")].filter((c) => c.checked).map((c) => c.dataset.coverSource) }));
+  each("[data-move-cover-site]", async (el) => {
+    const order = [...state.settings.cover_order];
+    const from = order.indexOf(el.dataset.moveCoverSite);
+    const to = from + Number(el.dataset.step);
+    [order[from], order[to]] = [order[to], order[from]];
+    document.querySelectorAll("[data-move-cover-site]").forEach((b) => (b.disabled = true));
+    try { await save({ cover_order: order }); } finally { render(); }
+  });
   on("improveCoversChk", (el) => save({ improve_covers: el.checked }));
   const proxyForm = document.getElementById("proxyForm");
   if (proxyForm) proxyForm.onsubmit = async (e) => {

@@ -174,6 +174,18 @@ def _merge_source_urls(existing: list[dict[str, str]], new_source: str, new_url:
     return out
 
 
+def person_key(url: str) -> tuple[str, str] | None:
+    """Identifies a performer page on IAFD, where each person has exactly one. None for other addresses."""
+    m = re.search(r"iafd\.com/person\.rme/(id|perfid)=([^/?#]+)", url or "", re.IGNORECASE)
+    return (m.group(1).lower(), m.group(2).lower()) if m else None
+
+
+def _person_pages(row: sqlite3.Row) -> dict[tuple[str, str], str]:
+    """The IAFD pages of a performer row, by key."""
+    urls = [u.get("url", "") for u in json.loads(row["urls_json"] or "[]")] + [row["scraper_id"] or ""]
+    return {key: url for url in urls if (key := person_key(url))}
+
+
 def _split_aliases(raw: str) -> list[str]:
     return [a.strip() for a in re.split(r"[,;\n|]+", raw or "") if a.strip()]
 
@@ -232,7 +244,37 @@ class Database:
         conn.execute("PRAGMA foreign_keys=ON;")
         return conn
 
+    def _allow_equal_performer_names(self) -> None:
+        """Earlier versions allowed each performer name once. SQLite can only change that by copying the table."""
+        with self.connect() as conn:
+            table = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'performers'").fetchone()
+        if not table or not re.search(r"\bname TEXT NOT NULL UNIQUE", table["sql"]):
+            return
+        self.backup()
+        sql = re.sub(r"\bname TEXT NOT NULL UNIQUE", "name TEXT NOT NULL", table["sql"])
+        sql = re.sub(r"^CREATE TABLE\s+\"?performers\"?", "CREATE TABLE performers_new", sql)
+        with _lock:
+            conn = self.connect()
+            try:
+                conn.isolation_level = None
+                conn.execute("PRAGMA foreign_keys=OFF")  # or dropping the old table would empty every cast
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(sql)
+                conn.execute("INSERT INTO performers_new SELECT * FROM performers")
+                conn.execute("DROP TABLE performers")
+                conn.execute("ALTER TABLE performers_new RENAME TO performers")
+                if conn.execute("PRAGMA foreign_key_check(movie_performers)").fetchone():
+                    raise sqlite3.IntegrityError("The performers could not be copied")
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
     def _init_schema(self) -> None:
+        self._allow_equal_performer_names()
         with _lock, self.connect() as conn:
             conn.executescript(
                 """
@@ -278,7 +320,7 @@ class Database:
 
                 CREATE TABLE IF NOT EXISTS performers (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT NOT NULL UNIQUE,
+                    name TEXT NOT NULL,  -- not unique: different people use the same name
                     born TEXT DEFAULT '',
                     country TEXT DEFAULT '',
                     height TEXT DEFAULT '',
@@ -412,6 +454,12 @@ class Database:
                 # Earlier versions saw only the first 50 titles on IAFD: search again for what was not found
                 conn.execute("UPDATE movies SET scraped_at = '' WHERE match_status = 'missing'")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('full_title_search', 'true')")
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'performers_to_check'").fetchone():
+                # Earlier versions joined performers with the same name. The next runs check these against IAFD
+                rows = [(r, len(_person_pages(r))) for r in conn.execute("SELECT * FROM performers ORDER BY id").fetchall()]
+                mixed = [r["id"] for r, pages in rows if pages > 1]
+                common_names = [r["id"] for r, pages in rows if pages == 1 and " " not in r["name"].strip()]
+                conn.execute("INSERT INTO settings (key, value) VALUES ('performers_to_check', ?)", (json.dumps(mixed + common_names),))
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
@@ -1146,6 +1194,7 @@ class Database:
                 self._measure_cover(conn, movie_id, poster_path)
 
             if isinstance(data.get("performers"), list):
+                cast = frozenset(r["performer_id"] for r in conn.execute("SELECT performer_id FROM movie_performers WHERE movie_id = ?", (movie_id,)))
                 conn.execute("DELETE FROM movie_performers WHERE movie_id = ?", (movie_id,))
                 for idx, p in enumerate(data["performers"]):
                     pname = (p.get("name") if isinstance(p, dict) else str(p)).strip()
@@ -1163,7 +1212,7 @@ class Database:
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
                     new_purl = _build_performer_url(psrc or "", pid_ext or "")
-                    prow = self._find_performer_match(conn, pname, paliases, pborn)
+                    prow = self._find_performer_match(conn, pname, paliases, pborn, new_purl, cast)
                     cached_pimg = cached_images.get(pimg.strip(), "") if pimg else ""
                     if prow:
                         perf_id = prow["id"]
@@ -1207,20 +1256,13 @@ class Database:
                             conn.execute(f"UPDATE performers SET {', '.join(updates)} WHERE id=?", params)
                     else:
                         init_purls = _merge_source_urls([], psrc or "", new_purl)
-                        try:
-                            cur = conn.execute(
-                                """
-                                INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, urls_json, scraper_source, scraper_id, created_at, updated_at)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
-                            )
-                            perf_id = cur.lastrowid
-                        except sqlite3.IntegrityError:
-                            existing = conn.execute("SELECT id FROM performers WHERE lower(name) = lower(?)", (pname,)).fetchone()
-                            if not existing:
-                                raise
-                            perf_id = existing["id"]
+                        perf_id = conn.execute(
+                            """
+                            INSERT INTO performers (name, born, country, height, gender, aliases, image_url, image_path, urls_json, scraper_source, scraper_id, created_at, updated_at)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
+                        ).lastrowid
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json)
@@ -1364,11 +1406,17 @@ class Database:
         name: str,
         aliases_raw: str = "",
         born: str = "",
+        page: str = "",
+        cast: frozenset[int] = frozenset(),
     ) -> sqlite3.Row | None:
-        """Strict Stash-style performer matching: never collide two different performers on a shared short/generic alias."""
+        """Strict Stash-style performer matching: never collide two different performers on a shared name or alias.
+
+        page is the address the performer was read from, cast the ids of the movie's performers until now.
+        """
         clean_name = name.strip()
         in_born_yr = born.strip()[:4] if born and len(born.strip()) >= 4 and born.strip()[:4].isdigit() else ""
         in_born_full = born.strip()[:10] if born and len(born.strip()) >= 10 else ""
+        key = person_key(page)
 
         def _born_compatible(existing_born: str) -> bool:
             eb = (existing_born or "").strip()
@@ -1377,36 +1425,44 @@ class Database:
                 return abs(int(in_born_yr) - int(ex_yr)) <= 1
             return True
 
-        # 1. Exact case-insensitive name match.
-        #    Because `performers.name` is UNIQUE in SQLite, always link to the existing row
-        #    (even if IAFD and StashDB disagree on birth year, like Kaiya Lynn: 1977 vs 1980).
-        row = conn.execute(
-            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id FROM performers WHERE lower(name) = lower(?)",
-            (clean_name,),
-        ).fetchone()
-        if row:
-            return row
+        rows = conn.execute(
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id "
+            "FROM performers ORDER BY id"
+        ).fetchall()
 
-        # 2. Alias match: ONLY allow strong multi-word aliases (>= 6 chars with a space),
+        # 1. The same page is the same person. Another page on the same site is another person, whatever the name
+        if key:
+            pages = {r["id"]: _person_pages(r) for r in rows}
+            for r in rows:
+                if key in pages[r["id"]]:
+                    return r
+            rows = [r for r in rows if not any(kind == key[0] for kind, _ in pages[r["id"]])]
+
+        # 2. Exact case-insensitive name match. Sources can disagree on the birth year of one person,
+        #    so the year only counts for names that many people use, like "Veronica".
+        same = [r for r in rows if r["name"].strip().lower() == clean_name.lower()]
+        same = [r for r in same if " " in clean_name or _born_compatible(r["born"])]
+        if same:
+            return next((r for r in same if r["id"] in cast), same[0])
+
+        # 3. Alias match: ONLY allow strong multi-word aliases (>= 6 chars with a space),
         #    OR exact alias + exact same full birthdate (YYYY-MM-DD).
         #    Never merge on single-word generic aliases like "Tara", "Bella", "Mia", "Dennis"!
         all_incoming = [clean_name.lower()] + [a.lower() for a in _split_aliases(aliases_raw)]
         strong_incoming = {a for a in all_incoming if len(a) >= 6 and " " in a}
         any_incoming = {a for a in all_incoming if len(a) >= 3}
 
-        for r in conn.execute(
-            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases, urls_json, scraper_source, scraper_id FROM performers"
-        ).fetchall():
+        for r in rows:
             eb = (r["born"] or "").strip()
             ex_born_full = eb[:10] if len(eb) >= 10 else ""
             all_existing = [(r["name"] or "").strip().lower()] + [a.lower() for a in _split_aliases(r["aliases"] or "")]
             strong_existing = {a for a in all_existing if len(a) >= 6 and " " in a}
             any_existing = {a for a in all_existing if len(a) >= 3}
 
-            # Rule 2a: Exact full birthdate + any alias overlap
+            # Rule 3a: Exact full birthdate + any alias overlap
             if in_born_full and ex_born_full and in_born_full == ex_born_full and (any_incoming & any_existing):
                 return r
-            # Rule 2b: Strong multi-word alias overlap + birth-year compatible
+            # Rule 3b: Strong multi-word alias overlap + birth-year compatible
             if (strong_incoming & strong_existing) and _born_compatible(eb):
                 return r
         return None
@@ -1439,7 +1495,13 @@ class Database:
         with _lock, self.connect() as conn:
             if not conn.execute("SELECT 1 FROM movies WHERE id = ?", (movie_id,)).fetchone():
                 return None
-            prow = conn.execute("SELECT id FROM performers WHERE lower(name) = lower(?)", (clean_name,)).fetchone()
+            prow = conn.execute(
+                """
+                SELECT id FROM performers p WHERE lower(name) = lower(?)
+                ORDER BY (SELECT COUNT(*) FROM movie_performers mp WHERE mp.performer_id = p.id) DESC, id
+                """,
+                (clean_name,),
+            ).fetchone()
             if prow:
                 perf_id = prow["id"]
             else:
@@ -1480,6 +1542,13 @@ class Database:
                 return None
 
             merged_aliases = _merge_aliases(tgt["name"], tgt["aliases"] or "", src["name"], src["aliases"] or "")
+            merged_urls: list[dict[str, str]] = []
+            for r in (tgt, src):  # with both pages known, later scrapes recognize the merged performer
+                for u in json.loads(r["urls_json"] or "[]"):
+                    merged_urls = _merge_source_urls(merged_urls, u.get("label", ""), u.get("url", ""))
+                merged_urls = _merge_source_urls(
+                    merged_urls, r["scraper_source"] or "", _build_performer_url(r["scraper_source"] or "", r["scraper_id"] or "")
+                )
             conn.execute(
                 """
                 UPDATE performers
@@ -1491,6 +1560,7 @@ class Database:
                     image_url = CASE WHEN image_url = '' THEN ? ELSE image_url END,
                     image_path = CASE WHEN image_path = '' THEN ? ELSE image_path END,
                     aliases = ?,
+                    urls_json = ?,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -1503,6 +1573,7 @@ class Database:
                     src["image_url"] or "",
                     src["image_path"] or "",
                     merged_aliases,
+                    json.dumps(merged_urls),
                     now,
                     target_id,
                 ),
@@ -2023,6 +2094,55 @@ class Database:
                     conn.commit()
                 saved += 1
         return saved
+
+    def performer_record(self, perf_id: int) -> dict[str, Any] | None:
+        """The stored values of a performer, with the IAFD pages by key in `pages`."""
+        with self.connect() as conn:
+            r = conn.execute("SELECT * FROM performers WHERE id = ?", (perf_id,)).fetchone()
+            return {**dict(r), "pages": _person_pages(r)} if r else None
+
+    def separate_performers(
+        self, perf_id: int, people: dict[tuple[str, str], dict[str, Any]], casts: dict[int, list[dict[str, Any]]]
+    ) -> None:
+        """Give each person in people a performer of their own.
+
+        people has the details by page key. The first one keeps the entry perf_id, with its description and tags.
+        casts has, for each movie, the cast members that were all linked to perf_id.
+        """
+        now = utc_now()
+        images = {key: _cache_performer_image(self.performers_dir, p.get("image_url") or "") for key, p in people.items()}
+        columns = ("name", "born", "country", "height", "gender", "aliases", "image_url", "image_path", "urls_json", "scraper_source", "scraper_id", "updated_at")
+        with _lock, self.connect() as conn:
+            owners = {key: r["id"] for r in conn.execute("SELECT * FROM performers WHERE id != ?", (perf_id,)) for key in _person_pages(r)}
+            ids: dict[tuple[str, str], int] = {}
+            for i, (key, p) in enumerate(people.items()):
+                values = [
+                    *(str(p.get(c) or "") for c in columns[:7]), images[key],
+                    json.dumps([{"label": "IAFD", "url": p["scraper_id"]}]), "IAFD", p["scraper_id"], now,
+                ]
+                if i == 0:
+                    conn.execute(f"UPDATE performers SET {', '.join(f'{c}=?' for c in columns)} WHERE id=?", [*values, perf_id])
+                    ids[key] = perf_id
+                elif key in owners:
+                    ids[key] = owners[key]
+                else:
+                    cur = conn.execute(
+                        f"INSERT INTO performers ({', '.join(columns)}, created_at) VALUES ({', '.join('?' * (len(columns) + 1))})", [*values, now]
+                    )
+                    ids[key] = cur.lastrowid
+            for movie_id, members in casts.items():
+                old = conn.execute(
+                    "SELECT * FROM movie_performers WHERE movie_id = ? AND performer_id = ?", (movie_id, perf_id)
+                ).fetchone()
+                if not old:
+                    continue
+                conn.execute("DELETE FROM movie_performers WHERE movie_id = ? AND performer_id = ?", (movie_id, perf_id))
+                for member in members:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json) VALUES (?, ?, ?, ?, ?)",
+                        (movie_id, ids[member["key"]], old["role"], old["billing_order"], json.dumps(normalize_tags(member.get("tags") or []))),
+                    )
+            conn.commit()
 
     def performers_to_scrape(self, retry_before: str) -> list[dict[str, Any]]:
         with self.connect() as conn:

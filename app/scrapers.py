@@ -248,6 +248,10 @@ def fetch_movie_preview(
         return None, str(exc)
 
 
+def iafd_scraper(db: Database) -> dict[str, Any] | None:
+    return next((s for s in db.list_scrapers() if s["enabled"] and s["type"] == "YAML" and s["name"] == "IAFD"), None)
+
+
 def fetch_performer_preview(
     db: Database,
     scraper_db_id: int | None,

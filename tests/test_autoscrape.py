@@ -6,6 +6,7 @@ import importlib.util
 import io
 import json
 import random
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -603,6 +604,128 @@ class AutoScrapeTests(unittest.TestCase):
             self.assertIn(failed, shown())
             self._request("DELETE", f"/api/tasks/{failed}")
             self.assertNotIn(failed, shown())
+
+    # ---------- Performers with the same name ----------
+    PERSON = "https://www.iafd.com/person.rme/id={}"
+
+    def _cast(self, *people: tuple[str, str, str]) -> list[dict]:
+        return [{"name": n, "born": born, "scraper_source": "IAFD", "scraper_id": self.PERSON.format(i)} for n, i, born in people]
+
+    def _ids(self, mid: int) -> list[int]:
+        return [p["id"] for p in self.db.get_movie(mid)["performers"]]
+
+    def test_the_iafd_page_tells_performers_with_one_name_apart(self) -> None:
+        a, b, c = (self._add(f"Shift #{n}", 2000) for n in (1, 2, 3))
+        self.db.update_movie(a, {"performers": self._cast(("Veronica", "1", ""))})
+        self.db.update_movie(b, {"performers": self._cast(("Veronica", "2", ""), ("Veronica", "3", ""))})
+        self.db.update_movie(c, {"performers": self._cast(("Veronica", "2", ""))})
+        self.assertEqual(len({*self._ids(a), *self._ids(b)}), 3)
+        self.assertEqual(self._ids(c), self._ids(b)[:1])
+        # Without a page the movie's own performer is kept
+        self.db.update_movie(c, {"performers": [{"name": "Veronica"}]})
+        self.assertEqual(self._ids(c), self._ids(b)[:1])
+
+    def test_one_person_on_two_sites_stays_one(self) -> None:
+        a, b = self._add("Shift #1", 2000), self._add("Shift #2", 2000)
+        self.db.update_movie(a, {"performers": self._cast(("Ann Example", "1", "1977-01-01"))})
+        self.db.update_movie(b, {"performers": [{"name": "Ann Example", "born": "1980-01-01", "scraper_source": "StashDB", "scraper_id": "x"}]})
+        self.assertEqual(self._ids(a), self._ids(b))
+
+    def test_merged_performers_are_recognized_by_both_pages(self) -> None:
+        a, b = self._add("Shift #1", 2000), self._add("Shift #2", 2000)
+        self.db.update_movie(a, {"performers": self._cast(("Vera", "1", ""))})
+        self.db.update_movie(b, {"performers": self._cast(("Vera", "2", ""))})
+        kept = self._ids(a)
+        self.db.merge_performers(self._ids(b)[0], kept[0])
+        self.db.update_movie(b, {"performers": self._cast(("Vera", "2", ""))})
+        self.assertEqual(self._ids(b), kept)
+
+    def _mixed(self) -> tuple[list[int], int]:
+        """Three movies whose two different performers were joined."""
+        mids = [self._add(f"Shift #{n}", 2000) for n in (1, 2, 3)]
+        for n, mid in enumerate(mids):
+            self.db.update_movie(mid, {"performers": [{"name": "Veronica"}], "scraper_source": "IAFD",
+                                       "scraper_id": f"https://www.iafd.com/title.rme/id={n}"})
+        pid = self._ids(mids[0])[0]
+        urls = [{"label": "IAFD", "url": self.PERSON.format(i)} for i in ("1", "2")]
+        with self.db.connect() as conn:
+            conn.execute("UPDATE performers SET urls_json = ?, born = '1950-01-01', image_url = 'http://x/wrong.jpg'", (json.dumps(urls),))
+            conn.commit()
+        self.db.set_setting("performers_to_check", [pid])
+        return mids, pid
+
+    def _iafd_pages(self, casts: list[str | None]) -> list:
+        def _movie(_db: object, link: str) -> list[dict]:
+            person = casts[int(link[-1])]
+            if person is None:
+                raise RuntimeError("HTTP 503")
+            return [{"performers": [{**p, "tags": ["DP"]} for p in self._cast(("Veronica", person, ""))]}]
+
+        def _person(_db: object, _sid: int, url: str, name: str) -> tuple[dict, str]:
+            return {"name": name, "born": f"197{url[-1]}-01-01", "image_url": ""}, ""
+
+        return [mock.patch.object(autoscrape, "search_movies", _movie), mock.patch.object(autoscrape, "fetch_performer_preview", _person)]
+
+    def test_joined_performers_are_separated(self) -> None:
+        mids, pid = self._mixed()
+        broken, good = self._iafd_pages(["1", None, "2"]), self._iafd_pages(["1", "2", "2"])
+        with broken[0], broken[1]:
+            self._wait(self.scraper.start())
+        self.assertEqual((self._ids(mids[2]), self.db.get_settings()["performers_to_check"]), ([pid], [pid]))
+        with good[0], good[1]:
+            self._wait(self.scraper.start())
+        first, second, third = (self._ids(m) for m in mids)
+        self.assertEqual((second, third), ([pid], [pid]))  # the more frequent one keeps the entry
+        self.assertNotEqual(first, [pid])
+        self.assertEqual([self.db.get_performer(i)["born"] for i in (*first, pid)], ["1971-01-01", "1972-01-01"])
+        self.assertEqual(self.db.get_performer(pid)["image_url"], "")
+        self.assertEqual(self.db.get_settings()["performers_to_check"], [])
+
+    def test_photo_of_a_namesake_is_removed(self) -> None:
+        mid = self._add("Shift #1", 2000)
+        self.db.update_movie(mid, {"performers": self._cast(("Veronica", "1", "1950-01-01"), ("Rita", "2", "1972-01-01"))})
+        with self.db.connect() as conn:
+            conn.execute("UPDATE performers SET image_url = 'http://x/other.jpg'")
+            conn.execute("DELETE FROM settings WHERE key = 'performers_to_check'")
+            conn.commit()
+        self.db._init_schema()
+        ids = self._ids(mid)
+        self.assertEqual(self.db.get_settings()["performers_to_check"], ids)
+        pages = self._iafd_pages([])
+        with pages[0], pages[1]:
+            self._wait(self.scraper.start())
+        found = [self.db.get_performer(i) for i in ids]
+        self.assertEqual([(p["born"], bool(p["image_url"])) for p in found], [("1971-01-01", False), ("1972-01-01", True)])
+
+    def test_common_names_take_no_details_from_a_namesake(self) -> None:
+        mid = self._add("Shift #1", 2000)
+        self.db.update_movie(mid, {"performers": [{"name": "Veronica"}, {"name": "Ann Example"}]})
+        hit = lambda db, name: [{"name": name, "born": "1980-01-01", "image_url": "", "scraper_source": "TPDB"}]
+        with mock.patch.object(autoscrape, "search_performers", hit):
+            self._wait(self.scraper.start())
+        self.assertEqual([p["born"] for p in self.db.get_movie(mid)["performers"]], ["", "1980-01-01"])
+
+    def test_old_databases_accept_equal_names_and_keep_every_cast(self) -> None:
+        mid = self._add("Shift #1", 2000)
+        self.db.update_movie(mid, {"performers": [{"name": "Vera", "bio": ""}, {"name": "Rita"}]})
+        with self.db.connect() as conn:
+            conn.execute("PRAGMA foreign_keys=OFF")
+            sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'performers'").fetchone()[0]
+            old = sql.replace("name TEXT NOT NULL", "name TEXT NOT NULL UNIQUE", 1).replace("performers", "p_old", 1)
+            conn.executescript(f"{old}; INSERT INTO p_old SELECT * FROM performers; DROP TABLE performers; ALTER TABLE p_old RENAME TO performers;")
+            self.assertRaises(sqlite3.IntegrityError, conn.execute, "INSERT INTO performers (name, created_at, updated_at) VALUES ('Vera', '', '')")
+            conn.rollback()
+        backups, cast = len(self.db.list_backups()), self._ids(mid)
+        db = Database(self.db.config_dir)
+        self.assertEqual([p["name"] for p in db.get_movie(mid)["performers"]], ["Vera", "Rita"])
+        self.assertEqual(self._ids(mid), cast)
+        self.assertEqual(len(db.list_backups()), backups + 1)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO performers (name, created_at, updated_at) VALUES ('Vera', '', '')")
+            conn.execute("DELETE FROM performers WHERE id = ?", (cast[1],))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM movie_performers").fetchone()[0], 1)  # links still work
+        Database(self.db.config_dir)
+        self.assertEqual(len(db.list_backups()), backups + 1)
 
     # ---------- Back covers and better covers ----------
     A_FRONT = "http://a/images/ivd_large_front_image/{}.jpg"

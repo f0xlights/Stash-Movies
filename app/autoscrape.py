@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -17,7 +17,7 @@ from typing import Any
 import requests
 
 from . import net
-from .db import SMALL_COVER_WIDTH, Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
+from .db import SMALL_COVER_WIDTH, Database, DuplicateMovieError, _build_source_url, normalize_tags, person_key, utc_now
 from .image_search import (
     COVER_SOURCES,
     PROXY_ONLY,
@@ -33,7 +33,7 @@ from .image_search import (
 from .logger import finish_task, log, start_task, update_task
 from .matching import confident, parse_title, rank, search_queries
 from .scanner import scan_library
-from .scrapers import _scraper_allows, fetch_movie_preview, find_movie, search_performers
+from .scrapers import _scraper_allows, fetch_movie_preview, fetch_performer_preview, find_movie, iafd_scraper, search_movies, search_performers
 from .transcode import prune_previews
 
 RETRY_AFTER = timedelta(days=30)
@@ -628,6 +628,7 @@ class AutoScraper:
         if saved or photos or tags:
             log("INFO", "auto-scrape", f"Saved {saved} cover(s) and {photos} performer photo(s), unified tags on {tags} movie(s)")
 
+        self._check_equal_names(tid, summary)
         performers = self.db.performers_to_scrape(self._retry_before())
         for i, perf in enumerate(performers):
             if self._stop.is_set():
@@ -636,18 +637,106 @@ class AutoScraper:
             self._source_pace.wait(self._stop)
             self._complete_performer(perf)
 
+    def _iafd_details(self, url: str, name: str) -> dict[str, Any]:
+        scraper = iafd_scraper(self.db)
+        self._source_pace.wait(self._stop)
+        details, err = fetch_performer_preview(self.db, scraper["id"], url, name) if scraper else (None, "IAFD is switched off")
+        if not details or not details.get("name"):
+            raise RuntimeError(err or "IAFD did not answer")
+        return {**details, "scraper_id": url}
+
+    def _check_equal_names(self, tid: int, summary: str) -> None:
+        """Separate the performers that earlier versions joined because they have the same name."""
+        todo = list(self.db.get_settings()["performers_to_check"])
+        if not todo or not iafd_scraper(self.db):
+            return
+        casts: dict[str, list[dict[str, Any]]] = {}
+        total, separated, failed = len(todo), 0, 0
+        for i, perf_id in enumerate(list(todo)):
+            if self._stop.is_set() or failed >= MAX_FAILURES:
+                break
+            update_task(tid, detail=f"{summary}. Checking performers with common names {i + 1}/{total}")
+            try:
+                separated += self._check_identity(perf_id, casts)
+                failed = 0
+            except Exception as exc:
+                if self._stop.is_set():
+                    break
+                failed += 1
+                log("WARN", "performer", f"Could not check performer #{perf_id}: {exc}")
+                todo.append(perf_id)  # tried again on the next run, after the others
+            todo.remove(perf_id)
+            self.db.set_setting("performers_to_check", todo)
+        if separated:
+            log("INFO", "performer", f"Corrected {separated} performer(s) that were mixed up with others of the same name")
+
+    def _check_identity(self, perf_id: int, casts: dict[str, list[dict[str, Any]]]) -> bool:
+        """Returns whether the performer had to be corrected."""
+        perf = self.db.performer_record(perf_id)
+        if not perf or not perf["pages"]:
+            return False
+        if len(perf["pages"]) == 1:
+            [(key, url)] = perf["pages"].items()
+            details = self._iafd_details(url, perf["name"])
+            born, known = perf["born"][:4], str(details.get("born") or "")[:4]
+            if born == known and (born or not perf["image_url"] or "iafd.com" in perf["image_url"]):
+                return False
+            # Birth date or photo came from someone with the same name on another site
+            self.db.separate_performers(perf_id, {key: details}, {})
+            return True
+
+        movies: dict[int, list[dict[str, Any]]] = {}
+        for movie in self.db.get_performer(perf_id)["movies"]:
+            link = next((u["url"] for u in movie["urls"] if "iafd.com/title.rme/" in u["url"].lower()), "")
+            if not link:
+                continue  # nothing says who it is: stays with the most frequent one
+            if link not in casts:
+                self._source_pace.wait(self._stop)
+                if self._stop.is_set():
+                    raise RuntimeError("stopped")
+                casts[link] = self._iafd_cast(link)
+            members = [{**c, "key": person_key(c.get("scraper_id") or "")} for c in casts[link]]
+            members = [c for c in members if c["key"] in perf["pages"]]
+            if members:
+                movies[movie["id"]] = members
+        count = Counter(c["key"] for members in movies.values() for c in members)
+        if not count:
+            return False
+        people = {key: self._iafd_details(perf["pages"][key], perf["name"]) for key, _ in count.most_common()}
+        self.db.separate_performers(perf_id, people, movies)
+        return True
+
+    def _iafd_cast(self, link: str) -> list[dict[str, Any]]:
+        try:
+            return search_movies(self.db, link)[0].get("performers") or []
+        except Exception as exc:
+            if "404" in str(exc):
+                return []  # the page is gone
+            raise
+
     def _complete_performer(self, perf: dict[str, Any]) -> None:
+        data: dict[str, Any] = {}
+        keys = ("born", "country", "height", "gender", "image_url")
+        pages = list((self.db.performer_record(perf["id"]) or {"pages": {}})["pages"].values())
+        if pages and iafd_scraper(self.db):
+            try:
+                details = self._iafd_details(pages[0], perf["name"])
+                data = {k: details[k] for k in keys if details.get(k) and not perf[k]}
+            except Exception as exc:
+                log("WARN", "performer", f"Could not read the page of {perf['name']}: {exc}")
+        born_here = perf["born"] or data.get("born", "")
         hits = search_performers(self.db, perf["name"])
         exact = [h for h in hits if h["name"].strip().lower() == perf["name"].strip().lower()]
-        data: dict[str, Any] = {}
         for source in dict.fromkeys(h["scraper_source"] for h in exact):
             same = [h for h in exact if h["scraper_source"] == source]
-            if len(same) > 1:
-                continue  # namesakes
+            if len(same) > 1 or (pages and source == "IAFD"):
+                continue  # namesakes, or read above
             born = str(same[0].get("born") or "")
-            if perf["born"] and born and perf["born"][:4] != born[:4]:
+            if born_here and born and born_here[:4] != born[:4]:
                 continue
-            for key in ("born", "country", "height", "gender", "image_url"):
+            if " " not in perf["name"].strip() and not (born_here and born):
+                continue  # too many people are called just "Veronica"
+            for key in keys:
                 if same[0].get(key) and not perf[key]:
                     data.setdefault(key, same[0][key])
         if data:

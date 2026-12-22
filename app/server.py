@@ -559,6 +559,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, 400)
 
+        m = re.fullmatch(r"/api/movies/(\d+)/performers", path)
+        if m:
+            updated = self.server.db.add_movie_performer(
+                int(m.group(1)),
+                str(body.get("name") or ""),
+                str(body.get("role") or ""),
+            )
+            return self._send_json(updated, 200 if updated else 400)
+
         m = re.fullmatch(r"/api/movies/(\d+)/cover-from-url", path)
         if m:
             mid = int(m.group(1))
@@ -681,6 +690,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/logs":
             clear_logs()
             return self._send_json({"cleared": True})
+
+        m = re.fullmatch(r"/api/performers/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_performer(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
+
+        m = re.fullmatch(r"/api/movies/(\d+)/performers/(\d+)", path)
+        if m:
+            updated = self.server.db.remove_movie_performer(int(m.group(1)), int(m.group(2)))
+            return self._send_json(updated, 200 if updated else 404)
 
         m = re.fullmatch(r"/api/wishlist/(\d+)", path)
         if m:

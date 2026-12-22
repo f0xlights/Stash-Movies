@@ -765,7 +765,7 @@ class Database:
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
-                    prow = self._find_performer_match(conn, pname, paliases)
+                    prow = self._find_performer_match(conn, pname, paliases, pborn)
                     cached_pimg = _cache_performer_image(self.performers_dir, pimg) if pimg else ""
                     if prow:
                         perf_id = prow["id"]
@@ -906,26 +906,114 @@ class Database:
             "mp4": mp4,
         }
 
-    def _find_performer_match(self, conn: sqlite3.Connection, name: str, aliases_raw: str = "") -> sqlite3.Row | None:
-        """Match an existing performer by name OR aliases (case-insensitive, Stash-style)."""
-        # 1. Exact case-insensitive name match
-        row = conn.execute(
-            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
-            (name.strip(),),
-        ).fetchone()
-        if row:
-            return row
+    def _find_performer_match(
+        self,
+        conn: sqlite3.Connection,
+        name: str,
+        aliases_raw: str = "",
+        born: str = "",
+    ) -> sqlite3.Row | None:
+        """Strict Stash-style performer matching: never collide two different performers on a shared short/generic alias."""
+        clean_name = name.strip()
+        in_born_yr = born.strip()[:4] if born and len(born.strip()) >= 4 and born.strip()[:4].isdigit() else ""
+        in_born_full = born.strip()[:10] if born and len(born.strip()) >= 10 else ""
 
-        # 2. Alias overlap match (incoming name/aliases vs stored name/aliases)
-        incoming_keys = {name.strip().lower()} | {a.lower() for a in _split_aliases(aliases_raw)}
-        incoming_keys.discard("")
-        if not incoming_keys:
-            return None
-        for r in conn.execute("SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers").fetchall():
-            existing_keys = {(r["name"] or "").strip().lower()} | {a.lower() for a in _split_aliases(r["aliases"] or "")}
-            if incoming_keys & existing_keys:
+        def _born_compatible(existing_born: str) -> bool:
+            eb = (existing_born or "").strip()
+            ex_yr = eb[:4] if len(eb) >= 4 and eb[:4].isdigit() else ""
+            if in_born_yr and ex_yr:
+                return abs(int(in_born_yr) - int(ex_yr)) <= 1
+            return True
+
+        # 1. Exact case-insensitive name match (with birth-year sanity check when both known)
+        rows = conn.execute(
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers WHERE lower(name) = lower(?)",
+            (clean_name,),
+        ).fetchall()
+        for r in rows:
+            if _born_compatible(r["born"] or ""):
+                return r
+
+        # 2. Alias match: ONLY allow strong multi-word aliases (>= 6 chars with a space),
+        #    OR exact alias + exact same full birthdate (YYYY-MM-DD).
+        #    Never merge on single-word generic aliases like "Tara", "Bella", "Mia", "Dennis"!
+        all_incoming = [clean_name.lower()] + [a.lower() for a in _split_aliases(aliases_raw)]
+        strong_incoming = {a for a in all_incoming if len(a) >= 6 and " " in a}
+        any_incoming = {a for a in all_incoming if len(a) >= 3}
+
+        for r in conn.execute(
+            "SELECT id, name, image_url, image_path, born, country, height, gender, aliases FROM performers"
+        ).fetchall():
+            eb = (r["born"] or "").strip()
+            ex_born_full = eb[:10] if len(eb) >= 10 else ""
+            all_existing = [(r["name"] or "").strip().lower()] + [a.lower() for a in _split_aliases(r["aliases"] or "")]
+            strong_existing = {a for a in all_existing if len(a) >= 6 and " " in a}
+            any_existing = {a for a in all_existing if len(a) >= 3}
+
+            # Rule 2a: Exact full birthdate + any alias overlap
+            if in_born_full and ex_born_full and in_born_full == ex_born_full and (any_incoming & any_existing):
+                return r
+            # Rule 2b: Strong multi-word alias overlap + birth-year compatible
+            if (strong_incoming & strong_existing) and _born_compatible(eb):
                 return r
         return None
+
+    def delete_performer(self, perf_id: int) -> bool:
+        with _lock, self.connect() as conn:
+            row = conn.execute("SELECT image_path FROM performers WHERE id = ?", (perf_id,)).fetchone()
+            if not row:
+                return False
+            img_path = row["image_path"] or ""
+            conn.execute("DELETE FROM movie_performers WHERE performer_id = ?", (perf_id,))
+            cur = conn.execute("DELETE FROM performers WHERE id = ?", (perf_id,))
+            conn.commit()
+            if img_path:
+                other = conn.execute("SELECT 1 FROM performers WHERE image_path = ? LIMIT 1", (img_path,)).fetchone()
+                if not other:
+                    f = self.performers_dir / img_path
+                    if f.exists():
+                        try:
+                            f.unlink()
+                        except OSError:
+                            pass
+            return cur.rowcount > 0
+
+    def add_movie_performer(self, movie_id: int, name: str, role: str = "") -> dict[str, Any] | None:
+        clean_name = name.strip()
+        if not clean_name:
+            return None
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            if not conn.execute("SELECT 1 FROM movies WHERE id = ?", (movie_id,)).fetchone():
+                return None
+            prow = conn.execute("SELECT id FROM performers WHERE lower(name) = lower(?)", (clean_name,)).fetchone()
+            if prow:
+                perf_id = prow["id"]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO performers (name, created_at, updated_at) VALUES (?, ?, ?)",
+                    (clean_name, now, now),
+                )
+                perf_id = cur.lastrowid
+            max_order = conn.execute(
+                "SELECT COALESCE(MAX(billing_order), 0) FROM movie_performers WHERE movie_id = ?",
+                (movie_id,),
+            ).fetchone()[0]
+            conn.execute(
+                "INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order) VALUES (?, ?, ?, ?)",
+                (movie_id, perf_id, role.strip(), max_order + 1),
+            )
+            conn.commit()
+        return self.get_movie(movie_id)
+
+    def remove_movie_performer(self, movie_id: int, perf_id: int) -> dict[str, Any] | None:
+        with _lock, self.connect() as conn:
+            conn.execute(
+                "DELETE FROM movie_performers WHERE movie_id = ? AND performer_id = ?",
+                (movie_id, perf_id),
+            )
+            conn.commit()
+        return self.get_movie(movie_id)
 
     def merge_performers(self, source_id: int, target_id: int) -> dict[str, Any] | None:
         """Merge source performer into target performer (re-links movies, unions aliases, fills missing fields)."""

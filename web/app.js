@@ -448,20 +448,30 @@ function renderMovieDetailView() {
                   </div>
 
                   <div>
-                    <div class="muted small" style="font-weight:700;text-transform:uppercase;margin-bottom:10px">Cast &amp; Performers (${m.performers.length})</div>
+                    <div class="row justify-between" style="margin-bottom:10px">
+                      <div class="muted small" style="font-weight:700;text-transform:uppercase">Cast &amp; Performers (${m.performers.length})</div>
+                    </div>
                     ${m.performers.length ? `
                       <div class="cast-grid">
                         ${m.performers.map((p) => `
-                          <button class="movie-card" data-open-performer="${p.id}">
-                            ${portraitHtml(p)}
-                            <div class="card-body">
-                              <div class="card-title">${esc(p.name)}</div>
-                              <div class="muted small">${esc(p.role || "Cast")}${p.age_at_movie ? ` · <strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
-                            </div>
-                          </button>
+                          <div class="movie-card" style="position:relative">
+                            <button type="button" data-remove-cast="${p.id}" title="Remove from this movie" style="position:absolute;top:6px;right:6px;z-index:2;width:24px;height:24px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.72);color:#fff;cursor:pointer;font-size:14px;line-height:1">×</button>
+                            <button type="button" data-open-performer="${p.id}" style="display:block;width:100%;background:none;border:none;padding:0;text-align:left;cursor:pointer;color:inherit">
+                              ${portraitHtml(p)}
+                              <div class="card-body">
+                                <div class="card-title">${esc(p.name)}</div>
+                                <div class="muted small">${esc(p.role || "Cast")}${p.age_at_movie ? ` · <strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
+                              </div>
+                            </button>
+                          </div>
                         `).join("")}
                       </div>
                     ` : `<p class="muted small">No performers linked yet.</p>`}
+                    <form id="addCastForm" class="row wrap gap-xs" style="margin-top:12px">
+                      <input id="addCastName" class="input flex-1" type="text" placeholder="Add performer name to cast..." required />
+                      <input id="addCastRole" class="input" style="max-width:160px" type="text" placeholder="Role (opt)" />
+                      <button type="submit" class="btn btn-secondary">+ Add to Cast</button>
+                    </form>
                   </div>
 
                   <div>
@@ -580,6 +590,7 @@ function renderPerformerDetailView() {
           </div>
         </div>
         <div class="row gap-sm">
+          <button id="deletePerformerBtn" class="btn btn-danger">Delete</button>
           <button id="mergePerformerBtn" class="btn btn-secondary">Merge into…</button>
           <button id="scrapePerformerBtn" class="btn btn-primary">Scrape with…</button>
         </div>
@@ -1181,9 +1192,44 @@ function bindEvents() {
     runDdgSearch();
   };
 
+  document.querySelectorAll("[data-remove-cast]").forEach((btn) => (btn.onclick = async (e) => {
+    e.stopPropagation();
+    try {
+      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/performers/${btn.dataset.removeCast}`, { method: "DELETE" });
+      toast("Removed performer from cast");
+      render();
+    } catch (err) { toast(err.message); }
+  }));
+
+  const addCastForm = document.getElementById("addCastForm");
+  if (addCastForm) addCastForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const name = document.getElementById("addCastName").value.trim();
+    const role = document.getElementById("addCastRole").value.trim();
+    if (!name) return;
+    try {
+      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/performers`, {
+        method: "POST",
+        body: JSON.stringify({ name, role }),
+      });
+      toast(`Added "${name}" to cast`);
+      render();
+    } catch (err) { toast(err.message); }
+  };
+
   // Performer detail controls
   const backP = document.getElementById("backPerformersBtn");
   if (backP) backP.onclick = goBack;
+  const delPBtn = document.getElementById("deletePerformerBtn");
+  if (delPBtn) delPBtn.onclick = async () => {
+    const p = state.selectedPerformer;
+    if (!p || !confirm(`Delete performer "${p.name}" from the database?`)) return;
+    try {
+      await api(`/api/performers/${p.id}`, { method: "DELETE" });
+      toast(`Deleted performer "${p.name}"`);
+      goBack();
+    } catch (err) { toast(err.message); }
+  };
   const mergePBtn = document.getElementById("mergePerformerBtn");
   if (mergePBtn) mergePBtn.onclick = () => openMergePerformerModal();
   document.querySelectorAll("[data-perf-tab]").forEach((b) => (b.onclick = () => { state.perfDetailTab = b.dataset.perfTab; render(); }));

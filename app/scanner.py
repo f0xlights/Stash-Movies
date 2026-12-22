@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +17,15 @@ DVD_EXTS = {".iso", ".img", ".bin"}
 DVD5_MAX_BYTES = 4_700_000_000
 
 _DISC_PATTERN = re.compile(
-    r"[\s._\-\(\[]*(?:cd|disc|disk|dvd|part)[\s._\-]*([0-9]+)(?:[\s._\-]*(extras?|bonus|special))?[\s._\-\)\]]*",
+    r"[\s._\-\(\[]*(?:cd|disc|disk|dvd)[\s._\-]*([0-9]+)(?:[\s._\-]*(extras?|bonus|special))?[\s._\-\)\]]*",
     re.IGNORECASE,
 )
+# "DVD5" / "DVD9" (or "DVD-5" / "DVD-9") name the disc format, not a disc number
+_DVD_FORMAT_PATTERN = re.compile(r"(dvd-?)([59])(?![0-9a-z])", re.IGNORECASE)
+# "Part 2" / "Part II" belongs to the title: it is a different movie, not another disc
+_PART_PATTERN = re.compile(r"(?<![a-z])part[\s._\-]*([0-9]{1,2}|[ivx]+)(?![a-z0-9])", re.IGNORECASE)
+# How earlier versions read "Part N" (as a disc number); used to repair libraries they indexed
+_LEGACY_DISC_PATTERN = re.compile(_DISC_PATTERN.pattern.replace("|dvd)", "|dvd|part)"), re.IGNORECASE)
 _EXTRAS_PATTERN = re.compile(r"[\s._\-\(\[]*(extras?|bonus|special[\s._\-]*features?)[\s._\-\)\]]*", re.IGNORECASE)
 _YEAR_PATTERN = re.compile(r"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:[\s._\-\)\]]|$)")
 _NOISE_PATTERN = re.compile(
@@ -27,20 +34,43 @@ _NOISE_PATTERN = re.compile(
 )
 
 
-def parse_filename(path: Path) -> tuple[str, int | None, str]:
-    """Return (clean_title, year, disc_label) from a movie filename."""
-    stem = path.stem
+def _format_disc_label(match: re.Match[str]) -> str:
+    return f"Disc {match.group(1)} · Extras" if match.group(2) else f"Disc {match.group(1)}"
+
+
+def _strip_dvd_format(stem: str, siblings: Collection[str]) -> str:
+    """Drop DVD5/DVD9 format tags, unless the previous disc (DVD4/DVD8) sits next to this file."""
+
+    def _replace(m: re.Match[str]) -> str:
+        previous = f"{stem[: m.start(2)]}{int(m.group(2)) - 1}{stem[m.end(2) :]}"
+        return m.group(0) if previous.lower() in siblings else " "
+
+    return _DVD_FORMAT_PATTERN.sub(_replace, stem)
+
+
+def parse_filename(path: Path, siblings: Collection[str] = ()) -> tuple[str, int | None, str]:
+    """Return (clean_title, year, disc_label) from a movie filename.
+
+    `siblings` holds the lowercase stems of the files in the same directory.
+    """
+    stem = _strip_dvd_format(path.stem, siblings)
 
     disc_label = ""
     dm = _DISC_PATTERN.search(stem)
     if dm:
-        num = dm.group(1)
-        extra = dm.group(2)
-        disc_label = f"Disc {num} · Extras" if extra else f"Disc {num}"
+        disc_label = _format_disc_label(dm)
         stem = stem[: dm.start()] + " " + stem[dm.end() :]
     elif _EXTRAS_PATTERN.search(stem):
         disc_label = "Extras"
         stem = _EXTRAS_PATTERN.sub(" ", stem)
+
+    title, year = _clean_title(stem)
+    return title or path.stem, year, disc_label
+
+
+def _clean_title(stem: str) -> tuple[str, int | None]:
+    """Return (title, year) from a filename stem without its disc label."""
+    stem = _PART_PATTERN.sub(lambda m: f"Part {m.group(1).lstrip('0') or '0'}", stem)
 
     year: int | None = None
     ym = _YEAR_PATTERN.search(stem)
@@ -49,7 +79,9 @@ def parse_filename(path: Path) -> tuple[str, int | None, str]:
         # Prefer text before the year when present
         before = stem[: ym.start()].strip()
         if len(before) >= 2:
-            stem = before
+            # "Movie (2005) Part 2" must not collapse into "Movie (2005)"
+            part = _PART_PATTERN.search(stem, ym.end(1))
+            stem = f"{before} {part.group(0)}" if part and not _PART_PATTERN.search(before) else before
         else:
             stem = stem[: ym.start()] + " " + stem[ym.end() :]
 
@@ -57,10 +89,24 @@ def parse_filename(path: Path) -> tuple[str, int | None, str]:
     stem = re.sub(r"[\._]+", " ", stem)
     stem = re.sub(r"[\(\[\]\)]+", " ", stem)
     stem = re.sub(r"\s*-\s*$", "", stem)
-    title = re.sub(r"\s{2,}", " ", stem).strip()
-    if not title:
-        title = path.stem
-    return title, year, disc_label
+    return re.sub(r"\s{2,}", " ", stem).strip(), year
+
+
+def _repair_merged_part(db: Database, path: Path, title: str, year: int | None) -> bool:
+    """Separate a "Part N" file that an earlier version indexed as disc N of another movie.
+
+    Returns False when the file must be left exactly as it is (its movie is marked organized).
+    """
+    legacy = _LEGACY_DISC_PATTERN.search(path.stem)
+    if not legacy or "part" not in legacy.group(0).lower():
+        return True
+    legacy_title, _ = _clean_title(path.stem[: legacy.start()] + " " + path.stem[legacy.end() :])
+
+    def _same_movie(other: str) -> bool:
+        other_title, other_year, _ = parse_filename(Path(other))
+        return (other_title.lower(), other_year) == (title.lower(), year)
+
+    return db.repair_merged_file(str(path), _format_disc_label(legacy), legacy_title, title, year, _same_movie)
 
 
 def find_paired_file(path: Path) -> tuple[Path | None, int]:
@@ -105,6 +151,54 @@ def classify_disc(path: Path, total_bytes: int) -> tuple[str, str]:
     return "DVD5", f"{fs_sig} + size ({gb:.2f} GB <= 4.70 GB)"
 
 
+def _is_gone(path: str) -> bool:
+    """True only when the filesystem says the file does not exist (not on permission or I/O errors)."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _nearest_existing_dir(path: str, root: str) -> str:
+    parent = os.path.dirname(path)
+    while parent != root and not os.path.isdir(parent):
+        parent = os.path.dirname(parent)
+    return parent
+
+
+def _is_empty_or_unreadable(directory: str) -> bool:
+    try:
+        with os.scandir(directory) as entries:
+            return next(entries, None) is None
+    except OSError:
+        return True
+
+
+def _find_deleted_files(db: Database, root: str, seen: set[str], errors: list[str]) -> list[int]:
+    """Return ids of indexed files under root that were deleted from disk.
+
+    An unmounted share usually leaves an empty directory behind, so entries are kept when the
+    library folder is empty, or when several movies vanished from one directory that is now empty.
+    """
+    prefix = os.path.join(root, "")
+    by_dir: dict[str, list[dict[str, Any]]] = {}
+    for row in db.list_media_file_paths():
+        if row["path"].startswith(prefix) and row["path"] not in seen and _is_gone(row["path"]):
+            by_dir.setdefault(_nearest_existing_dir(row["path"], root), []).append(row)
+
+    deleted: list[int] = []
+    for directory, rows in by_dir.items():
+        several_movies = len({r["movie_id"] for r in rows}) > 1
+        if (directory == root or several_movies) and _is_empty_or_unreadable(directory):
+            errors.append(f"Folder is empty or unreadable, kept {len(rows)} missing file(s): {directory}")
+            continue
+        deleted.extend(r["id"] for r in rows)
+    return deleted
+
+
 def scan_library(db: Database) -> dict[str, Any]:
     """Scan ONLY enabled folders registered in library_folders (never scans all of /media)."""
     # Clean up any previously indexed .mds descriptor files (they are link files, not discs)
@@ -116,12 +210,20 @@ def scan_library(db: Database) -> dict[str, Any]:
         "files_found": 0,
         "files_added": 0,
         "files_updated": 0,
+        "files_removed": 0,
         "errors": [],
     }
 
+    seen: set[str] = set()
+    added: set[str] = set()
+    scanned_roots: list[str] = []
+
+    def _on_walk_error(exc: OSError) -> None:
+        summary["errors"].append(f"Cannot read folder: {exc.filename} ({exc.strerror})")
+
     for folder in folders:
         root = Path(folder["path"])
-        if not root.exists() or not root.is_dir():
+        if not os.path.isdir(root):
             summary["errors"].append(f"Folder not found: {root}")
             continue
 
@@ -133,8 +235,11 @@ def scan_library(db: Database) -> dict[str, Any]:
         elif folder["label"] == "MP4":
             allowed_exts = {".mp4"}
 
-        walker = os.walk(root) if folder["recursive"] else [(str(root), [], [p.name for p in root.iterdir() if p.is_file()])]
-        for dirpath, _dirnames, filenames in walker:
+        scanned_roots.append(str(root))
+        for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
+            if not folder["recursive"]:
+                dirnames.clear()
+            siblings = {Path(name).stem.lower() for name in filenames}
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
                 ext = fpath.suffix.lower()
@@ -145,7 +250,10 @@ def scan_library(db: Database) -> dict[str, Any]:
                 summary["files_found"] += 1
                 paired, total_bytes = find_paired_file(fpath)
                 disc_type, detected_by = classify_disc(fpath, total_bytes)
-                title, year, disc_label = parse_filename(fpath)
+                title, year, disc_label = parse_filename(fpath, siblings)
+                seen.add(str(fpath))
+                if not _repair_merged_part(db, fpath, title, year):
+                    continue
 
                 file_info = {
                     "path": str(fpath),
@@ -162,9 +270,15 @@ def scan_library(db: Database) -> dict[str, Any]:
                 _movie_id, created = db.upsert_movie_with_file(title, year, file_info)
                 if created:
                     summary["files_added"] += 1
+                    added.add(str(fpath))
                 else:
                     summary["files_updated"] += 1
 
         db.update_folder(folder["id"], file_count=folder_files)
+
+    # Only after every folder is indexed, so a file moved between folders keeps its movie
+    for scanned_root in scanned_roots:
+        deleted = _find_deleted_files(db, scanned_root, seen, summary["errors"])
+        summary["files_removed"] += db.remove_media_files(deleted, added)
 
     return summary

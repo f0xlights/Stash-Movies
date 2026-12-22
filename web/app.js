@@ -1527,7 +1527,7 @@ document.getElementById("scanBtn").onclick = async () => {
   toast("Scanning selected /media subfolders...");
   try {
     const res = await api("/api/scan", { method: "POST", body: "{}" });
-    toast(`Scan done: ${res.folders_scanned} folder(s), +${res.files_added} added, ${res.files_updated} updated`);
+    toast(`Scan done: ${res.folders_scanned} folder(s), +${res.files_added} added, ${res.files_updated} updated, ${res.files_removed} removed${res.errors.length ? `. ${res.errors.join(". ")}` : ""}`);
     loadCurrentTab();
   } catch (e) { toast(e.message); }
 };

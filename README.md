@@ -9,7 +9,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 ## How It Works
 
 1. **Mount `/media` once (read-only)** — Inside **Scraper & Scan**, use the built-in folder browser to select **only** the subfolders you want indexed. Everything else in `/media` is ignored.
-2. **Fast zero-bloat scanning** — Parses movie title, year, and multi-disc labels (`Disc 1`, `Disc 2`, `Extras`) directly from filenames, grouping multiple discs and paired copies (`DVD + MP4`) under a **single movie entry**.
+2. **Fast zero-bloat scanning** — Parses movie title, year, and multi-disc labels (`Disc 1`, `Disc 2`, `Extras`) directly from filenames, grouping multiple discs and paired copies (`DVD + MP4`) under a **single movie entry**. `Part 2` is read as part of the title, so sequels stay separate. Files deleted from disk are removed on the next scan, except when their folder is missing, unreadable, or empty (for example, an unmounted share).
 3. **Automatic `DVD9` / `DVD5` detection** — Reads ISO-9660/UDF headers and payload size (`> 4.70 GB → DVD9`, otherwise `DVD5`) and automatically pairs multi-file disc images (`.mds+.mdf`, `.bin+.cue`).
 4. **Hybrid playback directly from the browser**:
    - **MP4 files**: instant native HTML5 playback with HTTP `Range` seeking.

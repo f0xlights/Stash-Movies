@@ -34,8 +34,6 @@ const state = {
   selectedMovie: null,
   selectedFileIdx: 0,
   detailTab: "details",
-  streamDvdActive: false,
-  dvdSeekSec: 0,
   selectedPerformer: null,
   perfDetailTab: "movies",
   wlResults: [],
@@ -344,8 +342,6 @@ function renderMovieDetailView() {
   const st = m.status;
   const idx = Math.min(state.selectedFileIdx, Math.max(0, m.files.length - 1));
   const f = m.files[idx];
-  const isMp4 = f && f.disc_type === "MP4";
-  const dvdDurSec = (m.runtime && m.runtime > 0 ? m.runtime * 60 : 5400);
 
   return `
     <div class="stack gap-md">
@@ -385,52 +381,7 @@ function renderMovieDetailView() {
               </div>
             </div>
 
-            <div class="player-shell">
-              ${isMp4 ? `
-                <video controls preload="metadata" src="/api/stream/${f.id}"></video>
-              ` : state.streamDvdActive ? `
-                <video id="dvdVideoEl" controls autoplay src="/api/stream/${f.id}?start=${Math.floor(state.dvdSeekSec)}&duration=${dvdDurSec}"></video>
-                <div class="panel" style="border:none;border-top:1px solid var(--border);border-radius:0;padding:10px 14px">
-                  <div class="stack gap-xs">
-                    <div class="row justify-between small">
-                      <span class="muted">DVD Seek: <strong id="dvdSeekReadout" class="mono" style="color:var(--fg)">${fmtTime(state.dvdSeekSec)}</strong> / <span class="mono">${fmtTime(dvdDurSec)}</span></span>
-                      <span class="muted small">${m.runtime ? "" : "Est. 90m (scrape for exact runtime)"}</span>
-                    </div>
-                    <input id="dvdSeekRange" type="range" min="0" max="${dvdDurSec}" value="${Math.floor(state.dvdSeekSec)}" style="width:100%;accent-color:var(--primary);cursor:pointer" />
-                    <div class="row wrap gap-xs">
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="-300">−5m</button>
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="-30">−30s</button>
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="-10">−10s</button>
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="10">+10s</button>
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="30">+30s</button>
-                      <button type="button" class="btn btn-secondary" data-dvd-jump="300">+5m</button>
-                    </div>
-                  </div>
-                </div>
-              ` : `
-                <div class="disc-player">
-                  <div class="disc-icon">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-                      <circle cx="12" cy="12" r="10"></circle>
-                      <circle cx="12" cy="12" r="3"></circle>
-                    </svg>
-                  </div>
-                  <div class="row gap-xs" style="margin-bottom:8px">
-                    <span class="${badgeClass(f.disc_type)}">${f.disc_type} FULL DISC</span>
-                    ${f.disc_label ? `<span class="badge badge-dark">${esc(f.disc_label)}</span>` : ""}
-                  </div>
-                  <strong style="font-size:16px">${esc(f.path.split("/").pop())}</strong>
-                  <p class="muted small" style="max-width:460px;margin:8px 0 14px">
-                    Stream the main feature live in the browser via FFmpeg, or download an .M3U playlist to open the full disc with menus in VLC / Kodi.
-                  </p>
-                  <div class="row wrap gap-sm" style="justify-content:center">
-                    <button id="streamDvdBtn" class="btn btn-primary">Play Main Feature in Browser</button>
-                    <a class="btn btn-secondary" href="/api/files/${f.id}/playlist.m3u">Open Full Disc (VLC / M3U)</a>
-                    <button id="copyPathBtn" class="btn btn-secondary">Copy Path</button>
-                  </div>
-                </div>
-              `}
-            </div>
+            <div id="playerMount"></div>
           ` : ""}
 
           <div class="panel" style="padding:0;overflow:hidden">
@@ -932,7 +883,7 @@ function renderSettingsView() {
         <div class="row wrap justify-between gap-sm">
           <div>
             <h2 style="margin:0;font-size:16px;color:var(--danger-fg)">Clear Database</h2>
-            <p class="muted small" style="margin:2px 0 0">Delete all movies, performers, wishlist items, and downloaded images in <span class="mono">/config/posters</span> and <span class="mono">/config/performers</span>.</p>
+            <p class="muted small" style="margin:2px 0 0">Delete all movies, performers, wishlist items, and downloaded images and previews in <span class="mono">/config</span>.</p>
           </div>
           <button type="button" id="openClearDbBtn" class="btn btn-danger">Clear Database</button>
         </div>
@@ -952,6 +903,7 @@ function render() {
   else if (state.tab === "tags") out.innerHTML = renderTagsView();
   else if (state.tab === "tasks") out.innerHTML = renderTasksView();
   else if (state.tab === "settings") out.innerHTML = renderSettingsView();
+  mountPlayer(state.selectedMovie ? state.selectedMovie.files[state.selectedFileIdx] : null);
   bindEvents();
 }
 
@@ -1077,8 +1029,6 @@ function bindEvents() {
       state.selectedMovie = await api(`/api/movies/${mid}`);
       state.selectedFileIdx = 0;
       state.detailTab = "details";
-      state.streamDvdActive = false;
-      state.dvdSeekSec = 0;
       render();
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (e) { toast(e.message); }
@@ -1111,36 +1061,9 @@ function bindEvents() {
   };
   document.querySelectorAll("[data-select-file]").forEach((b) => (b.onclick = () => {
     state.selectedFileIdx = Number(b.dataset.selectFile);
-    state.streamDvdActive = false;
-    state.dvdSeekSec = 0;
     render();
   }));
   document.querySelectorAll("[data-detail-tab]").forEach((b) => (b.onclick = () => { state.detailTab = b.dataset.detailTab; render(); }));
-  const streamDvd = document.getElementById("streamDvdBtn");
-  if (streamDvd) streamDvd.onclick = () => { state.streamDvdActive = true; state.dvdSeekSec = 0; render(); };
-  const dvdSeekRange = document.getElementById("dvdSeekRange");
-  if (dvdSeekRange) {
-    dvdSeekRange.oninput = (e) => {
-      const readout = document.getElementById("dvdSeekReadout");
-      if (readout) readout.textContent = fmtTime(Number(e.target.value));
-    };
-    dvdSeekRange.onchange = (e) => {
-      state.dvdSeekSec = Number(e.target.value);
-      render();
-    };
-  }
-  document.querySelectorAll("[data-dvd-jump]").forEach((btn) => (btn.onclick = () => {
-    const m = state.selectedMovie;
-    const maxDur = (m && m.runtime > 0 ? m.runtime * 60 : 5400);
-    state.dvdSeekSec = Math.max(0, Math.min(maxDur - 5, state.dvdSeekSec + Number(btn.dataset.dvdJump)));
-    render();
-  }));
-  const copyPath = document.getElementById("copyPathBtn");
-  if (copyPath) copyPath.onclick = () => {
-    const f = state.selectedMovie.files[state.selectedFileIdx];
-    navigator.clipboard?.writeText(f.path).catch(() => {});
-    toast(`Copied: ${f.path}`);
-  };
   const scrapeMovie = () => openScrapeModal("movie", state.selectedMovie);
   const smBtn = document.getElementById("scrapeMovieBtn");
   if (smBtn) smBtn.onclick = scrapeMovie;

@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import net
+from . import identify, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
@@ -455,6 +455,16 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/images/remote":
             return self._send_remote_image(q("url"))
 
+        if path == "/api/identify":
+            db = self.server.db
+            return self._send_json({
+                **identify.load_config(db),
+                "available": [{"id": s["id"], "name": s["name"], "type": s["type"]} for s in identify.available_sources(db)],
+                "genders": identify.GENDER_NAMES,
+                "tags": sorted(db.known_tags().values(), key=str.lower),
+                "folders": [f["path"] for f in db.list_folders() if f["enabled"]],
+            })
+
         if path == "/api/backups":
             return self._send_json({"items": self.server.db.list_backups()})
 
@@ -631,10 +641,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"updated": count})
 
         if path == "/api/movies/identify":
-            ids = [int(i) for i in (body.get("ids") or [])]
+            db = self.server.db
+            try:
+                config = identify.clean_config(body["config"], db) if body.get("config") else identify.load_config(db)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            if not config["sources"]:
+                return self._send_json({"error": "Choose at least one source"}, 400)
+            if body.get("all"):
+                ids = db.movies_to_identify([str(p) for p in body.get("paths") or []])
+            else:
+                ids = [int(i) for i in (body.get("ids") or [])]
             if not ids:
-                return self._send_json({"error": "No movies selected"}, 400)
-            return self._send_json({"task_id": self.server.scraper.start(ids), "queued": len(ids)}, 202)
+                return self._send_json({"error": "No movies to identify"}, 400)
+            return self._send_json({"task_id": self.server.scraper.start(ids, config), "queued": len(ids)}, 202)
 
         if path == "/api/database/clear":
             tid = start_task("Clear Database", "Deleting records and cached images")
@@ -860,6 +880,11 @@ class Handler(BaseHTTPRequestHandler):
                 db.set_setting("scan_interval_hours", max(0, min(168, int(body["scan_interval_hours"] or 0))))
             if "improve_covers" in body:
                 db.set_setting("improve_covers", bool(body["improve_covers"]))
+            if isinstance(body.get("identify"), dict):
+                try:
+                    db.set_setting("identify", identify.clean_config(body["identify"], db))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
             if isinstance(body.get("proxy"), dict):
                 before = db.get_settings()
                 try:

@@ -228,7 +228,9 @@ class CoverSearchTests(unittest.TestCase):
         self.assertIsNone(image_search.image_info(b"<html>"))
 
 
-class AutoScrapeTests(unittest.TestCase):
+class AutoScrapeCase(unittest.TestCase):
+    """A server with fake sites."""
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -314,7 +316,17 @@ class AutoScrapeTests(unittest.TestCase):
             with exc:
                 return exc.code, json.load(exc)
 
-    # ---------- Tests ----------
+    def _drawn_cover(self, title: str, url: str, seed: int, width: int = 400, quality: int = 90) -> dict:
+        rng = random.Random(seed)
+        img = Image.new("L", (8, 12))
+        img.putdata([rng.randrange(256) for _ in range(96)])
+        out = io.BytesIO()
+        img.resize((width, width * 3 // 2), Image.Resampling.BICUBIC).convert("RGB").save(out, "JPEG", quality=quality)
+        self.images[url] = out.getvalue()
+        return {"title": title, "image_url": url, "thumbnail_url": url, "source": "x"}
+
+
+class AutoScrapeTests(AutoScrapeCase):
     def test_metadata_and_cover_are_filled_in(self) -> None:
         mid = self._add("Shift #2", 2005)
         self.db.update_movie(mid, {"director": "Typed By Hand"})
@@ -379,15 +391,6 @@ class AutoScrapeTests(unittest.TestCase):
         self.assertEqual(self.db.get_movie(still)["poster_url"], "")
         movie = self.db.get_movie(plain)
         self.assertEqual((movie["poster_url"], movie["match_status"]), ("", "review"))
-
-    def _drawn_cover(self, title: str, url: str, seed: int, width: int = 400, quality: int = 90) -> dict:
-        rng = random.Random(seed)
-        img = Image.new("L", (8, 12))
-        img.putdata([rng.randrange(256) for _ in range(96)])
-        out = io.BytesIO()
-        img.resize((width, width * 3 // 2), Image.Resampling.BICUBIC).convert("RGB").save(out, "JPEG", quality=quality)
-        self.images[url] = out.getvalue()
-        return {"title": title, "image_url": url, "thumbnail_url": url, "source": "x"}
 
     def test_repeated_listings_of_the_first_volume_need_no_choice(self) -> None:
         mid = self._add("Shift #1", 2003)

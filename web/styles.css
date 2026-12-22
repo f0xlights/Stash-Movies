@@ -225,3 +225,22 @@ td.right, th.right { text-align: right; }
   .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cast-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Identify */
+.identify-card { max-width: 860px; overflow: hidden; }
+.identify-body { overflow-y: auto; min-height: 0; padding-right: 4px; }
+.identify-body h4 { margin: 0; font-size: 14px; }
+.identify-body p { margin: 0; }
+.identify-body label { cursor: pointer; }
+.identify-source { padding: 6px 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.identify-source .icon-btn:disabled { opacity: 0.3; cursor: default; }
+.identify-source > .divider-top { margin-top: 6px; padding-bottom: 6px; }
+.identify-fields { border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.identify-field { display: grid; grid-template-columns: 120px 1fr 130px; align-items: center; gap: 10px; padding: 6px 12px; }
+.identify-field + .identify-field { border-top: 1px solid var(--border); }
+.identify-tag { padding-left: 24px; }
+.identify-tag .input { max-width: 240px; }
+@media (max-width: 780px) {
+  .identify-field { grid-template-columns: 1fr; gap: 6px; }
+  .identify-field > span:empty { display: none; }
+}

@@ -290,7 +290,7 @@ function renderMoviesView() {
             <button id="selClearBtn" class="btn btn-secondary">Clear</button>
           </div>
           <div class="row wrap gap-sm">
-            <button id="bulkIdentifyBtn" class="btn btn-primary" ${selCount ? "" : "disabled"}>Identify Selected</button>
+            <button id="bulkIdentifyBtn" class="btn btn-primary" ${selCount ? "" : "disabled"}>Identify…</button>
             ${wishlist ? "" : `<button id="bulkOrgYesBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Organized</button>
             <button id="bulkOrgNoBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Unorganized</button>`}
           </div>
@@ -897,6 +897,7 @@ function renderTasksView() {
           <h2 style="margin:0;font-size:16px">Tasks</h2>
           <div class="row gap-sm">
             <button id="tasksRefreshBtn" class="btn btn-secondary">Refresh</button>
+            <button id="identifyAllBtn" class="btn btn-secondary">Identify…</button>
             <button id="autoScrapeBtn" class="btn btn-primary">Auto-Scrape Now</button>
             <button id="tasksScanBtn" class="btn btn-secondary">Scan Library</button>
           </div>
@@ -1472,18 +1473,9 @@ function bindEvents() {
   const bulkOrgNo = document.getElementById("bulkOrgNoBtn");
   if (bulkOrgNo) bulkOrgNo.onclick = () => bulkOrg(false);
   const bulkIdentify = document.getElementById("bulkIdentifyBtn");
-  if (bulkIdentify) bulkIdentify.onclick = async () => {
-    const ids = [...state.selectedIds];
-    if (!ids.length) return;
-    try {
-      const res = await api("/api/movies/identify", { method: "POST", body: JSON.stringify({ ids }) });
-      toast(`Identify started for ${res.queued} movie(s)`);
-      refreshSummary();
-      state.selectMode = false;
-      state.selectedIds.clear();
-      render();
-    } catch (e) { toast(e.message); }
-  };
+  if (bulkIdentify) bulkIdentify.onclick = () => openIdentify([...state.selectedIds]);
+  const identifyAll = document.getElementById("identifyAllBtn");
+  if (identifyAll) identifyAll.onclick = () => openIdentify();
 
   const vg = document.getElementById("viewGridBtn");
   if (vg) vg.onclick = () => { state.viewMode = "grid"; savePrefs(); render(); };

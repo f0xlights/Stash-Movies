@@ -84,13 +84,13 @@ class DuplicateTitleTests(unittest.TestCase):
         self.assertIn("Another movie is already named", res["error"])
 
     def test_identify_continues_past_unexpected_error(self) -> None:
-        def scrape(movie_id: int) -> tuple[str, bool]:
+        def identify(movie_id: int, config: dict) -> tuple[str, bool]:
             if movie_id == self.rip:
                 raise RuntimeError("boom")
             self.db.update_movie(movie_id, {"studio": "Scraped"})
             return "matched", False
 
-        with mock.patch.object(self.server.scraper, "scrape_movie", scrape):
+        with mock.patch.object(self.server.scraper, "identify_movie", identify):
             task = self._identify([self.rip, self.alien])
         self.assertEqual(task["status"], "done")
         self.assertEqual(

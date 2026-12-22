@@ -1167,6 +1167,8 @@ class Database:
             old_url = _build_source_url(row["scraper_source"] or "", row["scraper_id"] or "")
             existing_urls = _merge_source_urls(existing_urls, row["scraper_source"] or "", old_url)
             new_url = _build_source_url(scraper_source or "", scraper_id or "")
+            if data.get("replace_urls"):
+                existing_urls = []
             merged_urls = _merge_source_urls(existing_urls, scraper_source or "", new_url)
             if isinstance(data.get("urls"), list):
                 for u in data["urls"]:
@@ -1235,6 +1237,13 @@ class Database:
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     ptags = p.get("tags", []) if isinstance(p, dict) else []
                     ptags_json = json.dumps(normalize_tags(ptags) if isinstance(ptags, list) else [])
+                    if isinstance(p, dict) and p.get("performer_id") in cast:
+                        # Someone who stays in the cast: nothing to look up or complete
+                        conn.execute(
+                            "INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json) VALUES (?, ?, ?, ?, ?)",
+                            (movie_id, p["performer_id"], prole, idx, ptags_json),
+                        )
+                        continue
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
                     new_purl = _build_performer_url(psrc or "", pid_ext or "")
@@ -1493,6 +1502,14 @@ class Database:
                 return r
         return None
 
+    def find_performer(
+        self, name: str, aliases: str, born: str, page: str, cast: frozenset[int] = frozenset()
+    ) -> dict[str, Any] | None:
+        """The performer that a scraped one would be saved as, if there is one already."""
+        with self.connect() as conn:
+            row = self._find_performer_match(conn, name, aliases, born, page, cast)
+        return dict(row) if row else None
+
     def delete_performer(self, perf_id: int) -> bool:
         with _lock, self.connect() as conn:
             row = conn.execute("SELECT image_path FROM performers WHERE id = ?", (perf_id,)).fetchone()
@@ -1708,6 +1725,12 @@ class Database:
                     if not q or q in t.lower():
                         counts[t] = counts.get(t, 0) + 1
         return [{"name": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
+
+    def known_tags(self) -> dict[str, str]:
+        """Every tag in use, wishlist included, by its lowercase name."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT DISTINCT tags_json FROM movies WHERE COALESCE(tags_json, '') NOT IN ('', '[]')").fetchall()
+        return {t.lower(): t for r in rows for t in json.loads(r["tags_json"])}
 
     def delete_tag(self, name: str) -> int:
         target = name.strip().lower()
@@ -1966,6 +1989,21 @@ class Database:
                 ORDER BY id DESC
                 """,
                 (retry_before, retry_before),
+            ).fetchall()
+            return [r["id"] for r in rows]
+
+    def movies_to_identify(self, folders: list[str]) -> list[int]:
+        """Movies with files in the given folders, or in all of them. Organized movies are left out."""
+        inside = " OR ".join("substr(f.path, 1, ?) = ?" for _ in folders) or "1"
+        prefixes = [f"{folder.rstrip('/')}/" for folder in folders]
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT id FROM movies WHERE organized = 0
+                AND EXISTS (SELECT 1 FROM media_files f WHERE f.movie_id = movies.id AND ({inside}))
+                ORDER BY sort_title
+                """,
+                [value for prefix in prefixes for value in (len(prefix), prefix)],
             ).fetchall()
             return [r["id"] for r in rows]
 
@@ -2275,6 +2313,12 @@ class Database:
             )
         out.sort(key=lambda g: _natural_key(g["name"]))
         return out
+
+    def known_studio(self, name: str) -> str:
+        """The studio as it is written in the library, or an empty text."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT studio FROM movies WHERE lower(studio) = lower(?) LIMIT 1", (name,)).fetchone()
+        return row["studio"] if row else ""
 
     def list_studios(self) -> list[dict[str, Any]]:
         with self.connect() as conn:

@@ -202,6 +202,27 @@
     </div>
   </div>
 
+  <!-- Identify Modal, filled in by identify.js -->
+  <div id="identifyModal" class="modal-backdrop hidden">
+    <div class="modal-card identify-card" role="dialog" aria-modal="true" aria-labelledby="identifyTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="identifyTitle">Identify</h3>
+          <p id="identifyScope" class="muted small"></p>
+        </div>
+        <button id="closeIdentifyModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <div id="identifyBody" class="identify-body stack gap-md"></div>
+      <div class="row wrap justify-between gap-sm pt-md divider-top">
+        <button type="button" id="saveIdentifyBtn" class="btn btn-secondary">Save as Default</button>
+        <div class="row gap-sm">
+          <button type="button" id="cancelIdentifyBtn" class="btn btn-secondary">Cancel</button>
+          <button type="button" id="runIdentifyBtn" class="btn btn-primary">Identify</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- GitHub Scraper Repository Browser Modal -->
   <div id="repoModal" class="modal-backdrop hidden">
     <div class="modal-card" style="max-width:760px">
@@ -293,6 +314,7 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="/player.js"></script>
+  <script src="/identify.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

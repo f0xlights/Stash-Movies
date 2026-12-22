@@ -117,6 +117,22 @@ After each scan and at startup, the app looks up movies without metadata, then c
 
 ---
 
+## Identify
+
+Works like **Identify** in Stash. Open it from **Movies → Select → Identify…** for the selected movies, or from **Tasks & Logs → Identify…** for the whole library or some folders.
+
+- **Sources**: choose the scrapers and their order. The first one that recognizes the movie is used and the others are not asked. If the movie already has a page on that source, that page is read instead of searching by title.
+- **Fields**: each field has a strategy. **Ignore** never changes it. **Merge** fills it in if it is empty, and adds to performers, tags and links. **Overwrite** replaces it when the source has a value.
+- **Create missing** (studio, performers, tags): when off, only names that are already in your library are used.
+- **Options**: mark as Organized, performer genders, movies with more than one match, and new performers with a single name. Skipped ones can get a tag of your choice.
+- Each source can have its own options, which replace the default ones.
+- Movies marked **Organized** are never changed. Uncertain matches go to **Review**.
+- The cover comes from the cover sites in **Scraper & Scan → Automation**. With **Merge**, a cover that is already there stays.
+
+**Save as Default** keeps the settings for the next time. They do not change the automatic runs, which fill in only empty fields.
+
+---
+
 ## External Scrapers (`/config/scrapers`)
 
 Drop Stash-compatible YAML scraper files into:

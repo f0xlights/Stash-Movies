@@ -158,28 +158,26 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
             pimg = ""
 
         # Extract per-performer category tags (e.g. "Anal", "Creampie", "Bald", "A2M")
-        # Ignoring the performer link text and ignoring "(Credited: ...)" completely
+        # Strip <a>...</a> (performer name), <i>...</i> / <em>...</em> ("Credited: ..."),
+        # and all remaining HTML tags so ONLY the pure category tokens remain.
+        box_html = lxml_html.tostring(box, encoding="unicode")
+        box_html = re.sub(r"<a\b[^>]*>.*?</a>", " ", box_html, flags=re.I | re.S)
+        box_html = re.sub(r"<(?:i|em)\b[^>]*>.*?</(?:i|em)>", " ", box_html, flags=re.I | re.S)
+        box_html = re.sub(r"<[^>]+>", " ", box_html)
+        box_html = box_html.replace("&nbsp;", " ").replace("&#160;", " ").replace("\xa0", " ")
+        name_words = {w.lower() for w in re.split(r"[\s\-]+", pname) if w}
         perf_tags: list[str] = []
-        raw_texts: list[str] = []
-        for tnode in box.xpath(".//text()"):
-            parent = tnode.getparent()
-            if parent is not None and parent.tag.lower() in ("a", "i", "em"):
+        for tok in box_html.split():
+            cleaned_tok = tok.strip(",;:/|()&")
+            if not cleaned_tok:
                 continue
-            txt = _clean(str(tnode)).replace("\xa0", " ").strip()
-            if not txt:
+            low_tok = cleaned_tok.lower()
+            if low_tok.startswith("credited") or low_tok in name_words:
                 continue
-            if txt.lower().startswith("(credited"):
-                continue
-            raw_texts.append(txt)
-        tag_blob = " ".join(raw_texts)
-        for tok in tag_blob.split():
-            cleaned_tok = tok.strip(",;:/|")
-            if not cleaned_tok or cleaned_tok.lower().startswith("credited"):
-                continue
-            if cleaned_tok.lower() not in {x.lower() for x in perf_tags}:
+            if low_tok not in {x.lower() for x in perf_tags}:
                 perf_tags.append(cleaned_tok)
-            if cleaned_tok.lower() not in movie_tag_seen:
-                movie_tag_seen[cleaned_tok.lower()] = cleaned_tok
+            if low_tok not in movie_tag_seen:
+                movie_tag_seen[low_tok] = cleaned_tok
                 tags.append(cleaned_tok)
 
         performers.append(

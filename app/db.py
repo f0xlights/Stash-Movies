@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,7 +41,7 @@ def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
         }
         if "iafd.com" in image_url.lower():
             headers["Referer"] = "https://www.iafd.com/"
-        resp = requests.get(image_url, headers=headers, timeout=10, allow_redirects=True)
+        resp = requests.get(image_url, headers=headers, timeout=5, allow_redirects=True)
         if resp.status_code != 200 or not resp.content:
             return ""
         ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -685,6 +686,22 @@ class Database:
 
     def update_movie(self, movie_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         now = utc_now()
+        # Pre-download new performer images in parallel OUTSIDE the DB lock so PATCH never stalls
+        cached_images: dict[str, str] = {}
+        if isinstance(data.get("performers"), list):
+            urls_to_cache = list({
+                (p.get("image_url") or "").strip()
+                for p in data["performers"]
+                if isinstance(p, dict) and (p.get("image_url") or "").strip().startswith(("http://", "https://"))
+            })
+            if urls_to_cache:
+                def _dl(u: str) -> tuple[str, str]:
+                    return u, _cache_performer_image(self.performers_dir, u)
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    for u, fname in ex.map(_dl, urls_to_cache[:24]):
+                        if fname:
+                            cached_images[u] = fname
+
         with _lock, self.connect() as conn:
             row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
             if not row:
@@ -798,7 +815,7 @@ class Database:
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
                     new_purl = _build_performer_url(psrc or "", pid_ext or "")
                     prow = self._find_performer_match(conn, pname, paliases, pborn)
-                    cached_pimg = _cache_performer_image(self.performers_dir, pimg) if pimg else ""
+                    cached_pimg = cached_images.get(pimg.strip(), "") if pimg else ""
                     if prow:
                         perf_id = prow["id"]
                         merged_aliases = _merge_aliases(

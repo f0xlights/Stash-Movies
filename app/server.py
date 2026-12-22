@@ -667,13 +667,21 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
         if m:
-            updated = self.server.db.update_movie(int(m.group(1)), body)
-            return self._send_json(updated, 200 if updated else 404)
+            try:
+                updated = self.server.db.update_movie(int(m.group(1)), body)
+                return self._send_json(updated, 200 if updated else 404)
+            except Exception as exc:
+                log("ERROR", "api", f"PATCH /api/movies/{m.group(1)} failed: {exc}")
+                return self._send_json({"error": str(exc)}, 500)
 
         m = re.fullmatch(r"/api/performers/(\d+)", path)
         if m:
-            updated = self.server.db.update_performer(int(m.group(1)), body)
-            return self._send_json(updated, 200 if updated else 404)
+            try:
+                updated = self.server.db.update_performer(int(m.group(1)), body)
+                return self._send_json(updated, 200 if updated else 404)
+            except Exception as exc:
+                log("ERROR", "api", f"PATCH /api/performers/{m.group(1)} failed: {exc}")
+                return self._send_json({"error": str(exc)}, 500)
 
         m = re.fullmatch(r"/api/folders/(\d+)", path)
         if m:

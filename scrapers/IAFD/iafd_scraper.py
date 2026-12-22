@@ -32,8 +32,12 @@ HEADERS = {
 }
 
 
-def _get(url: str, timeout: int = 12) -> str:
-    r = requests.get(url, headers=HEADERS, timeout=timeout, allow_redirects=True)
+_SESSION = requests.Session()
+_SESSION.headers.update(HEADERS)
+
+
+def _get(url: str, timeout: int = 18) -> str:
+    r = _SESSION.get(url, timeout=timeout, allow_redirects=True)
     r.raise_for_status()
     return r.text
 
@@ -209,7 +213,7 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
         return p
 
     if performers:
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=3) as ex:
             performers = list(ex.map(_enrich, performers[:18])) + performers[18:]
 
     return {

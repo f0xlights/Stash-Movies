@@ -1946,7 +1946,7 @@ class Database:
                 SELECT id, title, year, organized, poster_url, poster_path, poster_width, back_path, improve_sources FROM movies
                 WHERE poster_path != '' AND match_status != 'review'
                   AND ((organized = 0 AND poster_width < ?) OR COALESCE(back_path, '') = '')
-                ORDER BY poster_width, id DESC
+                ORDER BY poster_width >= 500 AND COALESCE(back_path, '') != '', poster_width, id DESC
                 """,
                 (good_width,),
             ).fetchall()

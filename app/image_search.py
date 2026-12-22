@@ -156,8 +156,8 @@ def search_aebn(query: str) -> list[dict[str, Any]]:
     return parse_aebn(_get(AEBN_SEARCH, params={"query": query}, cookies={"ageGated": "true"}).text)
 
 
-# In the order they are searched. AdultDVDMarketplace is last because it is the slowest
-COVER_SOURCES = {JEEDOO: search_jeedoo, EMPIRE: search_empire, AEBN: search_aebn, ADMP: search_admp}
+# In the order they are searched: the sites with the largest covers first
+COVER_SOURCES = {ADMP: search_admp, JEEDOO: search_jeedoo, EMPIRE: search_empire, AEBN: search_aebn}
 
 
 def test_sites() -> list[dict[str, Any]]:

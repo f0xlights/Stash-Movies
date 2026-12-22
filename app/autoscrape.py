@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -17,9 +19,7 @@ import requests
 from . import net
 from .db import Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
 from .image_search import (
-    ADMP,
     COVER_SOURCES,
-    JEEDOO,
     PROXY_ONLY,
     Pacer,
     back_cover_url,
@@ -80,6 +80,11 @@ def cache_cover(db: Database, movie: dict[str, Any]) -> bool:
     return True
 
 
+def _duration(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    return f"about {minutes // 60} h {minutes % 60} min" if minutes >= 60 else f"about {minutes} min"
+
+
 def save_back_cover(db: Database, movie_id: int, front_url: str) -> bool:
     """Save the back that belongs to the movie's front cover, or to the same front on another site."""
     movie = db.get_movie(movie_id)
@@ -106,10 +111,9 @@ class AutoScraper:
         self._current: int | None = None
         self._worker: threading.Thread | None = None
         self._stop = threading.Event()  # cancels the current job
-        self._admp_pace = Pacer(10)  # the site asks crawlers for 10 seconds between requests
-        self._jeedoo_pace = Pacer(2)
-        self._source_pace = Pacer(1)
-        self._proxied_pace = Pacer(3)
+        self._source_pace = Pacer(1)  # metadata sites
+        self._search_pace = {source: Pacer(2) for source in COVER_SOURCES}  # each site on its own
+        self._image_pace = Pacer(1)
 
     # ---------- Jobs ----------
     def start(self, ids: list[int] | None = None) -> int | None:
@@ -399,7 +403,7 @@ class AutoScraper:
         for c in candidates:
             fingerprint = None
             if not self._stop.is_set():
-                self._pace(c["source"]).wait(self._stop)
+                self._image_pace.wait(self._stop)
                 try:
                     fingerprint = picture_hash(fetch_image(c["thumbnail_url"])[0])
                 except Exception as exc:
@@ -453,14 +457,11 @@ class AutoScraper:
         enabled = self.db.get_settings()["cover_sources"]
         return [s for s in COVER_SOURCES if s in enabled and (s not in PROXY_ONLY or net.proxy_enabled())]
 
-    def _pace(self, source: str) -> Pacer:
-        if source in PROXY_ONLY:
-            return self._proxied_pace
-        return {JEEDOO: self._jeedoo_pace, ADMP: self._admp_pace}.get(source, self._source_pace)
-
     # ---------- Better covers and back covers ----------
-    def improve_cover(self, movie_id: int, skip: set[str] | None = None) -> tuple[bool, bool]:
-        """Look for the same front cover in a larger size, and for its back.
+    def improve_cover(
+        self, movie_id: int, skip: set[str] | None = None, sources: list[str] | None = None
+    ) -> tuple[bool, bool]:
+        """Look for the same front cover in a larger size, and for its back, on several sites at once.
 
         Only the same picture is accepted, so a cover is never replaced by the one of another movie or edition.
         Returns (larger cover saved, back cover saved). Sites that fail are added to skip.
@@ -468,37 +469,41 @@ class AutoScraper:
         movie = self.db.get_movie(movie_id)
         front = self.db.cover_file(movie_id)
         current = picture_hash(front) if front else None
-        if not movie or current is None:
+        sources = [s for s in (sources or self.cover_sources()) if s not in (skip or ())]
+        if not movie or current is None or not sources:
             return False, False
-        width = movie["poster_width"]
-        best: tuple[int, str, bytes, str] | None = None
-        backs: list[tuple[int, str]] = []
-        searched = set()
-        for source in self.cover_sources():
-            if self._stop.is_set():
-                return False, False
-            if skip is not None and source in skip:
-                continue
-            try:
-                found = [{**c, "score": self._cover_score(movie, c)} for c in self._search_covers(source, movie)]
-                found = sorted((c for c in found if c["score"] >= 60), key=lambda c: -c["score"])[:3]
-                for c in found:
-                    self._pace(source).wait(self._stop)
-                    if not same_picture(current, picture_hash(fetch_image(c["thumbnail_url"])[0])):
-                        continue
-                    data, ext, new_width, _ = fetch_image(c["image_url"])
+
+        def _same_cover(source: str) -> tuple[int, str, bytes, str] | None:
+            found = [{**c, "score": self._cover_score(movie, c)} for c in self._search_covers(source, movie)]
+            found = sorted((c for c in found if c["score"] >= 60), key=lambda c: -c["score"])[:3]
+            for c in found:
+                if self._stop.is_set():
+                    break
+                if same_picture(current, picture_hash(fetch_image(c["thumbnail_url"])[0])):
+                    data, ext, width, _ = fetch_image(c["image_url"])
                     if same_picture(current, picture_hash(data)):
-                        backs.append((new_width, c["image_url"]))
-                        if new_width >= max(width * BETTER_COVER_RATIO, best[0] + 1 if best else 0):
-                            best = (new_width, c["image_url"], data, ext)
-                        break
+                        return width, c["image_url"], data, ext
+            return None
+
+        width = movie["poster_width"]
+        covers: list[tuple[int, str, bytes, str]] = []
+        searched = set()
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            jobs = {source: pool.submit(_same_cover, source) for source in sources}
+        for source, job in jobs.items():
+            try:
+                cover = job.result()
                 searched.add(source)
+                if cover:
+                    covers.append(cover)
             except Exception as exc:
                 log("WARN", "cover", f"{source} failed for '{movie['title']}': {exc}")
                 if skip is not None:
                     skip.add(source)
         if self._stop.is_set():
             return False, False
+        covers.sort(key=lambda c: -c[0])
+        best = covers[0] if covers and covers[0][0] >= width * BETTER_COVER_RATIO else None
         if best and not movie["organized"]:
             back = {"back_url": movie["back_url"], "back_path": self.db.back_file_name(movie_id)}
             path = save_cover(self.db.posters_dir, movie_id, best[1], best[2], best[3])
@@ -509,8 +514,7 @@ class AutoScraper:
             best = None
         back_saved = False
         if not movie["back_url"]:
-            for _, url in sorted(backs, reverse=True):
-                back_saved = back_saved or save_back_cover(self.db, movie_id, url)
+            back_saved = any(save_back_cover(self.db, movie_id, url) for _, url, _, _ in covers)
         done = set((movie["improve_sources"] or "").split("|")) | searched
         self.db.set_match(movie_id, improve_sources="|".join(sorted(done - {""})))
         return bool(best), back_saved
@@ -529,9 +533,8 @@ class AutoScraper:
             if waiting():
                 break
             update_task(tid, done=i, total=len(movies), detail=f"{summary}. Back covers: {backs} added")
-            source = ADMP if "adultdvdmarketplace" in movie["poster_url"] else ""
             if back_cover_url(movie["poster_url"]):
-                self._pace(source).wait(self._stop)
+                self._image_pace.wait(self._stop)
                 try:
                     backs += save_back_cover(self.db, movie["id"], movie["poster_url"])
                 except Exception as exc:
@@ -539,21 +542,26 @@ class AutoScraper:
                     continue  # tried again on the next run
             self.db.set_match(movie["id"], back_checked_url=movie["poster_url"])
 
-        failing: dict[str, int] = {}
         sources = self.cover_sources()
         movies = self.db.movies_to_improve(sources, SHARP_COVER_WIDTH) if sources else []
+        failing = dict.fromkeys(sources, 0)
+        started = time.monotonic()
         for i, movie in enumerate(movies):
             self._run_requested(tid)
-            if waiting() or all(failing.get(s, 0) >= MAX_FAILURES for s in sources):
+            active = [s for s in sources if failing[s] < MAX_FAILURES]
+            if waiting() or not active:
                 break
-            update_task(tid, done=i, total=len(movies), detail=f"{summary}. Better covers: {better}, back covers: {backs}")
-            off = {s for s in sources if failing.get(s, 0) >= MAX_FAILURES}
-            skip = set(off)
-            res = self.improve_cover(movie["id"], skip)
+            left = f", {_duration((time.monotonic() - started) / i * (len(movies) - i))} left" if i >= 5 else ""
+            update_task(
+                tid, done=i, total=len(movies),
+                detail=f"Looking for larger and back covers{left}. {better} larger, {backs} backs so far. {summary}",
+            )
+            failed: set[str] = set()
+            res = self.improve_cover(movie["id"], failed, active)
             better += res[0]
             backs += res[1]
-            for s in sources:
-                failing[s] = failing.get(s, 0) + 1 if s in skip else 0
+            for s in active:
+                failing[s] = failing[s] + 1 if s in failed else 0
         return f", {better} better covers, {backs} back covers" if better or backs else ""
 
     def _search_covers(self, source: str, movie: dict[str, Any]) -> list[dict[str, Any]]:
@@ -562,7 +570,7 @@ class AutoScraper:
             queries = [queries[0], queries[-1]]  # the first volume is often listed without its number
         else:
             queries = queries[:1]
-        pace = self._pace(source)
+        pace = self._search_pace[source]
         found: list[dict[str, Any]] = []
         for query in queries:
             pace.wait(self._stop)

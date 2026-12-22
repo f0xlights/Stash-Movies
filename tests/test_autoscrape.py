@@ -151,7 +151,7 @@ class AutoScrapeTests(unittest.TestCase):
             conn.execute("UPDATE scrapers SET enabled = 0 WHERE name != 'IAFD'")
         self.server = server_mod.AppServer(("127.0.0.1", 0), self.db, Path(tmp.name))
         self.scraper = self.server.scraper
-        for pace in (self.scraper._admp_pace, self.scraper._jeedoo_pace, self.scraper._source_pace, self.scraper._proxied_pace):
+        for pace in (self.scraper._source_pace, self.scraper._image_pace, *self.scraper._search_pace.values()):
             pace.seconds = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -582,6 +582,14 @@ class AutoScrapeTests(unittest.TestCase):
         sources = self.scraper.cover_sources()
         self.assertEqual(self.db.movies_to_improve(sources, 700), [])
         self.assertEqual(len(self.db.movies_to_improve([*sources, "AEBN"], 700)), 1)  # a new site is worth a look
+
+    def test_every_site_is_searched_once(self) -> None:
+        self._with_cover("Shift #2", "http://t/2", 1, 300)
+        order: list[str] = []
+        with mock.patch.object(self.scraper, "_search_covers", lambda source, movie: order.append(source) or []):
+            self._wait(self.scraper.start())
+            self._wait(self.scraper.start())
+        self.assertEqual(sorted(order), ["AdultDVDMarketplace", "jeedoo.com"])
 
     def test_a_new_cover_drops_the_old_back(self) -> None:
         mid = self._with_cover("Shift #2", self.A_FRONT.format(1), 1, 800)

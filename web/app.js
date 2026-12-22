@@ -990,7 +990,7 @@ function renderSettingsView() {
           <div class="row wrap gap-md">
             ${["TPDB", "jeedoo.com", "AdultDVDMarketplace", "Adult Empire", "AEBN"].map((c) => `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>`).join("")}
           </div>
-          <span class="muted">AdultDVDMarketplace is used last, with 10 seconds between searches. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
+          <span class="muted">Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
         </div>
         <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Look for larger versions of the same cover, and for back covers</label>
       </div>

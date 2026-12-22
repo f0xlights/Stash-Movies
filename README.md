@@ -107,7 +107,7 @@ After each scan and at startup, the app looks up movies without metadata, then c
 - Only empty fields are filled in. Titles and years from your files are kept, and movies marked **Organized** are skipped.
 - Volumes of a series are written in one way: `Title 2` becomes `Title #2` when other volumes have the `#`. File names are not changed.
 - Uncertain matches are never saved. They go to **Review**.
-- Covers come from TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. AdultDVDMarketplace is used last, with 10 seconds between requests. Its `robots.txt` asks automated clients not to use its search, so turn it off there if you prefer.
+- Covers come from TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. There are 2 seconds between two searches on the same site. The `robots.txt` of AdultDVDMarketplace asks automated clients for 10 seconds and not to use its search, so turn it off there if you prefer.
 - Small covers are replaced by a larger one only if it shows the same picture. Back covers are added when a site has them: on the movie page, hover the cover to see the back and click to enlarge it.
 - Adult Empire and AEBN are searched only through the proxy set in **Scraper & Scan → Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.

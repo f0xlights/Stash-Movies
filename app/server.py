@@ -453,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             tid = start_task("Scan Library", "Scanning selected /media subfolders")
             try:
                 res = scan_library(self.server.db)
-                finish_task(tid, "done", f"{res['folders_scanned']} folder(s), +{res['files_added']} added, {res['files_updated']} updated")
+                finish_task(tid, "done", f"{res['folders_scanned']} folder(s), +{res['files_added']} added, {res['files_updated']} updated, {res['files_removed']} removed" + "".join(f"; {e}" for e in res["errors"]))
                 return self._send_json(res)
             except Exception as exc:
                 finish_task(tid, "error", str(exc))

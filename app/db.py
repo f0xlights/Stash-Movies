@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import urllib.parse
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -683,6 +684,112 @@ class Database:
             )
             conn.commit()
             return movie_id, True
+
+    def repair_merged_file(
+        self,
+        path: str,
+        old_label: str,
+        old_title: str,
+        title: str,
+        year: int | None,
+        is_same_movie: Callable[[str], bool],
+    ) -> bool:
+        """Give a file indexed under the wrong movie its own (title, year) entry.
+
+        Acts only while the file still carries old_label. Returns False, changing nothing,
+        when the movie is marked organized.
+        """
+        find_movie = "SELECT id FROM movies WHERE lower(title) = lower(?) AND COALESCE(year, 0) = COALESCE(?, 0)"
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT f.id, f.movie_id, m.title, m.year, m.organized
+                FROM media_files f JOIN movies m ON m.id = f.movie_id
+                WHERE f.path = ? AND f.disc_label = ?
+                """,
+                (path, old_label),
+            ).fetchone()
+            if not row:
+                return True
+            others = conn.execute(
+                "SELECT path FROM media_files WHERE movie_id = ? AND id != ?", (row["movie_id"], row["id"])
+            ).fetchall()
+            merged = any(not is_same_movie(o["path"]) for o in others)
+            if not merged and row["title"].lower() != old_title.lower():
+                return True
+            if row["organized"]:
+                return False
+
+            target = conn.execute(find_movie, (title, year)).fetchone()
+            if not merged and not target:
+                target = conn.execute(find_movie, (title, row["year"])).fetchone()
+                if not target:
+                    # Nothing else shares this entry: correct its title and keep its metadata
+                    conn.execute(
+                        "UPDATE movies SET title = ?, sort_title = ?, updated_at = ? WHERE id = ?",
+                        (title, title.lower(), now, row["movie_id"]),
+                    )
+                    conn.commit()
+                    return True
+
+            if target:
+                target_id = target["id"]
+            else:
+                target_id = conn.execute(
+                    "INSERT INTO movies (title, sort_title, year, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                    (title, title.lower(), year, now, now),
+                ).lastrowid
+            conn.execute("UPDATE media_files SET movie_id = ? WHERE id = ?", (target_id, row["id"]))
+            self._delete_movie_if_empty(conn, row["movie_id"])
+            conn.commit()
+            return True
+
+    @staticmethod
+    def _delete_movie_if_empty(conn: sqlite3.Connection, movie_id: int) -> None:
+        conn.execute(
+            "DELETE FROM movies WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_files WHERE movie_id = ?)",
+            (movie_id, movie_id),
+        )
+
+    def list_media_file_paths(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute("SELECT id, movie_id, path FROM media_files").fetchall()]
+
+    def remove_media_files(self, file_ids: list[int], added_paths: set[str]) -> int:
+        """Remove deleted files, and movies left without any file.
+
+        A file in added_paths with the same name and size is the same file at a new location,
+        so it takes over the old entry's movie and its metadata.
+        """
+        removed = 0
+        with _lock, self.connect() as conn:
+            for file_id in file_ids:
+                old = conn.execute("SELECT * FROM media_files WHERE id = ?", (file_id,)).fetchone()
+                if not old:
+                    continue
+                name = Path(old["path"]).name
+                same_size = conn.execute(
+                    "SELECT id, movie_id, path, disc_label FROM media_files WHERE size_bytes = ? AND id != ?",
+                    (old["size_bytes"], file_id),
+                ).fetchall()
+                moved = next((r for r in same_size if r["path"] in added_paths and Path(r["path"]).name == name), None)
+                conn.execute("DELETE FROM media_files WHERE id = ?", (file_id,))
+                if moved and moved["disc_label"] != (old["disc_label"] or ""):
+                    # Labelled differently now (e.g. "Part 2" was "Disc 2"): trust the new entry
+                    # unless the old movie, and its metadata, would be left without any file
+                    remaining = conn.execute(
+                        "SELECT id FROM media_files WHERE movie_id = ?", (old["movie_id"],)
+                    ).fetchall()
+                    if any(r["id"] not in file_ids for r in remaining):
+                        moved = None
+                if moved:
+                    conn.execute("UPDATE media_files SET movie_id = ? WHERE id = ?", (old["movie_id"], moved["id"]))
+                    self._delete_movie_if_empty(conn, moved["movie_id"])
+                self._delete_movie_if_empty(conn, old["movie_id"])
+                removed += 1
+            conn.commit()
+        return removed
 
     def update_movie(self, movie_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         now = utc_now()

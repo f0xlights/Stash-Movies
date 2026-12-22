@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .db import Database
+from .db import Database, DuplicateMovieError
 from .image_search import download_cover_image, search_ddg_images
 from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
 from .repo_scrapers import (
@@ -474,19 +474,34 @@ class Handler(BaseHTTPRequestHandler):
             def _run_identify() -> None:
                 matched = 0
                 missed = 0
-                for mid in ids:
-                    mv = self.server.db.get_movie(mid)
-                    if not mv:
-                        continue
-                    res, err = fetch_movie_details(self.server.db, mv["title"], mv["year"], scraper_id)
-                    if res:
-                        self.server.db.update_movie(mid, res)
-                        matched += 1
-                        log("INFO", "identify", f"Matched '{mv['title']}' via {res.get('scraper_source', '?')}")
-                    else:
-                        missed += 1
-                        log("WARN", "identify", f"No match for '{mv['title']}'" + (f" ({err})" if err else ""))
-                finish_task(tid, "done", f"Matched {matched}/{len(ids)}, missed {missed}")
+                failed = 0
+                status = "error"
+                try:
+                    for mid in ids:
+                        label = f"movie #{mid}"
+                        try:
+                            mv = self.server.db.get_movie(mid)
+                            if not mv:
+                                continue
+                            label = f"'{mv['title']}'"
+                            res, err = fetch_movie_details(self.server.db, mv["title"], mv["year"], scraper_id)
+                            if res:
+                                self.server.db.update_movie(mid, res)
+                                matched += 1
+                                log("INFO", "identify", f"Matched {label} via {res.get('scraper_source', '?')}")
+                            else:
+                                missed += 1
+                                log("WARN", "identify", f"No match for {label}" + (f" ({err})" if err else ""))
+                        except Exception as exc:
+                            # One bad item must not stop the rest of the batch
+                            failed += 1
+                            log("ERROR", "identify", f"Could not update {label}: {exc}")
+                    status = "done"
+                finally:
+                    detail = f"Matched {matched}/{len(ids)}, missed {missed}"
+                    if failed:
+                        detail += f", failed {failed} (see logs)"
+                    finish_task(tid, status, detail)
 
             import threading as _t
             _t.Thread(target=_run_identify, daemon=True).start()
@@ -531,7 +546,11 @@ class Handler(BaseHTTPRequestHandler):
             if not res:
                 detail = f" ({err})" if err else ""
                 return self._send_json({"error": f"No scraper matched \"{movie['title']}\"{detail}"}, 404)
-            updated = self.server.db.update_movie(mid, res)
+            try:
+                updated = self.server.db.update_movie(mid, res)
+            except DuplicateMovieError as exc:
+                log("WARN", "api", f"Scrape for movie #{mid} not saved: {exc}")
+                return self._send_json({"error": str(exc)}, 409)
             return self._send_json(updated)
 
         m = re.fullmatch(r"/api/performers/(\d+)/scrape", path)
@@ -670,6 +689,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 updated = self.server.db.update_movie(int(m.group(1)), body)
                 return self._send_json(updated, 200 if updated else 404)
+            except DuplicateMovieError as exc:
+                log("WARN", "api", f"PATCH /api/movies/{m.group(1)} rejected: {exc}")
+                return self._send_json({"error": str(exc)}, 409)
             except Exception as exc:
                 log("ERROR", "api", f"PATCH /api/movies/{m.group(1)} failed: {exc}")
                 return self._send_json({"error": str(exc)}, 500)

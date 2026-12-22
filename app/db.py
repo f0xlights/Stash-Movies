@@ -153,6 +153,16 @@ def get_db_path(config_dir: Path) -> Path:
     return config_dir / "stash_movies.db"
 
 
+class DuplicateMovieError(ValueError):
+    """Another movie already has the same title (ignoring case) and year."""
+
+    def __init__(self, title: str, year: int | None) -> None:
+        super().__init__(
+            f'Another movie is already named "{title}" ({year or "no year"}). '
+            "Nothing was saved. Use a different title or year."
+        )
+
+
 class Database:
     def __init__(self, config_dir: Path) -> None:
         self.config_dir = config_dir
@@ -767,34 +777,39 @@ class Database:
                         merged_urls = _merge_source_urls(merged_urls, "", u)
             urls_json = json.dumps(merged_urls)
 
-            conn.execute(
-                """
-                UPDATE movies
-                SET title=?, sort_title=?, year=?, studio=?, director=?, runtime=?, rating=?,
-                    summary=?, poster_url=?, poster_path=?, scraper_source=?, scraper_id=?,
-                    tags_json=?, organized=?, urls_json=?, updated_at=?
-                WHERE id=?
-                """,
-                (
-                    title,
-                    title.lower(),
-                    year,
-                    studio,
-                    director,
-                    runtime,
-                    rating,
-                    summary,
-                    poster_url,
-                    poster_path,
-                    scraper_source,
-                    scraper_id,
-                    tags_json,
-                    organized,
-                    urls_json,
-                    now,
-                    movie_id,
-                ),
-            )
+            try:
+                conn.execute(
+                    """
+                    UPDATE movies
+                    SET title=?, sort_title=?, year=?, studio=?, director=?, runtime=?, rating=?,
+                        summary=?, poster_url=?, poster_path=?, scraper_source=?, scraper_id=?,
+                        tags_json=?, organized=?, urls_json=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        title,
+                        title.lower(),
+                        year,
+                        studio,
+                        director,
+                        runtime,
+                        rating,
+                        summary,
+                        poster_url,
+                        poster_path,
+                        scraper_source,
+                        scraper_id,
+                        tags_json,
+                        organized,
+                        urls_json,
+                        now,
+                        movie_id,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                if "idx_movies_title_year" not in str(exc):
+                    raise
+                raise DuplicateMovieError(title, year) from exc
 
             if isinstance(data.get("performers"), list):
                 conn.execute("DELETE FROM movie_performers WHERE movie_id = ?", (movie_id,))

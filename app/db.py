@@ -15,12 +15,48 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .matching import ACCEPT_SCORE, parse_title, score_title, series_name
+
 try:
     import requests  # type: ignore
 except ImportError:
     requests = None
 
 _lock = threading.Lock()
+
+# Names that different sites use for the same tag
+TAG_SYNONYMS = {
+    "double penetration (dp)": "DP",
+    "double penetration": "DP",
+    "ass to mouth": "A2M",
+    "ass to mouth (atm)": "A2M",
+    "swallow": "Cum Swallowing",
+    "swallowing": "Cum Swallowing",
+    "double anal penetration (dap)": "DAP",
+    "double anal": "DAP",
+    "double pussy penetration (dpp)": "DPP",
+    "double vaginal penetration (dvp)": "DPP",
+    "cumswap": "Cum Swap",
+    "cum swapping": "Cum Swap",
+    "big black cock": "BBC",
+}
+DEFAULT_SETTINGS = {
+    "auto_scrape": True,
+    "scan_interval_hours": 24,
+    "cover_sources": ["TPDB", "jeedoo.com", "AdultDVDMarketplace"],
+}
+MAX_BACKUPS = 10
+HAS_FILES = "EXISTS (SELECT 1 FROM media_files WHERE media_files.movie_id = movies.id)"
+
+
+def normalize_tags(tags: list[Any]) -> list[str]:
+    """Use one name per tag and drop repeats."""
+    out: dict[str, str] = {}
+    for tag in tags:
+        name = TAG_SYNONYMS.get(str(tag).strip().lower(), str(tag).strip())
+        if name:
+            out.setdefault(name.lower(), name)
+    return list(out.values())
 
 
 def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
@@ -175,6 +211,7 @@ class Database:
         self.posters_dir.mkdir(parents=True, exist_ok=True)
         self.performers_dir.mkdir(parents=True, exist_ok=True)
         self.scrapers_dir.mkdir(parents=True, exist_ok=True)
+        self.backups_dir = config_dir / "backups"
         self._init_schema()
 
     def connect(self) -> sqlite3.Connection:
@@ -308,6 +345,11 @@ class Database:
                     last_checked TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
             # Safe migrations for existing Unraid SQLite databases
@@ -316,6 +358,35 @@ class Database:
                 conn.execute("ALTER TABLE movies ADD COLUMN organized INTEGER NOT NULL DEFAULT 0")
             if "urls_json" not in movie_cols:
                 conn.execute("ALTER TABLE movies ADD COLUMN urls_json TEXT DEFAULT '[]'")
+            # Automatic scraping: match_status is '' | matched | review | missing | dismissed
+            for column, kind in (
+                ("match_status", "TEXT DEFAULT ''"),
+                ("match_note", "TEXT DEFAULT ''"),
+                ("candidates_json", "TEXT DEFAULT '[]'"),
+                ("cover_candidates_json", "TEXT DEFAULT '[]'"),
+                ("scraped_at", "TEXT DEFAULT ''"),
+                ("cover_searched_at", "TEXT DEFAULT ''"),
+                # Wishlist entries are movies without files. Owned movies can also be wanted, as an upgrade
+                ("wanted", "TEXT DEFAULT ''"),  # '' | DVD9 | DVD5 | Any DVD
+                ("wanted_priority", "TEXT DEFAULT ''"),
+                ("wanted_notes", "TEXT DEFAULT ''"),
+            ):
+                if column not in movie_cols:
+                    conn.execute(f"ALTER TABLE movies ADD COLUMN {column} {kind}")
+            # A wish is fulfilled as soon as a file in the wanted format (or a better one) is added
+            for event in ("INSERT", "UPDATE OF movie_id"):
+                conn.execute(
+                    f"""
+                    CREATE TRIGGER IF NOT EXISTS wish_fulfilled_{event.split()[0].lower()} AFTER {event} ON media_files
+                    BEGIN
+                        UPDATE movies SET wanted = '', wanted_priority = '', wanted_notes = ''
+                        WHERE id = NEW.movie_id AND wanted != '' AND (
+                            NEW.disc_type = 'DVD9' OR (NEW.disc_type = 'DVD5' AND wanted != 'DVD9')
+                        );
+                    END
+                    """
+                )
+            self._move_old_wishlist(conn)
             scraper_cols = {r[1] for r in conn.execute("PRAGMA table_info(scrapers)").fetchall()}
             if "scope" not in scraper_cols:
                 conn.execute("ALTER TABLE scrapers ADD COLUMN scope TEXT NOT NULL DEFAULT 'both'")
@@ -325,6 +396,8 @@ class Database:
             perf_cols = {r[1] for r in conn.execute("PRAGMA table_info(performers)").fetchall()}
             if "urls_json" not in perf_cols:
                 conn.execute("ALTER TABLE performers ADD COLUMN urls_json TEXT DEFAULT '[]'")
+            if "scraped_at" not in perf_cols:
+                conn.execute("ALTER TABLE performers ADD COLUMN scraped_at TEXT DEFAULT ''")
 
             now = utc_now()
             # Pre-seed StashApp CommunityScrapers repository if none exist
@@ -430,6 +503,27 @@ class Database:
                 )
             conn.commit()
 
+    @staticmethod
+    def _move_old_wishlist(conn: sqlite3.Connection) -> None:
+        """Earlier versions kept the wishlist in its own table: turn its rows into movies."""
+        for w in conn.execute("SELECT * FROM wishlist ORDER BY id").fetchall():
+            wish = (w["target_format"] or "Any DVD", w["priority"] or "Medium", w["notes"] or "")
+            movie = conn.execute(
+                "SELECT id FROM movies WHERE lower(title) = lower(?) AND COALESCE(year, 0) = COALESCE(?, 0)",
+                (w["title"], w["year"]),
+            ).fetchone()
+            if movie:
+                conn.execute("UPDATE movies SET wanted=?, wanted_priority=?, wanted_notes=? WHERE id=?", (*wish, movie["id"]))
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO movies (title, sort_title, year, studio, director, wanted, wanted_priority, wanted_notes, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (w["title"], w["title"].lower(), w["year"], w["studio"], w["director"], *wish, w["created_at"], w["created_at"]),
+                )
+            conn.execute("DELETE FROM wishlist WHERE id = ?", (w["id"],))
+
     # ---------- Movies ----------
     def list_movies(
         self,
@@ -440,9 +534,14 @@ class Database:
         performer: str = "",
         organized: str = "ALL",
         sort: str = "title",
+        studio: str = "",
+        missing: str = "",
+        wishlist: bool = False,
     ) -> list[dict[str, Any]]:
+        """Movies with files or, with wishlist=True, the movies that are wanted."""
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM movies ORDER BY lower(title) ASC").fetchall()
+            only = "wanted != ''" if wishlist else HAS_FILES
+            rows = conn.execute(f"SELECT * FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
             movies = [self._hydrate_movie(conn, r) for r in rows]
 
         q = search.strip().lower()
@@ -453,19 +552,30 @@ class Database:
         result = []
         for m in movies:
             st = m["status"]
-            if fmt == "DVD9" and not st["has_dvd9"]:
+            if wishlist:
+                if fmt != "ALL" and m["wanted"].upper() != fmt:
+                    continue
+            elif fmt == "DVD9" and not st["has_dvd9"]:
                 continue
-            if fmt == "DVD5" and not st["has_dvd5"]:
+            elif fmt == "DVD5" and not st["has_dvd5"]:
                 continue
-            if fmt == "MP4_ONLY" and st["has_dvd"]:
+            elif fmt == "MP4_ONLY" and st["has_dvd"]:
                 continue
-            if fmt == "BOTH" and not st["has_both"]:
+            elif fmt == "BOTH" and not st["has_both"]:
                 continue
             if ext != "ALL" and not any(f["ext"].upper() == ext for f in m["files"]):
                 continue
             if org == "YES" and not m["organized"]:
                 continue
             if org == "NO" and m["organized"]:
+                continue
+            if studio and m["studio"].lower() != studio.lower():
+                continue
+            if missing == "COVER" and m["poster_url"]:
+                continue
+            if missing == "METADATA" and m["scraper_source"]:
+                continue
+            if missing == "REVIEW" and m["match_status"] != "review":
                 continue
             if tag and tag not in m["tags"]:
                 continue
@@ -491,6 +601,9 @@ class Database:
             result.sort(key=lambda x: (x["year"] or 0), reverse=True)
         elif sort == "size":
             result.sort(key=lambda x: x["status"]["total_size_gb"], reverse=True)
+        elif sort == "priority":
+            order = {"High": 0, "Medium": 1, "Low": 2}
+            result.sort(key=lambda x: (order.get(x["wanted_priority"], 1), _natural_key(x["title"])))
         elif sort == "status":
             rank = lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1)
             result.sort(key=rank, reverse=True)
@@ -571,7 +684,7 @@ class Database:
         has_dvd = has_dvd9 or has_dvd5
         dvd_count = sum(1 for f in files if f["disc_type"] in ("DVD9", "DVD5"))
         total_size_gb = round(sum(f["size_gb"] for f in files), 2)
-        best_format = "DVD9" if has_dvd9 else ("DVD5" if has_dvd5 else "MP4")
+        best_format = "DVD9" if has_dvd9 else ("DVD5" if has_dvd5 else ("MP4" if has_mp4 else ""))
 
         try:
             tags = json.loads(row["tags_json"] or "[]")
@@ -601,6 +714,11 @@ class Database:
             "urls": urls,
             "tags": tags,
             "organized": bool(row["organized"]) if "organized" in row.keys() else False,
+            "match_status": row["match_status"] or "",
+            "match_note": row["match_note"] or "",
+            "wanted": row["wanted"] or "",
+            "wanted_priority": row["wanted_priority"] or "",
+            "wanted_notes": row["wanted_notes"] or "",
             "files": files,
             "performers": performers,
             "status": {
@@ -660,8 +778,15 @@ class Database:
                 "SELECT id FROM movies WHERE lower(title) = lower(?) AND COALESCE(year, 0) = COALESCE(?, 0)",
                 (title, year or 0),
             ).fetchone()
+            wish = None if movie_row else self._find_wish(conn, title, year)
             if movie_row:
                 movie_id = movie_row["id"]
+            elif wish:
+                movie_id = wish  # keeps its cast and cover, and is named after the file like any other movie
+                conn.execute(
+                    "UPDATE movies SET title=?, sort_title=?, year=COALESCE(?, year), updated_at=? WHERE id=?",
+                    (title, title.lower(), year, now, movie_id),
+                )
             else:
                 cur = conn.execute(
                     """
@@ -695,6 +820,61 @@ class Database:
             )
             conn.commit()
             return movie_id, True
+
+    @staticmethod
+    def _find_wish(conn: sqlite3.Connection, title: str, year: int | None) -> int | None:
+        """The wishlist entry for a new file, whose name is often spelled differently ("Title #2", "Title 2")."""
+        rows = conn.execute(f"SELECT id, title, year FROM movies WHERE wanted != '' AND NOT {HAS_FILES}").fetchall()
+        scored = [(score_title(title, year, r["title"], r["year"]), r["id"]) for r in rows]
+        score, movie_id = max(scored, default=(0, None))
+        # 80 is the same title in a file name without a year
+        return movie_id if score >= 80 else None
+
+    @staticmethod
+    def _claim_wish(conn: sqlite3.Connection, movie: sqlite3.Row, data: dict[str, Any]) -> bool:
+        """Join a wishlist entry to the owned movie that turns out to be the same one.
+
+        This happens when a file name says little about the movie, which is only recognised
+        when it is scraped or renamed.
+        """
+        if not conn.execute("SELECT 1 FROM media_files WHERE movie_id = ?", (movie["id"],)).fetchone():
+            return False
+        source, external = (str(data.get(k, movie[k]) or "") for k in ("scraper_source", "scraper_id"))
+        title, year = data.get("title", movie["title"]), data.get("year", movie["year"])
+        wish = None
+        for w in conn.execute(f"SELECT * FROM movies WHERE wanted != '' AND NOT {HAS_FILES}").fetchall():
+            if external and source == w["scraper_source"]:
+                same = external == w["scraper_id"]
+            else:
+                same = score_title(title, year, w["title"], w["year"]) >= ACCEPT_SCORE
+            if same or (title.lower(), year or 0) == (w["title"].lower(), w["year"] or 0):
+                wish = w
+                break
+        if not wish:
+            return False
+        copied = {
+            k: wish[k]
+            for k in ("studio", "director", "runtime", "rating", "summary", "scraper_source", "scraper_id")
+            if wish[k] and not movie[k]
+        }
+        if "scraper_id" in copied and movie["scraper_source"]:
+            del copied["scraper_id"]
+        if not movie["poster_url"] and not movie["poster_path"]:
+            copied.update(poster_url=wish["poster_url"], poster_path=wish["poster_path"])
+        if movie["tags_json"] in (None, "", "[]"):
+            copied["tags_json"] = wish["tags_json"]
+        formats = {f["disc_type"] for f in conn.execute("SELECT disc_type FROM media_files WHERE movie_id = ?", (movie["id"],))}
+        fulfilled = "DVD9" in formats or ("DVD5" in formats and wish["wanted"] != "DVD9")
+        if not fulfilled and not movie["wanted"]:
+            copied.update({k: wish[k] for k in ("wanted", "wanted_priority", "wanted_notes")})
+        if copied:
+            conn.execute(
+                f"UPDATE movies SET {', '.join(f'{k}=?' for k in copied)} WHERE id = ?", (*copied.values(), movie["id"])
+            )
+        if not conn.execute("SELECT 1 FROM movie_performers WHERE movie_id = ?", (movie["id"],)).fetchone():
+            conn.execute("UPDATE movie_performers SET movie_id = ? WHERE movie_id = ?", (movie["id"], wish["id"]))
+        conn.execute("DELETE FROM movies WHERE id = ?", (wish["id"],))
+        return True
 
     def repair_merged_file(
         self,
@@ -759,7 +939,7 @@ class Database:
     @staticmethod
     def _delete_movie_if_empty(conn: sqlite3.Connection, movie_id: int) -> None:
         conn.execute(
-            "DELETE FROM movies WHERE id = ? AND NOT EXISTS (SELECT 1 FROM media_files WHERE movie_id = ?)",
+            "DELETE FROM movies WHERE id = ? AND wanted = '' AND NOT EXISTS (SELECT 1 FROM media_files WHERE movie_id = ?)",
             (movie_id, movie_id),
         )
 
@@ -824,6 +1004,8 @@ class Database:
             row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
             if not row:
                 return None
+            if data.keys() & {"title", "year", "scraper_id"} and self._claim_wish(conn, row, data):
+                row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
 
             title = data.get("title", row["title"])
             year = data.get("year", row["year"])
@@ -865,7 +1047,7 @@ class Database:
             scraper_source = data.get("scraper_source", row["scraper_source"])
             scraper_id = data.get("scraper_id", row["scraper_id"])
             tags = data.get("tags")
-            tags_json = json.dumps(tags) if isinstance(tags, list) else row["tags_json"]
+            tags_json = json.dumps(normalize_tags(tags)) if isinstance(tags, list) else row["tags_json"]
             organized = row["organized"] if "organized" not in data else (1 if data["organized"] else 0)
 
             try:
@@ -933,7 +1115,7 @@ class Database:
                     pgender = str(p.get("gender", "")) if isinstance(p, dict) else ""
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     ptags = p.get("tags", []) if isinstance(p, dict) else []
-                    ptags_json = json.dumps(ptags if isinstance(ptags, list) else [])
+                    ptags_json = json.dumps(normalize_tags(ptags) if isinstance(ptags, list) else [])
                     psrc = p.get("scraper_source", scraper_source) if isinstance(p, dict) else scraper_source
                     pid_ext = str(p.get("scraper_id", "")) if isinstance(p, dict) else ""
                     new_purl = _build_performer_url(psrc or "", pid_ext or "")
@@ -1348,7 +1530,7 @@ class Database:
         q = search.strip().lower()
         counts: dict[str, int] = {}
         with self.connect() as conn:
-            for row in conn.execute("SELECT tags_json FROM movies").fetchall():
+            for row in conn.execute(f"SELECT tags_json FROM movies WHERE {HAS_FILES}").fetchall():
                 try:
                     tags = json.loads(row["tags_json"] or "[]")
                 except json.JSONDecodeError:
@@ -1432,47 +1614,51 @@ class Database:
         return updated
 
     # ---------- Wishlist ----------
-    def list_wishlist(self, search: str = "") -> list[dict[str, Any]]:
-        q = search.strip().lower()
+    def find_same_movie(self, title: str, year: int | None, external_id: str = "") -> dict[str, Any] | None:
+        """A movie that is already in the library or in the wishlist, whatever the spelling."""
         with self.connect() as conn:
-            rows = conn.execute("SELECT * FROM wishlist ORDER BY id DESC").fetchall()
-        out = [dict(r) for r in rows]
-        if q:
-            out = [
-                w for w in out
-                if q in f"{w['title']} {w['year'] or ''} {w['studio']} {w['notes']} {w['target_format']}".lower()
-            ]
-        return out
+            rows = conn.execute("SELECT id, title, year, scraper_id FROM movies").fetchall()
+        for row in rows:
+            if external_id and row["scraper_id"] == external_id:
+                return self.get_movie(row["id"])
+        scored = [(score_title(title, year, r["title"], r["year"]), r["id"]) for r in rows]
+        score, movie_id = max(scored, default=(0, None))
+        return self.get_movie(movie_id) if score >= ACCEPT_SCORE else None
 
-    def add_wishlist(self, data: dict[str, Any]) -> dict[str, Any]:
+    def add_wish(self, title: str, year: int | None, target: str, priority: str, notes: str, studio: str = "") -> int:
+        """Create a movie without files. Returns its id."""
         now = utc_now()
         with _lock, self.connect() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO wishlist (title, year, studio, director, poster_url, scraper_source, scraper_id, target_format, priority, notes, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    data["title"].strip(),
-                    int(data["year"]) if data.get("year") else None,
-                    data.get("studio", "").strip(),
-                    data.get("director", "").strip(),
-                    data.get("poster_url", "").strip(),
-                    data.get("scraper_source", "").strip(),
-                    str(data.get("scraper_id", "")).strip(),
-                    data.get("target_format", "DVD9"),
-                    data.get("priority", "Medium"),
-                    data.get("notes", "").strip(),
-                    now,
-                ),
-            )
-            wid = cur.lastrowid
+            try:
+                cur = conn.execute(
+                    "INSERT INTO movies (title, sort_title, year, studio, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (title, title.lower(), year, studio, now, now),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise DuplicateMovieError(title, year) from exc
             conn.commit()
-            return dict(conn.execute("SELECT * FROM wishlist WHERE id = ?", (wid,)).fetchone())
+        self.set_wish(cur.lastrowid, target, priority, notes)
+        return cur.lastrowid
 
-    def delete_wishlist(self, wid: int) -> bool:
+    def set_wish(self, movie_id: int, target: str, priority: str, notes: str) -> dict[str, Any] | None:
+        target = target if target in ("DVD9", "DVD5") else "Any DVD"
+        priority = priority if priority in ("High", "Low") else "Medium"
         with _lock, self.connect() as conn:
-            cur = conn.execute("DELETE FROM wishlist WHERE id = ?", (wid,))
+            conn.execute(
+                "UPDATE movies SET wanted=?, wanted_priority=?, wanted_notes=? WHERE id=?",
+                (target, priority, notes.strip(), movie_id),
+            )
+            conn.commit()
+        return self.get_movie(movie_id)
+
+    def remove_wish(self, movie_id: int) -> bool:
+        """Stop looking for a movie. An entry without files disappears, an owned movie stays."""
+        with _lock, self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE movies SET wanted='', wanted_priority='', wanted_notes='' WHERE id=? AND wanted != ''", (movie_id,)
+            )
+            if cur.rowcount:
+                self._delete_movie_if_empty(conn, movie_id)
             conn.commit()
             return cur.rowcount > 0
 
@@ -1528,6 +1714,238 @@ class Database:
                 d["has_api_key"] = bool(d.get("api_key"))
                 out.append(d)
             return out
+
+    # ---------- Settings ----------
+    def get_settings(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            saved = {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT * FROM settings").fetchall()}
+        return {**DEFAULT_SETTINGS, **saved}
+
+    def set_setting(self, key: str, value: Any) -> None:
+        with _lock, self.connect() as conn:
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(value)))
+            conn.commit()
+
+    # ---------- Backups ----------
+    def backup(self) -> str:
+        """Copy the database to /config/backups and keep the latest copies."""
+        self.backups_dir.mkdir(parents=True, exist_ok=True)
+        name = f"stash_movies_{datetime.now().strftime('%Y%m%d-%H%M%S-%f')[:-3]}.db"
+        partial = self.backups_dir / f"{name}.partial"
+        src, dst = self.connect(), sqlite3.connect(str(partial))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        partial.replace(self.backups_dir / name)
+        for old in self.list_backups()[MAX_BACKUPS:]:
+            (self.backups_dir / old["name"]).unlink(missing_ok=True)
+        return name
+
+    def list_backups(self) -> list[dict[str, Any]]:
+        if not self.backups_dir.is_dir():
+            return []
+        files = sorted(self.backups_dir.glob("stash_movies_*.db"), reverse=True)
+        return [{"name": f.name, "size_bytes": f.stat().st_size, "created_at": f.stat().st_mtime} for f in files]
+
+    def restore_backup(self, name: str) -> str:
+        """Replace the database with a backup. Returns the name of a new backup of the replaced data."""
+        if name not in {b["name"] for b in self.list_backups()}:
+            raise ValueError("Backup not found")
+        src = sqlite3.connect(str(self.backups_dir / name))
+        try:
+            if src.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise ValueError("This backup is damaged and was not restored")
+            previous = self.backup()
+            with _lock:
+                dst = self.connect()
+                try:
+                    src.backup(dst)
+                finally:
+                    dst.close()
+        finally:
+            src.close()
+        self._init_schema()
+        return previous
+
+    # ---------- Automatic scraping ----------
+    def movies_to_scrape(self, retry_before: str) -> list[int]:
+        """Movies without metadata or cover. Failed searches are repeated only once they are older than retry_before."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id FROM movies
+                WHERE organized = 0 AND match_status NOT IN ('review', 'dismissed') AND (
+                    (COALESCE(scraper_source, '') = '' AND COALESCE(scraped_at, '') < ?)
+                    OR (COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = '' AND COALESCE(cover_searched_at, '') < ?)
+                )
+                ORDER BY id DESC
+                """,
+                (retry_before, retry_before),
+            ).fetchall()
+            return [r["id"] for r in rows]
+
+    def set_match(self, movie_id: int, **values: Any) -> None:
+        allowed = {"match_status", "match_note", "candidates_json", "cover_candidates_json", "scraped_at", "cover_searched_at"}
+        columns = [k for k in values if k in allowed]
+        with _lock, self.connect() as conn:
+            conn.execute(
+                f"UPDATE movies SET {', '.join(f'{c}=?' for c in columns)} WHERE id=?",
+                [values[c] for c in columns] + [movie_id],
+            )
+            conn.commit()
+
+    def get_candidates(self, movie_id: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        with self.connect() as conn:
+            row = conn.execute("SELECT candidates_json, cover_candidates_json FROM movies WHERE id=?", (movie_id,)).fetchone()
+        return (json.loads(row[0] or "[]"), json.loads(row[1] or "[]")) if row else ([], [])
+
+    def list_review(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM movies WHERE match_status = 'review' ORDER BY lower(title)"
+            ).fetchall()
+            out = []
+            for r in rows:
+                movie = self._hydrate_movie(conn, r)
+                movie["candidates"] = json.loads(r["candidates_json"] or "[]")
+                movie["cover_candidates"] = json.loads(r["cover_candidates_json"] or "[]")
+                out.append(movie)
+        out.sort(key=lambda m: _natural_key(m["title"]))
+        return out
+
+    def remote_covers(self) -> list[dict[str, Any]]:
+        """Covers that are only linked, or that are saved in the small size although a larger one may exist."""
+        with self.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, title, poster_url, poster_path FROM movies
+                    WHERE poster_url LIKE 'http%' AND (
+                        COALESCE(poster_path, '') = '' OR poster_url LIKE '%/ivd_med_front_image/%'
+                    )
+                    """
+                ).fetchall()
+            ]
+
+    def cache_performer_photos(self, limit: int = 0) -> int:
+        """Save performer photos that are only linked."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, image_url FROM performers WHERE image_url LIKE 'http%' AND COALESCE(image_path, '') = ''"
+            ).fetchall()
+        saved = 0
+        for r in rows[: limit or None]:
+            fname = _cache_performer_image(self.performers_dir, r["image_url"])
+            if fname:
+                with _lock, self.connect() as conn:
+                    conn.execute("UPDATE performers SET image_path=? WHERE id=? AND image_url=?", (fname, r["id"], r["image_url"]))
+                    conn.commit()
+                saved += 1
+        return saved
+
+    def performers_to_scrape(self, retry_before: str) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            return [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT * FROM performers p
+                    WHERE COALESCE(scraped_at, '') < ? AND (born = '' OR image_url = '')
+                      AND EXISTS (SELECT 1 FROM movie_performers mp WHERE mp.performer_id = p.id)
+                    ORDER BY id
+                    """,
+                    (retry_before,),
+                ).fetchall()
+            ]
+
+    def mark_performer_scraped(self, perf_id: int) -> None:
+        with _lock, self.connect() as conn:
+            conn.execute("UPDATE performers SET scraped_at=? WHERE id=?", (utc_now(), perf_id))
+            conn.commit()
+
+    def known_performer_urls(self) -> list[str]:
+        """Pages of performers whose birth date and photo are already known."""
+        urls: set[str] = set()
+        with self.connect() as conn:
+            for r in conn.execute("SELECT scraper_id, urls_json FROM performers WHERE born != '' AND image_url != ''").fetchall():
+                urls.add(r["scraper_id"] or "")
+                urls.update(u.get("url", "") for u in json.loads(r["urls_json"] or "[]"))
+        return sorted(u for u in urls if u.startswith("http"))
+
+    def merge_synonym_tags(self) -> int:
+        present = {t["name"].lower() for t in self.list_tags()}
+        return sum(self.merge_tags(old, new) for old, new in TAG_SYNONYMS.items() if old in present)
+
+    def delete_unused_performers(self) -> int:
+        with self.connect() as conn:
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM performers WHERE id NOT IN (SELECT performer_id FROM movie_performers)"
+                ).fetchall()
+            ]
+        return sum(self.delete_performer(i) for i in ids)
+
+    def summary(self) -> dict[str, Any]:
+        """Counts for the filters and badges."""
+        with self.connect() as conn:
+            count = lambda sql: conn.execute(f"SELECT COUNT(*) FROM {sql}").fetchone()[0]
+            sample = conn.execute("SELECT title FROM movies ORDER BY id LIMIT 1").fetchone()
+            return {
+                "movies": count(f"movies WHERE {HAS_FILES}"),
+                "wishlist": count("movies WHERE wanted != ''"),
+                "no_cover": count(f"movies WHERE {HAS_FILES} AND COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = ''"),
+                "no_metadata": count(f"movies WHERE {HAS_FILES} AND COALESCE(scraper_source, '') = ''"),
+                "review_owned": count(f"movies WHERE {HAS_FILES} AND match_status = 'review'"),
+                "review": count("movies WHERE match_status = 'review'"),
+                "unused_performers": count("performers WHERE id NOT IN (SELECT performer_id FROM movie_performers)"),
+                "formats": [r[0] for r in conn.execute("SELECT DISTINCT disc_type FROM media_files").fetchall()],
+                "extensions": sorted({r[0].upper() for r in conn.execute("SELECT DISTINCT ext FROM media_files").fetchall()}),
+                "sample_title": sample["title"] if sample else "",
+            }
+
+    # ---------- Collections ----------
+    def list_series(self) -> list[dict[str, Any]]:
+        """Numbered series, with the volumes that are missing up to the highest one owned."""
+        groups: dict[tuple[str, ...], dict[str, Any]] = {}
+        with self.connect() as conn:
+            rows = conn.execute(f"SELECT id, title, year, studio FROM movies WHERE {HAS_FILES}").fetchall()
+            wanted = {parse_title(r["title"]) for r in conn.execute("SELECT title FROM movies WHERE wanted != ''").fetchall()}
+        for r in rows:
+            parsed = parse_title(r["title"])
+            if parsed.number is None or parsed.number > 999:
+                continue
+            group = groups.setdefault(parsed.words, {"name": series_name(r["title"]), "studio": "", "volumes": {}})
+            group["volumes"].setdefault(parsed.number, {"id": r["id"], "title": r["title"], "year": r["year"]})
+            group["studio"] = group["studio"] or r["studio"] or ""
+        out = []
+        for words, g in groups.items():
+            owned = g["volumes"]
+            if len(owned) < 2:
+                continue
+            missing = [n for n in range(1, max(owned)) if n not in owned]
+            out.append(
+                {
+                    "name": g["name"],
+                    "studio": g["studio"],
+                    "owned": [{"number": n, **owned[n]} for n in sorted(owned)],
+                    "missing": missing,
+                    "wanted": [n for n in missing if (words, n) in wanted],
+                }
+            )
+        out.sort(key=lambda g: _natural_key(g["name"]))
+        return out
+
+    def list_studios(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT MIN(studio) AS name, COUNT(*) AS count FROM movies WHERE {HAS_FILES} AND COALESCE(studio, '') != '' "
+                "GROUP BY lower(studio) ORDER BY count DESC, lower(studio)"
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def get_scraper(self, scraper_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -1611,13 +2029,12 @@ class Database:
             movies_n = conn.execute("SELECT COUNT(*) FROM movies").fetchone()[0]
             files_n = conn.execute("SELECT COUNT(*) FROM media_files").fetchone()[0]
             perfs_n = conn.execute("SELECT COUNT(*) FROM performers").fetchone()[0]
-            wl_n = conn.execute("SELECT COUNT(*) FROM wishlist").fetchone()[0]
+            wl_n = conn.execute("SELECT COUNT(*) FROM movies WHERE wanted != ''").fetchone()[0]
 
             conn.execute("DELETE FROM movie_performers")
             conn.execute("DELETE FROM media_files")
             conn.execute("DELETE FROM movies")
             conn.execute("DELETE FROM performers")
-            conn.execute("DELETE FROM wishlist")
 
             if include_config:
                 conn.execute("DELETE FROM library_folders")

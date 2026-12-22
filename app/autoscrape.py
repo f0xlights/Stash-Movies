@@ -1,0 +1,428 @@
+"""Unattended work: scheduled scans, metadata and cover scraping, and routine clean-up.
+
+Only empty fields are filled in, so titles from file names and manual edits are never replaced.
+Movies without one clear match go to the Review list instead of being guessed.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections import deque
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from .db import Database, DuplicateMovieError, _build_source_url, normalize_tags, utc_now
+from .image_search import (
+    ADMP,
+    COVER_SOURCES,
+    JEEDOO,
+    Pacer,
+    fetch_image,
+    larger_cover_url,
+    save_cover,
+)
+from .logger import finish_task, log, start_task, update_task
+from .matching import confident, parse_title, rank, search_queries
+from .scanner import scan_library
+from .scrapers import _scraper_allows, fetch_movie_preview, find_movie, search_performers
+from .transcode import prune_previews
+
+RETRY_AFTER = timedelta(days=30)
+GOOD_COVER_WIDTH = 400  # stop looking for a better cover from here on
+MIN_COVER_WIDTH = 150
+MAX_FAILURES = 5  # movies in a row that no source answered for
+FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
+
+_scan_lock = threading.Lock()
+
+
+class SourcesDown(RuntimeError):
+    """No metadata source answered."""
+
+
+def run_scan(db: Database) -> dict[str, Any]:
+    with _scan_lock:
+        tid = start_task("Scan Library", "Scanning selected /media subfolders")
+        try:
+            res = scan_library(db)
+            prune_previews(db.previews_dir, {r["id"] for r in db.list_media_file_paths()})
+            db.set_setting("last_scan_at", utc_now())
+        except Exception as exc:
+            finish_task(tid, "error", str(exc))
+            raise
+        detail = (
+            f"{res['folders_scanned']} folder(s), +{res['files_added']} added, "
+            f"{res['files_updated']} updated, {res['files_removed']} removed"
+        )
+        finish_task(tid, "done", "; ".join([detail, *res["errors"]]))
+        return res
+
+
+def cache_cover(db: Database, movie: dict[str, Any]) -> bool:
+    """Save a linked cover in /config, so it stays available when the site is not."""
+    url = larger_cover_url(movie["poster_url"])
+    data, ext, width, _ = fetch_image(url)
+    if width < MIN_COVER_WIDTH and movie.get("poster_path"):
+        return False
+    path = save_cover(db.posters_dir, movie["id"], url, data, ext)
+    db.update_movie(movie["id"], {"poster_url": url, "poster_path": path})
+    return True
+
+
+class AutoScraper:
+    def __init__(self, db: Database) -> None:
+        self.db = db
+        self._cond = threading.Condition()
+        self._jobs: deque[tuple[int, list[int] | None]] = deque()
+        self._current: int | None = None
+        self._worker: threading.Thread | None = None
+        self._stop = threading.Event()  # cancels the current job
+        self._admp_pace = Pacer(10)  # the site asks crawlers for 10 seconds between requests
+        self._jeedoo_pace = Pacer(2)
+        self._source_pace = Pacer(1)
+
+    # ---------- Jobs ----------
+    def start(self, ids: list[int] | None = None) -> int | None:
+        """Queue a job for the given movies, or for everything that is missing. Returns the task id."""
+        with self._cond:
+            if ids is None and any(job_ids is None for _, job_ids in self._jobs):
+                return None
+            name = "Identify Movies" if ids is not None else "Auto-Scrape"
+            tid = start_task(name, "Waiting to start", total=len(ids or []), cancellable=True)
+            self._jobs.append((tid, ids))
+            if not self._worker:
+                self._worker = threading.Thread(target=self._work, daemon=True)
+                self._worker.start()
+            return tid
+
+    def cancel(self, task_id: int) -> bool:
+        with self._cond:
+            if task_id == self._current:
+                self._stop.set()
+                update_task(task_id, detail="Stopping after the current movie")
+                return True
+            for job in list(self._jobs):
+                if job[0] == task_id:
+                    self._jobs.remove(job)
+                    finish_task(task_id, "cancelled", "Cancelled before it started")
+                    return True
+        return False
+
+    def _work(self) -> None:
+        while True:
+            with self._cond:
+                self._current = None
+                self._stop.clear()
+                if not self._jobs:
+                    self._worker = None
+                    return
+                tid, ids = self._jobs.popleft()
+                self._current = tid
+            try:
+                self._run(tid, ids)
+            except Exception as exc:
+                log("ERROR", "auto-scrape", f"Stopped: {exc}")
+                finish_task(tid, "error", str(exc))
+
+    def _run_requested(self, automatic_tid: int) -> None:
+        """Let the movies chosen by the user go ahead of a long automatic run."""
+        while not self._stop.is_set():
+            with self._cond:
+                job = next((j for j in self._jobs if j[1] is not None), None)
+                if not job:
+                    return
+                self._jobs.remove(job)
+                self._current = job[0]
+            try:
+                self._run(*job)
+            except Exception as exc:
+                finish_task(job[0], "error", str(exc))
+            with self._cond:
+                self._current = automatic_tid
+                self._stop.clear()
+
+    @staticmethod
+    def _retry_before() -> str:
+        return (datetime.now(timezone.utc) - RETRY_AFTER).isoformat(timespec="seconds")
+
+    def _run(self, tid: int, ids: list[int] | None) -> None:
+        automatic = ids is None
+        if automatic:
+            ids = self.db.movies_to_scrape(self._retry_before())
+        if ids:
+            log("INFO", "auto-scrape", f"Database saved as {self.db.backup()}")
+        update_task(tid, total=len(ids), detail="Starting")
+
+        counts = {"matched": 0, "review": 0, "missing": 0, "covers": 0, "failed": 0}
+        summary = lambda: (
+            f"{counts['matched']} matched, {counts['covers']} covers added, {counts['review']} to review, "
+            f"{counts['missing']} not found" + (f", {counts['failed']} failed (see logs)" if counts["failed"] else "")
+        )
+        down_in_a_row = 0
+        for i, movie_id in enumerate(ids):
+            if automatic:
+                self._run_requested(tid)
+            if self._stop.is_set():
+                return finish_task(tid, "cancelled", summary())
+            try:
+                status, cover = self.scrape_movie(movie_id)
+                down_in_a_row = 0
+                counts["covers"] += cover
+                if status in counts:
+                    counts[status] += 1
+            except SourcesDown as exc:
+                counts["failed"] += 1
+                down_in_a_row += 1
+                log("WARN", "auto-scrape", str(exc))
+                if down_in_a_row >= MAX_FAILURES:
+                    return finish_task(tid, "error", f"The sources are not answering, the next run will continue. {summary()}")
+            except Exception as exc:
+                counts["failed"] += 1
+                log("ERROR", "auto-scrape", f"Could not update movie #{movie_id}: {exc}")
+            update_task(tid, done=i + 1, detail=summary())
+        if automatic:
+            self._maintain(tid, summary())
+            if self._stop.is_set():
+                return finish_task(tid, "cancelled", summary())
+        finish_task(tid, "done", summary())
+
+    # ---------- One movie ----------
+    def scrape_movie(self, movie_id: int, posters: list[dict[str, Any]] | None = None) -> tuple[str, bool]:
+        """Find metadata and cover. Returns (match status, whether a cover was added).
+
+        posters are covers that came with metadata chosen by the user.
+        """
+        movie = self.db.get_movie(movie_id)
+        if not movie:
+            return "", False
+        status = movie["match_status"]
+        posters = list(posters or [])
+        candidates: list[dict[str, Any]] = []
+        now = utc_now()
+
+        scrapers = [s for s in self.db.list_scrapers() if s["enabled"] and _scraper_allows(s, "movies")]
+        # A keyless TMDB or OMDb, and scripts without a search mode, have nothing to offer here
+        scrapers = [s for s in scrapers if s["type"] != "External CLI" and (s["type"] != "Built-in" or s["api_key"])]
+        if not movie["scraper_source"] and scrapers:
+            answered = False
+            matched = False
+            for s in scrapers:
+                self._source_pace.wait(self._stop)
+                try:
+                    best, ranked = find_movie(s, movie["title"], movie["year"])
+                    answered = True
+                    # Movie pages list the front cover, so the search results double as cover results
+                    posters += [
+                        {"title": c["title"], "year": c.get("year"), "image_url": c["poster_url"],
+                         "thumbnail_url": c["poster_url"], "source": s["name"], "score": c["score"]}
+                        for c in ranked if c.get("poster_url")
+                    ]
+                    if best:
+                        details, _ = fetch_movie_preview(
+                            self.db, s["id"], str(best["scraper_id"]), best["title"], best.get("year"),
+                            self.db.known_performer_urls(),
+                        )
+                        if details:
+                            self.fill(movie_id, details)
+                            matched = True
+                            log("INFO", "auto-scrape", f"Matched '{movie['title']}' with '{details['title']}' ({details.get('year') or '?'}) on {s['name']}")
+                            continue
+                    candidates += ranked[:6]
+                except Exception as exc:
+                    log("WARN", "auto-scrape", f"{s['name']} failed for '{movie['title']}': {exc}")
+            if not answered:
+                raise SourcesDown(f"No source answered for '{movie['title']}'")
+            status = "matched" if matched else ("review" if candidates else "missing")
+            if matched:
+                candidates = []
+            self.db.set_match(
+                movie_id,
+                match_status=status,
+                match_note="" if matched else ("Several or uncertain matches" if candidates else "Not found on any source"),
+                candidates_json=json.dumps(candidates[:12]),
+                scraped_at=now,
+            )
+
+        cover_added = False
+        if not movie["poster_url"]:
+            cover_added, covers, complete = self._find_cover(movie, posters)
+            if covers and not cover_added:
+                status = "review"
+            self.db.set_match(
+                movie_id,
+                match_status=status,
+                cover_candidates_json=json.dumps([] if cover_added else covers[:12]),
+                # A source that was down is tried again on the next run
+                **({"cover_searched_at": now} if cover_added or complete else {}),
+            )
+        return status, cover_added
+
+    def fill(self, movie_id: int, details: dict[str, Any]) -> None:
+        """Copy details into the fields of a movie that are still empty."""
+        movie = self.db.get_movie(movie_id)
+        if not movie:
+            return
+        data: dict[str, Any] = {k: details[k] for k in FILL_FIELDS if details.get(k) and not movie[k]}
+        if details.get("tags"):
+            data["tags"] = normalize_tags([*movie["tags"], *details["tags"]])
+        if details.get("performers") and not movie["performers"]:
+            data["performers"] = details["performers"]
+        if not movie["scraper_source"]:
+            data["scraper_source"] = details.get("scraper_source") or ""
+            data["scraper_id"] = details.get("scraper_id") or ""
+        else:
+            url = _build_source_url(details.get("scraper_source") or "", details.get("scraper_id") or "")
+            if url:
+                data["urls"] = [{"label": details.get("scraper_source") or "", "url": url}]
+        if details.get("year") and not movie["year"]:
+            try:
+                self.db.update_movie(movie_id, {**data, "year": details["year"]})
+                return
+            except DuplicateMovieError:
+                pass  # the same movie exists with this year: keep the entry as it is
+        self.db.update_movie(movie_id, data)
+
+    # ---------- Covers ----------
+    def _cover_score(self, movie: dict[str, Any], item: dict[str, Any]) -> int:
+        """Covers list a re-release year or none, so a numbered title counts more than the year."""
+        ranked = rank(movie["title"], movie["year"], [item])
+        score = ranked[0]["score"] if ranked else 0
+        ours, theirs = parse_title(movie["title"]), parse_title(item["title"])
+        if ours == theirs and (ours.number or 0) >= 2:
+            score = max(score, 86)
+        return score
+
+    def _find_cover(
+        self, movie: dict[str, Any], posters: list[dict[str, Any]]
+    ) -> tuple[bool, list[dict[str, Any]], bool]:
+        """Returns (saved, covers to choose from, whether every source answered)."""
+        enabled = self.db.get_settings()["cover_sources"]
+        complete = True
+        candidates: list[dict[str, Any]] = []
+        best: tuple[int, str, bytes, str] | None = None  # (width, url, data, extension)
+        for source in ("TPDB", JEEDOO, ADMP):
+            if source not in enabled:
+                continue
+            if self._stop.is_set():
+                complete = False
+                break
+            try:
+                found = posters if source == "TPDB" else self._search_covers(source, movie)
+            except Exception as exc:
+                complete = False
+                log("WARN", "cover", f"{source} failed for '{movie['title']}': {exc}")
+                continue
+            scored = [{**c, "score": self._cover_score(movie, c)} for c in found]
+            scored = sorted((c for c in scored if c["score"] >= 60), key=lambda c: -c["score"])
+            candidates += scored[:6]
+            # Several scans of the same numbered movie are fine, the first one is used
+            sure = scored[0] if scored and parse_title(movie["title"]).number else confident(scored)
+            if not sure or sure["score"] < 85:
+                continue
+            try:
+                data, ext, width, height = fetch_image(sure["image_url"])
+            except Exception as exc:
+                log("WARN", "cover", f"Could not download a cover for '{movie['title']}' from {source}: {exc}")
+                continue
+            if width >= height or width < MIN_COVER_WIDTH:
+                continue  # a scene still or a placeholder, not a front cover
+            if not best or width > best[0]:
+                best = (width, sure["image_url"], data, ext)
+            if width >= GOOD_COVER_WIDTH:
+                break
+        if best:
+            width, url, data, ext = best
+            path = save_cover(self.db.posters_dir, movie["id"], url, data, ext)
+            self.db.update_movie(movie["id"], {"poster_url": url, "poster_path": path})
+            log("INFO", "cover", f"Added a {width} px cover to '{movie['title']}'")
+            return True, [], True
+        return False, sorted(candidates, key=lambda c: -c["score"]), complete
+
+    def _search_covers(self, source: str, movie: dict[str, Any]) -> list[dict[str, Any]]:
+        queries = search_queries(movie["title"])
+        if parse_title(movie["title"]).number == 1 and len(queries) > 1:
+            queries = [queries[0], queries[-1]]  # the first volume is often listed without its number
+        else:
+            queries = queries[:1]
+        pace = self._jeedoo_pace if source == JEEDOO else self._admp_pace
+        found: list[dict[str, Any]] = []
+        for query in queries:
+            pace.wait(self._stop)
+            if self._stop.is_set():
+                break
+            found += COVER_SOURCES[source](query)
+            if any(self._cover_score(movie, c) >= 85 for c in found):
+                break
+        return found
+
+    # ---------- Routine work ----------
+    def _maintain(self, tid: int, summary: str) -> None:
+        update_task(tid, detail=f"{summary}. Saving linked images")
+        saved = 0
+        for movie in self.db.remote_covers():
+            if self._stop.is_set():
+                return
+            try:
+                saved += cache_cover(self.db, movie)
+            except Exception as exc:
+                log("WARN", "cover", f"Could not save the cover of '{movie['title']}': {exc}")
+        photos = self.db.cache_performer_photos()
+        tags = self.db.merge_synonym_tags()
+        if saved or photos or tags:
+            log("INFO", "auto-scrape", f"Saved {saved} cover(s) and {photos} performer photo(s), unified tags on {tags} movie(s)")
+
+        performers = self.db.performers_to_scrape(self._retry_before())
+        for i, perf in enumerate(performers):
+            if self._stop.is_set():
+                return
+            update_task(tid, detail=f"{summary}. Performer details {i + 1}/{len(performers)}")
+            self._source_pace.wait(self._stop)
+            self._complete_performer(perf)
+
+    def _complete_performer(self, perf: dict[str, Any]) -> None:
+        hits = search_performers(self.db, perf["name"])
+        exact = [h for h in hits if h["name"].strip().lower() == perf["name"].strip().lower()]
+        data: dict[str, Any] = {}
+        for source in dict.fromkeys(h["scraper_source"] for h in exact):
+            same = [h for h in exact if h["scraper_source"] == source]
+            if len(same) > 1:
+                continue  # namesakes
+            born = str(same[0].get("born") or "")
+            if perf["born"] and born and perf["born"][:4] != born[:4]:
+                continue
+            for key in ("born", "country", "height", "gender", "image_url"):
+                if same[0].get(key) and not perf[key]:
+                    data.setdefault(key, same[0][key])
+        if data:
+            self.db.update_performer(perf["id"], data)
+        self.db.mark_performer_scraped(perf["id"])
+
+
+def start_scheduler(db: Database, scraper: AutoScraper) -> threading.Thread:
+    """Continue unfinished scraping after a restart, and scan the library at the chosen interval."""
+
+    def _loop() -> None:
+        pause = threading.Event()
+        pause.wait(30)
+        if db.get_settings()["auto_scrape"]:
+            scraper.start()
+        while True:
+            try:
+                settings = db.get_settings()
+                hours = float(settings["scan_interval_hours"] or 0)
+                last = settings.get("last_scan_at")
+                if not last:
+                    db.set_setting("last_scan_at", utc_now())
+                elif hours and datetime.now(timezone.utc) - datetime.fromisoformat(last) >= timedelta(hours=hours):
+                    db.set_setting("last_scan_at", utc_now())
+                    run_scan(db)
+                    if settings["auto_scrape"]:
+                        scraper.start()
+            except Exception as exc:
+                log("ERROR", "scheduler", str(exc))
+            pause.wait(60)
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread

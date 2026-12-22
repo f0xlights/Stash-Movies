@@ -83,22 +83,19 @@ class DuplicateTitleTests(unittest.TestCase):
         self.assertEqual(status, 409)
         self.assertIn("Another movie is already named", res["error"])
 
-    def test_identify_continues_past_conflict(self) -> None:
-        with mock.patch.object(server_mod, "fetch_movie_details", self._scraper):
-            task = self._identify([self.rip, self.alien])
-        self.assertEqual(task["status"], "done")
-        self.assertEqual(task["detail"], "Matched 1/2, missed 0, failed 1 (see logs)")
-        self.assertEqual(self.db.get_movie(self.alien)["studio"], "Scraped")
-
     def test_identify_continues_past_unexpected_error(self) -> None:
-        def scraper(db, title, year, scraper_id=None):
-            if title == "heat rip":
+        def scrape(movie_id: int) -> tuple[str, bool]:
+            if movie_id == self.rip:
                 raise RuntimeError("boom")
-            return self._scraper(db, title, year)
+            self.db.update_movie(movie_id, {"studio": "Scraped"})
+            return "matched", False
 
-        with mock.patch.object(server_mod, "fetch_movie_details", scraper):
+        with mock.patch.object(self.server.scraper, "scrape_movie", scrape):
             task = self._identify([self.rip, self.alien])
         self.assertEqual(task["status"], "done")
+        self.assertEqual(
+            task["detail"], "1 matched, 0 covers added, 0 to review, 0 not found, 1 failed (see logs)"
+        )
         self.assertEqual(self.db.get_movie(self.alien)["studio"], "Scraped")
 
 

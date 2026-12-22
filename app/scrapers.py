@@ -14,6 +14,7 @@ from typing import Any
 
 from .db import Database
 from .logger import log
+from .matching import clean_quotes, confident, rank, search_queries
 from .xpath_scraper import (
     fetch_scene_by_url_yaml,
     search_performers_yaml,
@@ -71,7 +72,8 @@ def _scraper_allows(s: dict[str, Any], target: str) -> bool:
 
 def _sanitize_query(query: str) -> str:
     """Strip special characters like #, :, !, ?, quotes, brackets before searching scrapers."""
-    q = re.sub(r"[#:!?\"'()\[\]{}*^~`|\\/]+", " ", query or "")
+    # Apostrophes stay: IAFD finds "Jack's POV" only when it is spelled exactly like that
+    q = re.sub(r"[#:!?\"()\[\]{}*^~|\\/]+", " ", clean_quotes(query))
     q = re.sub(r"\s{2,}", " ", q).strip()
     return q or (query or "").strip()
 
@@ -92,24 +94,45 @@ def search_movies(db: Database, query: str, scraper_name: str = "ALL") -> list[d
     results: list[dict[str, Any]] = []
     for s in scrapers:
         try:
-            batch: list[dict[str, Any]] = []
-            if s["name"].startswith("TheMovieDB"):
-                batch = _tmdb_search_movie(query, s["api_key"])
-            elif s["name"].startswith("OMDb"):
-                batch = _omdb_search_movie(query, s["api_key"])
-            elif s["type"] == "Stash-Box":
-                batch = _stashbox_search_movie(query, s["source"], s["api_key"], s["name"])
-            elif s["type"] == "JSON API":
-                batch = _json_api_search(query, s["source"], s["api_key"], s["name"])
-            elif s["type"] == "YAML":
-                batch = _yaml_scraper_exec(s["source"], "search", query)
-            for item in batch:
-                item.setdefault("scraper_db_id", s["id"])
-                results.append(item)
+            results.extend(search_one(s, query))
         except Exception as exc:
             log("WARN", "scraper", f"Search failed on {s['name']}: {exc}")
             continue
     return results[:30]
+
+
+def search_one(s: dict[str, Any], query: str) -> list[dict[str, Any]]:
+    """Search movies with one scraper. Raises when the source cannot be reached."""
+    query = _sanitize_query(query)
+    batch: list[dict[str, Any]] = []
+    if s["name"].startswith("TheMovieDB"):
+        batch = _tmdb_search_movie(query, s["api_key"])
+    elif s["name"].startswith("OMDb"):
+        batch = _omdb_search_movie(query, s["api_key"])
+    elif s["type"] == "Stash-Box":
+        batch = _stashbox_search_movie(query, s["source"], s["api_key"], s["name"])
+    elif s["type"] == "JSON API":
+        batch = _json_api_search(query, s["source"], s["api_key"], s["name"])
+    elif s["type"] == "YAML":
+        batch = _yaml_scraper_exec(s["source"], "search", query)
+    for item in batch:
+        item.setdefault("scraper_db_id", s["id"])
+    return batch
+
+
+def find_movie(
+    s: dict[str, Any], title: str, year: int | None
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Return (the one movie that surely matches, plausible movies) from one scraper."""
+    seen: dict[str, dict[str, Any]] = {}
+    for query in search_queries(title):
+        for item in rank(title, year, search_one(s, query)):
+            seen.setdefault(str(item.get("scraper_id")), item)
+        ranked = sorted(seen.values(), key=lambda i: -i["score"])
+        best = confident(ranked)
+        if best:
+            return best, ranked
+    return None, sorted(seen.values(), key=lambda i: -i["score"])
 
 
 def search_performers(db: Database, query: str, scraper_name: str = "ALL") -> list[dict[str, Any]]:
@@ -180,8 +203,12 @@ def fetch_movie_preview(
     external_id: str,
     title: str,
     year: int | None = None,
+    skip_performers: list[str] | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Fetch full movie details for user preview before saving."""
+    """Fetch full movie details for user preview before saving.
+
+    skip_performers lists performer pages that need not be read again.
+    """
     s = db.get_scraper(int(scraper_db_id)) if scraper_db_id else None
     if not s:
         return fetch_movie_details(db, title, year)
@@ -196,7 +223,7 @@ def fetch_movie_preview(
             return _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"]), ""
         if s["type"] == "YAML" and external_id.startswith("http"):
             # Try exec-based YAML plugin first (e.g. bundled IAFD), then XPath scraper
-            exec_items = _yaml_exec_only(s["source"], "movie_by_url", external_id)
+            exec_items = _yaml_exec_only(s["source"], "movie_by_url", external_id, skip_performers)
             if exec_items:
                 return exec_items[0], ""
             return fetch_scene_by_url_yaml(s["source"], external_id, title), ""
@@ -270,32 +297,17 @@ def fetch_movie_details(
         one = db.get_scraper(scraper_id)
         scrapers = [one] if one else []
 
-    query = _sanitize_query(f"{title} {year}" if year else title)
     last_error = ""
     for s in scrapers:
         try:
-            if s["name"].startswith("TheMovieDB") and s["api_key"]:
-                res = _tmdb_fetch_movie(title, year, s["api_key"])
-                if res:
-                    return res, ""
-            elif s["name"].startswith("OMDb") and s["api_key"]:
-                res = _omdb_fetch_movie(title, year, s["api_key"])
-                if res:
-                    return res, ""
-            elif s["type"] == "Stash-Box":
-                res = _stashbox_fetch_movie(query, title, s["source"], s["api_key"], s["name"])
-                if res:
-                    return res, ""
-            elif s["type"] == "JSON API":
-                res = _json_api_fetch_movie(title, year, s["source"], s["api_key"], s["name"])
-                if res:
-                    return res, ""
-            elif s["type"] == "YAML":
-                items = _yaml_scraper_exec(s["source"], "movie", query)
-                if items:
-                    return items[0], ""
-            elif s["type"] == "External CLI":
+            if s["type"] == "External CLI":
                 res = _cli_scraper_exec(s["source"], "movie", title, year)
+                if res:
+                    return res, ""
+                continue
+            best, _ = find_movie(s, title, year)
+            if best:
+                res, last_error = fetch_movie_preview(db, s["id"], str(best["scraper_id"]), best["title"], best.get("year"))
                 if res:
                     return res, ""
         except Exception as exc:
@@ -411,17 +423,6 @@ def _tmdb_search_movie(query: str, api_key: str) -> list[dict[str, Any]]:
         )
     return out
 
-
-def _tmdb_fetch_movie(title: str, year: int | None, api_key: str) -> dict[str, Any] | None:
-    params = {"api_key": api_key, "query": title}
-    if year:
-        params["year"] = str(year)
-    data = _http_get_json("https://api.themoviedb.org/3/search/movie?" + urllib.parse.urlencode(params))
-    results = data.get("results") or []
-    if not results:
-        return None
-    mid = results[0]["id"]
-    return _tmdb_fetch_movie_by_id(mid, api_key, title, year)
 
 
 def _tmdb_fetch_movie_by_id(mid: int, api_key: str, fallback_title: str = "", fallback_year: int | None = None) -> dict[str, Any]:
@@ -601,13 +602,6 @@ def _stashbox_search_movie(query: str, endpoint: str, api_key: str, source_label
         )
     return out
 
-
-def _stashbox_fetch_movie(query: str, fallback_title: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
-    hits = _stashbox_search_movie(query, endpoint, api_key, source_label)
-    if not hits:
-        return None
-    scene_id = hits[0]["scraper_id"]
-    return _stashbox_fetch_scene_by_id(scene_id, fallback_title, endpoint, api_key, source_label)
 
 
 def _stashbox_fetch_scene_by_id(scene_id: str, fallback_title: str, endpoint: str, api_key: str, source_label: str) -> dict[str, Any] | None:
@@ -832,14 +826,16 @@ def _json_api_fetch_movie(title: str, year: int | None, url_template: str, api_k
 
 
 # ---------- Stash-compatible YAML scraper ----------
-def _yaml_exec_only(path_str: str, mode: str, query: str) -> list[dict[str, Any]]:
+def _yaml_exec_only(
+    path_str: str, mode: str, query: str, skip_performers: list[str] | None = None
+) -> list[dict[str, Any]]:
     p = Path(path_str)
     if not p.exists() or yaml is None:
         return []
     spec = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
-        payload = json.dumps({"mode": mode, "query": query})
+        payload = json.dumps({"mode": mode, "query": query, "skip_performers": skip_performers or []})
         proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent))
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout)

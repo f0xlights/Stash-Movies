@@ -13,10 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from .autoscrape import AutoScraper, cache_cover, run_scan
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
-from .image_search import download_cover_image, search_ddg_images
+from .image_search import COVER_SOURCES, download_cover_image, search_cover_images
 from .logger import clear_logs, finish_task, get_logs, get_tasks, log, start_task
 from .repo_scrapers import (
     check_repo_updates,
@@ -24,7 +25,6 @@ from .repo_scrapers import (
     list_repo_scrapers,
     parse_github_repo_url,
 )
-from .scanner import scan_library
 from .scrapers import (
     fetch_movie_details,
     fetch_movie_preview,
@@ -40,7 +40,6 @@ from .transcode import (
     gpu_args,
     preview_file,
     previews_enabled,
-    prune_previews,
     stream_mp4,
 )
 
@@ -63,12 +62,20 @@ def _safe_child(base: Path, target: str) -> Path | None:
     return None
 
 
+def _public_scraper(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """API keys stay on the server: the page only needs to know whether one is saved."""
+    if row is None:
+        return None
+    return {**{k: v for k, v in row.items() if k != "api_key"}, "has_api_key": bool(row.get("api_key"))}
+
+
 class AppServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address: tuple[str, int], db: Database, media_dir: Path) -> None:
         self.db = db
         self.media_dir = media_dir
+        self.scraper = AutoScraper(db)
         super().__init__(server_address, Handler)
 
 
@@ -218,6 +225,88 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             chunks.close()
 
+    # ---------- Wishlist ----------
+    def _add_wish(self, body: dict[str, Any]) -> None:
+        """Add a movie that is not owned yet, complete with metadata, cast and cover."""
+        db = self.server.db
+        wish = (str(body.get("target_format") or ""), str(body.get("priority") or ""), str(body.get("notes") or ""))
+        if body.get("movie_id"):
+            movie = db.set_wish(int(body["movie_id"]), *wish)
+            return self._send_json(movie, 200 if movie else 404)
+        title = str(body.get("title") or "").strip()
+        if not title:
+            return self._send_json({"error": "Title is required"}, 400)
+        year = int(body["year"]) if body.get("year") else None
+        same = db.find_same_movie(title, year, str(body.get("scraper_id") or ""))
+        if same:
+            place = "library" if same["files"] else "Wishlist"
+            return self._send_json({"error": f'"{same["title"]}" is already in your {place}', "movie_id": same["id"]}, 409)
+        try:
+            movie_id = db.add_wish(title, year, *wish, studio=str(body.get("studio") or "").strip())
+        except DuplicateMovieError as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        posters = []
+        try:
+            if body.get("scraper_db_id") and body.get("scraper_id"):
+                details, _ = fetch_movie_preview(
+                    db, int(body["scraper_db_id"]), str(body["scraper_id"]), title, year, db.known_performer_urls()
+                )
+                if details:
+                    self.server.scraper.fill(movie_id, details)
+                    if details.get("poster_url"):
+                        posters.append({"title": title, "year": year, "image_url": details["poster_url"],
+                                        "thumbnail_url": details["poster_url"], "source": details["scraper_source"]})
+            self.server.scraper.scrape_movie(movie_id, posters)
+        except Exception as exc:
+            # The entry stays, and the next automatic run completes it
+            log("WARN", "wishlist", f"Could not complete '{title}': {exc}")
+        return self._send_json(db.get_movie(movie_id), 201)
+
+    # ---------- Review ----------
+    def _review_movie(self, movie_id: int, body: dict[str, Any]) -> None:
+        """Apply the match or cover chosen by the user, or dismiss the suggestions."""
+        db = self.server.db
+        movie = db.get_movie(movie_id)
+        if not movie:
+            return self._send_json({"error": "Movie not found"}, 404)
+        candidates, covers = db.get_candidates(movie_id)
+        action = body.get("action")
+        if action == "dismiss":
+            db.set_match(movie_id, match_status="dismissed", candidates_json="[]", cover_candidates_json="[]")
+            return self._send_json(db.get_movie(movie_id))
+        options = {"match": candidates, "cover": covers}.get(str(action), [])
+        index = body.get("index")
+        if not isinstance(index, int) or not 0 <= index < len(options):
+            return self._send_json({"error": "This suggestion is no longer available. Reload the page."}, 409)
+        picked = options[index]
+        try:
+            if action == "match":
+                details, err = fetch_movie_preview(
+                    db, picked.get("scraper_db_id"), str(picked.get("scraper_id") or ""), picked["title"],
+                    picked.get("year"), db.known_performer_urls(),
+                )
+                if not details:
+                    return self._send_json({"error": err or "Could not load the details"}, 502)
+                self.server.scraper.fill(movie_id, details)
+                candidates = []
+                if details.get("poster_url") and not movie["poster_url"]:
+                    covers = [{"title": picked["title"], "image_url": details["poster_url"],
+                               "thumbnail_url": details["poster_url"], "source": picked["scraper_source"]}, *covers]
+            else:
+                fname = download_cover_image(db.posters_dir, movie_id, picked["image_url"])
+                db.update_movie(movie_id, {"poster_path": fname, "poster_url": picked["image_url"]})
+                covers = []
+        except Exception as exc:
+            log("ERROR", "review", f"Could not update '{movie['title']}': {exc}")
+            return self._send_json({"error": str(exc)}, 502)
+        db.set_match(
+            movie_id,
+            match_status="review" if candidates or covers else "matched",
+            candidates_json=json.dumps(candidates),
+            cover_candidates_json=json.dumps(covers),
+        )
+        return self._send_json(db.get_movie(movie_id))
+
     # ---------- HTTP Verbs ----------
     def do_GET(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
@@ -238,6 +327,9 @@ class Handler(BaseHTTPRequestHandler):
                 performer=q("performer"),
                 organized=q("organized", "ALL"),
                 sort=q("sort", "title"),
+                studio=q("studio"),
+                missing=q("missing").upper(),
+                wishlist=q("wishlist") == "1",
             )
             return self._send_json({"items": movies})
 
@@ -257,8 +349,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/tags":
             return self._send_json({"items": self.server.db.list_tags(search=q("search"))})
 
-        if path == "/api/wishlist":
-            return self._send_json({"items": self.server.db.list_wishlist(search=q("search"))})
+        if path == "/api/summary":
+            running = [t for t in get_tasks() if t["status"] == "running"]
+            return self._send_json({**self.server.db.summary(), "running": running})
+
+        if path == "/api/review":
+            return self._send_json({"items": self.server.db.list_review()})
+
+        if path == "/api/series":
+            return self._send_json({"items": self.server.db.list_series()})
+
+        if path == "/api/studios":
+            return self._send_json({"items": self.server.db.list_studios()})
+
+        if path == "/api/settings":
+            return self._send_json(self.server.db.get_settings())
+
+        if path == "/api/backups":
+            return self._send_json({"items": self.server.db.list_backups()})
 
         if path == "/api/folders":
             return self._send_json({"media_dir": str(self.server.media_dir), "items": self.server.db.list_folders()})
@@ -281,7 +389,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(
                 {
                     "scrapers_dir": str(self.server.db.scrapers_dir),
-                    "items": self.server.db.list_scrapers(),
+                    "items": [_public_scraper(x) for x in self.server.db.list_scrapers()],
                 }
             )
 
@@ -303,12 +411,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": self.server.db.list_scraper_repos()})
 
         if path == "/api/images/search":
-            try:
-                items = search_ddg_images(q("q"), limit=24)
-                return self._send_json({"items": items})
-            except Exception as exc:
-                log("WARN", "image-search", f"DuckDuckGo search failed: {exc}")
-                return self._send_json({"error": str(exc)}, 502)
+            return self._send_json(search_cover_images(q("q")))
 
         m = re.fullmatch(r"/api/scraper-repos/(\d+)/items", path)
         if m:
@@ -390,15 +493,40 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"error": "Invalid JSON body"}, 400)
 
         if path == "/api/scan":
-            tid = start_task("Scan Library", "Scanning selected /media subfolders")
             try:
-                res = scan_library(self.server.db)
-                prune_previews(self.server.db.previews_dir, {r["id"] for r in self.server.db.list_media_file_paths()})
-                finish_task(tid, "done", f"{res['folders_scanned']} folder(s), +{res['files_added']} added, {res['files_updated']} updated, {res['files_removed']} removed" + "".join(f"; {e}" for e in res["errors"]))
-                return self._send_json(res)
+                res = run_scan(self.server.db)
             except Exception as exc:
-                finish_task(tid, "error", str(exc))
                 return self._send_json({"error": str(exc)}, 500)
+            if self.server.db.get_settings()["auto_scrape"]:
+                self.server.scraper.start()
+            return self._send_json(res)
+
+        if path == "/api/auto-scrape":
+            return self._send_json({"task_id": self.server.scraper.start()}, 202)
+
+        m = re.fullmatch(r"/api/tasks/(\d+)/cancel", path)
+        if m:
+            ok = self.server.scraper.cancel(int(m.group(1)))
+            return self._send_json({"cancelled": ok}, 200 if ok else 404)
+
+        if path == "/api/backups":
+            return self._send_json({"name": self.server.db.backup()}, 201)
+
+        if path == "/api/backups/restore":
+            try:
+                previous = self.server.db.restore_backup(str(body.get("name") or ""))
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
+            log("INFO", "backup", f"Restored {body['name']}. The previous data was saved as {previous}")
+            return self._send_json({"restored": body["name"], "previous": previous})
+
+        if path == "/api/performers/delete-unused":
+            log("INFO", "backup", f"Database saved as {self.server.db.backup()}")
+            return self._send_json({"deleted": self.server.db.delete_unused_performers()})
+
+        m = re.fullmatch(r"/api/movies/(\d+)/review", path)
+        if m:
+            return self._review_movie(int(m.group(1)), body)
 
         if path == "/api/movies/bulk-organized":
             ids = [int(i) for i in (body.get("ids") or [])]
@@ -407,49 +535,13 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/movies/identify":
             ids = [int(i) for i in (body.get("ids") or [])]
-            scraper_id = body.get("scraper_id")
             if not ids:
                 return self._send_json({"error": "No movies selected"}, 400)
-            tid = start_task("Identify Movies", f"Scraping {len(ids)} selected movie(s)")
-
-            def _run_identify() -> None:
-                matched = 0
-                missed = 0
-                failed = 0
-                status = "error"
-                try:
-                    for mid in ids:
-                        label = f"movie #{mid}"
-                        try:
-                            mv = self.server.db.get_movie(mid)
-                            if not mv:
-                                continue
-                            label = f"'{mv['title']}'"
-                            res, err = fetch_movie_details(self.server.db, mv["title"], mv["year"], scraper_id)
-                            if res:
-                                self.server.db.update_movie(mid, res)
-                                matched += 1
-                                log("INFO", "identify", f"Matched {label} via {res.get('scraper_source', '?')}")
-                            else:
-                                missed += 1
-                                log("WARN", "identify", f"No match for {label}" + (f" ({err})" if err else ""))
-                        except Exception as exc:
-                            # One bad item must not stop the rest of the batch
-                            failed += 1
-                            log("ERROR", "identify", f"Could not update {label}: {exc}")
-                    status = "done"
-                finally:
-                    detail = f"Matched {matched}/{len(ids)}, missed {missed}"
-                    if failed:
-                        detail += f", failed {failed} (see logs)"
-                    finish_task(tid, status, detail)
-
-            import threading as _t
-            _t.Thread(target=_run_identify, daemon=True).start()
-            return self._send_json({"task_id": tid, "queued": len(ids)}, 202)
+            return self._send_json({"task_id": self.server.scraper.start(ids), "queued": len(ids)}, 202)
 
         if path == "/api/database/clear":
             tid = start_task("Clear Database", "Deleting records and cached images")
+            log("INFO", "backup", f"Database saved as {self.server.db.backup()}")
             res = self.server.db.clear_database(include_config=bool(body.get("include_config", False)))
             finish_task(tid, "done", f"Removed {res['movies_removed']} movies, {res['cached_files_removed']} cached files")
             return self._send_json(res)
@@ -552,9 +644,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": str(exc)}, 502)
 
         if path == "/api/wishlist":
-            if not str(body.get("title", "")).strip():
-                return self._send_json({"error": "Title is required"}, 400)
-            return self._send_json(self.server.db.add_wishlist(body), 201)
+            return self._add_wish(body)
+
+        if path == "/api/wishlist/bulk":
+            ids = []
+            for title in body.get("titles") or []:
+                if not self.server.db.find_same_movie(str(title), None):
+                    ids.append(self.server.db.add_wish(str(title).strip(), None, "Any DVD", "Medium", "Missing from series", str(body.get("studio") or "")))
+            if ids:
+                self.server.scraper.start(ids)
+            return self._send_json({"added": len(ids)}, 201)
 
         if path == "/api/folders":
             raw = str(body.get("path", "")).strip()
@@ -574,7 +673,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json({"error": "Name and source are required"}, 400)
             try:
                 created = self.server.db.add_scraper(body)
-                return self._send_json(created, 201)
+                return self._send_json(_public_scraper(created), 201)
             except Exception as exc:
                 return self._send_json({"error": str(exc)}, 400)
 
@@ -629,6 +728,14 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             try:
                 updated = self.server.db.update_movie(int(m.group(1)), body)
+                if updated and str(updated["poster_url"]).startswith("http"):
+                    try:
+                        cache_cover(self.server.db, updated)
+                    except Exception as exc:
+                        log("WARN", "cover", f"The cover stays linked, it could not be saved: {exc}")
+                    updated = self.server.db.get_movie(updated["id"])
+                if updated and updated["match_status"] == "review" and (updated["scraper_source"] and updated["poster_url"]):
+                    self.server.db.set_match(updated["id"], match_status="matched", candidates_json="[]", cover_candidates_json="[]")
                 return self._send_json(updated, 200 if updated else 404)
             except DuplicateMovieError as exc:
                 log("WARN", "api", f"PATCH /api/movies/{m.group(1)} rejected: {exc}")
@@ -636,6 +743,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("ERROR", "api", f"PATCH /api/movies/{m.group(1)} failed: {exc}")
                 return self._send_json({"error": str(exc)}, 500)
+
+        if path == "/api/settings":
+            db = self.server.db
+            if "auto_scrape" in body:
+                db.set_setting("auto_scrape", bool(body["auto_scrape"]))
+            if "scan_interval_hours" in body:
+                db.set_setting("scan_interval_hours", max(0, min(168, int(body["scan_interval_hours"] or 0))))
+            if isinstance(body.get("cover_sources"), list):
+                db.set_setting("cover_sources", [c for c in ("TPDB", *COVER_SOURCES) if c in body["cover_sources"]])
+            return self._send_json(db.get_settings())
 
         m = re.fullmatch(r"/api/performers/(\d+)", path)
         if m:
@@ -658,7 +775,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/scrapers/(\d+)", path)
         if m:
             updated = self.server.db.update_scraper(int(m.group(1)), body)
-            return self._send_json(updated, 200 if updated else 404)
+            return self._send_json(_public_scraper(updated), 200 if updated else 404)
 
         return self._send_json({"error": "Endpoint not found"}, 404)
 
@@ -682,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/wishlist/(\d+)", path)
         if m:
-            ok = self.server.db.delete_wishlist(int(m.group(1)))
+            ok = self.server.db.remove_wish(int(m.group(1)))
             return self._send_json({"deleted": ok}, 200 if ok else 404)
 
         m = re.fullmatch(r"/api/folders/(\d+)", path)

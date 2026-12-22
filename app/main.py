@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from .autoscrape import start_scheduler
 from .db import Database
+from .logger import persist_to
 from .server import AppServer
 
 
@@ -16,8 +18,10 @@ def main() -> None:
     media_dir = Path(os.environ.get("MEDIA_DIR", "/media"))
 
     db = Database(config_dir)
+    persist_to(config_dir)
     server = AppServer((host, port), db=db, media_dir=media_dir)
     print(f"StashMovies Lite listening on http://{host}:{port} (config={config_dir}, media={media_dir})", flush=True)
+    start_scheduler(db, server.scraper)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

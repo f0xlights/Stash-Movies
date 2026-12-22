@@ -25,7 +25,9 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | **Movies** | Clean poster grid or compact table view, format filters (`All`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), extension filters (`.ISO`, `.IMG`, `.BIN`, `.MDS`, `.MP4`), `2 Discs` badges, and sorting. |
 | **Movie Detail** *(full-page Stash-style)* | Source switcher (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages), clickable tags, `File Info` tab, and `Edit & Scrape` tab. |
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts and `DVD9 / DVD5 / MP4` breakdown; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
-| **Wishlist** | Missing movies & upgrade targets (`DVD9`, `DVD5`, `Any DVD`) with priority and notes. **Add Wishlist** uses live scraper search (poster, year, studio preview) with an optional manual fallback. |
+| **Wishlist** | Movies you do not own yet, organized like the others: search, pick one, and it is added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
+| **Review** | Movies that automatic scraping found several matches or covers for. Pick one, or reject them all. |
+| **Collections** | Series with the volumes you own and the missing ones, which can be added to the Wishlist together, and studios. |
 | **Tags** | Clickable tag index populated from scrapers to filter your library instantly. |
 | **Scraper & Scan** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |
 
@@ -95,6 +97,18 @@ Add the device only if `/dev/dri` exists on the server, otherwise the container 
 3. Click **Browse /media** and add only the movie subfolders you want indexed.
 4. *(Optional)* Paste your **TMDB** / **OMDb** API keys inside the scraper rows (saved in SQLite under `/config`), or add external YAML / Stash-Box / CLI / JSON API scrapers, then click **Test**.
 5. Click **Scan**.
+
+---
+
+## Automation
+
+After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Scraper & Scan → Automation** has the settings: automatic scraping, scheduled scans, and cover sources.
+
+- Only empty fields are filled in. Titles and years from your files are kept, and movies marked **Organized** are skipped.
+- Uncertain matches are never saved. They go to **Review**.
+- Covers come from TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. AdultDVDMarketplace is used last, with 10 seconds between requests. Its `robots.txt` asks automated clients not to use its search, so turn it off there if you prefer.
+- A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
+- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies can be restored from **Scraper & Scan → Backups**.
 
 ---
 

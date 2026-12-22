@@ -38,6 +38,8 @@
     <div class="container nav-scroll">
       <nav class="nav-tabs" id="navTabs">
         <button data-tab="movies" class="tab-btn active">Movies</button>
+        <button data-tab="review" class="tab-btn">Review <span id="reviewCount" class="badge badge-mp4 hidden"></span></button>
+        <button data-tab="collections" class="tab-btn">Collections</button>
         <button data-tab="wishlist" class="tab-btn">Wishlist</button>
         <button data-tab="performers" class="tab-btn">Performers</button>
         <button data-tab="tags" class="tab-btn">Tags</button>
@@ -45,6 +47,7 @@
         <button data-tab="settings" class="tab-btn">Scraper &amp; Scan</button>
       </nav>
     </div>
+    <div id="taskBar" class="task-bar hidden" role="status"></div>
   </header>
 
   <div class="container mobile-only mobile-search">
@@ -67,7 +70,7 @@
       <div class="modal-head">
         <div>
           <h3>Add Movie to Wishlist</h3>
-          <p class="muted small">Search using your enabled scrapers for live poster, year, and studio preview.</p>
+          <p class="muted small">Search and pick a movie. It is added like the ones you own, with details, cast and cover.</p>
         </div>
         <button id="closeWishlistModal" class="icon-btn" aria-label="Close">×</button>
       </div>
@@ -82,10 +85,6 @@
         </div>
         <select id="wlScraperSelect" class="select">
           <option value="ALL">All Scrapers</option>
-          <option value="TMDB">TMDB</option>
-          <option value="OMDb">OMDb / IMDb</option>
-          <option value="Stash-Box">Stash-Box</option>
-          <option value="YAML">Custom YAML</option>
         </select>
         <button id="wlSearchBtn" type="button" class="btn btn-secondary">Search</button>
       </div>
@@ -233,7 +232,7 @@
       <div class="modal-head">
         <div>
           <h3>Search Cover Online</h3>
-          <p class="muted small">Powered by AdultDVDMarketplace (no API key). Click any cover to download it into <span class="mono">/config/posters</span>.</p>
+          <p class="muted small">Results from jeedoo.com and AdultDVDMarketplace (no API key). Click any cover to download it into <span class="mono">/config/posters</span>.</p>
         </div>
         <button id="closeDdgModal" class="icon-btn" aria-label="Close">×</button>
       </div>
@@ -273,7 +272,7 @@
       <div class="modal-head">
         <div>
           <h3>Clear Database &amp; Downloaded Files?</h3>
-          <p class="muted small">This permanently deletes all movies, media file records, performers, wishlist entries, and cached poster/performer images.</p>
+          <p class="muted small">This permanently deletes all movies, media file records, performers, wishlist entries, and cached poster/performer images. A backup of the database is saved first, the images are not.</p>
         </div>
         <button id="closeClearDbModal" class="icon-btn" aria-label="Close">×</button>
       </div>

@@ -89,7 +89,7 @@ def search_movies(query: str) -> list[dict[str, Any]]:
     url = f"{BASE}/results.asp?searchtype=comprehensive&searchstring={urllib.parse.quote_plus(query)}"
     tree = lxml_html.fromstring(_get(url))
     results: list[dict[str, Any]] = []
-    for tr in tree.xpath('//table[@id="titleresult"]//tbody/tr')[:16]:
+    for tr in tree.xpath('//table[@id="titleresult"]//tbody/tr')[:100]:
         links = tr.xpath("./td[1]//a")
         if not links:
             continue
@@ -97,9 +97,11 @@ def search_movies(query: str) -> list[dict[str, Any]]:
         href = _abs_url(links[0].get("href", ""))
         yr_txt = _clean(tr.xpath("./td[2]")[0].text_content()) if tr.xpath("./td[2]") else ""
         studio = _clean(tr.xpath("./td[3]")[0].text_content()) if tr.xpath("./td[3]") else ""
+        aka = _clean(tr.xpath("./td[4]")[0].text_content()) if tr.xpath("./td[4]") else ""
         results.append(
             {
                 "title": title,
+                "aka": [aka] if aka else [],
                 "year": int(yr_txt) if yr_txt.isdigit() else None,
                 "studio": studio,
                 "director": "",
@@ -111,7 +113,7 @@ def search_movies(query: str) -> list[dict[str, Any]]:
     return results
 
 
-def fetch_movie(url: str) -> dict[str, Any] | None:
+def fetch_movie(url: str, skip_performers: tuple[str, ...] = ()) -> dict[str, Any] | None:
     url = _abs_url(url)
     tree = lxml_html.fromstring(_get(url))
     h1_list = tree.xpath("//h1")
@@ -198,7 +200,7 @@ def fetch_movie(url: str) -> dict[str, Any] | None:
     # Enrich each cast member with birthday, country, height, gender, aliases, and headshot from their IAFD page
     def _enrich(p: dict[str, Any]) -> dict[str, Any]:
         purl = p.get("scraper_id") or ""
-        if not purl.startswith("http"):
+        if not purl.startswith("http") or purl in skip_performers:
             return p
         try:
             detail = fetch_performer(purl, timeout=8)
@@ -303,7 +305,7 @@ def main() -> None:
         out: Any = search_movies(query)
     elif mode in ("movie", "movie_by_url"):
         if query.startswith("http"):
-            m = fetch_movie(query)
+            m = fetch_movie(query, tuple(payload.get("skip_performers") or ()))
             out = [m] if m else []
         else:
             hits = search_movies(query)

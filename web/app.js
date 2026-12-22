@@ -6,6 +6,15 @@ const state = {
   format: "ALL",
   ext: "ALL",
   organized: "ALL",
+  missing: "",
+  studioFilter: "",
+  summary: { formats: [], extensions: [], running: [] },
+  review: [],
+  series: [],
+  studios: [],
+  collection: "series",
+  settings: null,
+  backups: [],
   sort: "title",
   page: 1,
   perPage: 40,
@@ -18,7 +27,6 @@ const state = {
   movies: [],
   performers: [],
   tags: [],
-  wishlist: [],
   folders: [],
   mediaDir: "/media",
   scrapers: [],
@@ -26,7 +34,7 @@ const state = {
   activeRepoId: null,
   scrapersDir: "/config/scrapers",
   scraperTestResult: null,
-  scraperTestQuery: "Heat",
+  scraperTestQuery: "",
   logs: [],
   tasks: [],
   logLevel: "ALL",
@@ -51,7 +59,8 @@ const esc = (s) =>
 
 const sanitizeQuery = (s) =>
   String(s || "")
-    .replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ")
+    .replace(/[\u2018\u2019`]/g, "'")
+    .replace(/[#:!?"()\[\]{}*^~|\\/]+/g, " ")
     .replace(/\s{2,}/g, " ")
     .trim();
 
@@ -66,6 +75,12 @@ function priorityClass(p) {
   if (p === "High") return "badge badge-high";
   if (p === "Medium") return "badge badge-mp4";
   return "badge";
+}
+
+function formatBadge(m) {
+  const owned = m.status.best_format ? `<span class="${badgeClass(m.status.best_format)}">${m.status.best_format}</span>` : "";
+  const wanted = m.wanted ? `<span class="badge badge-dark" title="In your Wishlist">Wanted${m.wanted === "Any DVD" ? "" : ": " + esc(m.wanted)}</span>` : "";
+  return owned + (owned && wanted ? " " : "") + wanted;
 }
 
 let toastTimer = null;
@@ -117,7 +132,7 @@ function portraitHtml(perf, cls = "portrait-box") {
 // ---------- Data Loading ----------
 async function loadCurrentTab() {
   try {
-    if (state.tab === "movies") {
+    if (state.tab === "movies" || state.tab === "wishlist") {
       const qs = new URLSearchParams({
         search: state.search,
         format: state.format,
@@ -126,14 +141,21 @@ async function loadCurrentTab() {
         sort: state.sort,
         tag: state.tagFilter,
         performer: state.performerFilter,
+        studio: state.studioFilter,
+        missing: state.missing,
+        wishlist: state.tab === "wishlist" ? "1" : "",
       });
       const data = await api(`/api/movies?${qs}`);
       state.movies = data.items || [];
       const maxPage = Math.max(1, Math.ceil(state.movies.length / state.perPage));
       if (state.page > maxPage) state.page = maxPage;
-    } else if (state.tab === "wishlist") {
-      const data = await api(`/api/wishlist?search=${encodeURIComponent(state.search)}`);
-      state.wishlist = data.items || [];
+    } else if (state.tab === "review") {
+      const q = state.search.trim().toLowerCase();
+      state.review = ((await api("/api/review")).items || []).filter((m) => !q || m.title.toLowerCase().includes(q));
+    } else if (state.tab === "collections") {
+      const q = state.search.trim().toLowerCase();
+      const data = await api(`/api/${state.collection}`);
+      state[state.collection] = (data.items || []).filter((x) => !q || `${x.name} ${x.studio || ""}`.toLowerCase().includes(q));
     } else if (state.tab === "performers") {
       const data = await api(`/api/performers?search=${encodeURIComponent(state.search)}`);
       state.performers = data.items || [];
@@ -148,7 +170,11 @@ async function loadCurrentTab() {
       state.tasks = t.items || [];
       state.logs = l.items || [];
     } else if (state.tab === "settings") {
-      const [f, s, r] = await Promise.all([api("/api/folders"), api("/api/scrapers"), api("/api/scraper-repos")]);
+      const [f, s, r, settings, backups] = await Promise.all([
+        api("/api/folders"), api("/api/scrapers"), api("/api/scraper-repos"), api("/api/settings"), api("/api/backups"),
+      ]);
+      state.settings = settings;
+      state.backups = backups.items || [];
       state.folders = f.items || [];
       state.mediaDir = f.media_dir || "/media";
       state.scrapers = s.items || [];
@@ -163,18 +189,20 @@ async function loadCurrentTab() {
 
 // ---------- Views ----------
 function renderMoviesView() {
-  const pills = [
+  const wishlist = state.tab === "wishlist";
+  const pills = wishlist ? [["ALL", "All Wanted"], ["DVD9", "DVD9"], ["DVD5", "DVD5"], ["ANY DVD", "Any DVD"]] : [
     ["ALL", "All Formats"],
     ["DVD9", "DVD9"],
     ["DVD5", "DVD5"],
     ["MP4_ONLY", "MP4 Only"],
     ["BOTH", "DVD + MP4"],
-  ];
-  const exts = ["ALL", "ISO", "IMG", "BIN", "MP4"];
+  ].filter(([k]) => wishlist || state.format === k || !["MP4_ONLY", "BOTH"].includes(k) || state.summary.formats.includes("MP4"));
+  const exts = ["ALL", ...new Set([...state.summary.extensions, ...(state.ext === "ALL" ? [] : [state.ext])])];
 
   const chips = [];
   if (state.tagFilter) chips.push({ k: "tag", label: `Tag: ${state.tagFilter}` });
   if (state.performerFilter) chips.push({ k: "performer", label: `Performer: ${state.performerFilter}` });
+  if (state.studioFilter) chips.push({ k: "studio", label: `Studio: ${state.studioFilter}` });
 
   const total = state.movies.length;
   const perPage = state.perPage;
@@ -191,19 +219,23 @@ function renderMoviesView() {
           ${pills.map(([k, lbl]) => `<button data-fmt="${k}" class="btn-pill ${state.format === k ? "active" : ""}">${lbl}</button>`).join("")}
         </div>
         <div class="row wrap gap-sm">
-          <select id="orgSelect" class="select">
+          <select id="missingSelect" class="select" aria-label="Missing data">
+            ${[["", "Complete & incomplete"], ["COVER", "No cover", "no_cover"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "Needs review", "review_owned"]].map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
+          </select>
+          ${wishlist ? "" : `<select id="orgSelect" class="select">
             <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Organized: All</option>
             <option value="YES" ${state.organized === "YES" ? "selected" : ""}>Organized: Yes</option>
             <option value="NO" ${state.organized === "NO" ? "selected" : ""}>Organized: No</option>
           </select>
           <select id="extSelect" class="select">
             ${exts.map((e) => `<option value="${e}" ${state.ext === e ? "selected" : ""}>${e === "ALL" ? "All Extensions" : "." + e}</option>`).join("")}
-          </select>
+          </select>`}
           <select id="sortSelect" class="select">
             <option value="title" ${state.sort === "title" ? "selected" : ""}>Sort: Title A–Z</option>
             <option value="year" ${state.sort === "year" ? "selected" : ""}>Sort: Release Year</option>
+            ${wishlist ? `<option value="priority" ${state.sort === "priority" ? "selected" : ""}>Sort: Priority</option>` : `
             <option value="size" ${state.sort === "size" ? "selected" : ""}>Sort: File Size</option>
-            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>
+            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>`}
           </select>
           <button id="toggleSelectModeBtn" class="btn-pill ${state.selectMode ? "active" : ""}">${state.selectMode ? "Cancel Select" : "Select"}</button>
           <div class="row gap-xs">
@@ -222,8 +254,8 @@ function renderMoviesView() {
           </div>
           <div class="row wrap gap-sm">
             <button id="bulkIdentifyBtn" class="btn btn-primary" ${selCount ? "" : "disabled"}>Identify Selected</button>
-            <button id="bulkOrgYesBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Organized</button>
-            <button id="bulkOrgNoBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Unorganized</button>
+            ${wishlist ? "" : `<button id="bulkOrgYesBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Organized</button>
+            <button id="bulkOrgNoBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Unorganized</button>`}
           </div>
         </div>` : ""}
 
@@ -245,11 +277,14 @@ function renderMoviesView() {
         </div>` : ""}
   `;
 
+  if (!total && wishlist && !state.summary.wishlist) {
+    return `<div class="empty"><h3>Wishlist is empty</h3><p>Click <strong>+ Add Wishlist</strong>, search a movie and pick it. Cast, details and cover are added like for the movies you own.</p></div>`;
+  }
   if (!total) {
     html += `
       <div class="empty">
-        <h3>No movies in library yet</h3>
-        <p>Add your subfolders under <span class="mono">/media</span> in <strong>Scraper &amp; Scan</strong>, then click <strong>Scan</strong>.</p>
+        <h3>${state.summary.movies ? "No movies match these filters" : "No movies in library yet"}</h3>
+        <p class="${state.summary.movies ? "hidden" : ""}">Add your subfolders under <span class="mono">/media</span> in <strong>Scraper &amp; Scan</strong>, then click <strong>Scan</strong>.</p>
       </div></div>`;
     return html;
   }
@@ -266,18 +301,18 @@ function renderMoviesView() {
               ${posterHtml(m)}
               <div class="badges-tl">
                 ${state.selectMode ? `<span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span>` : ""}
-                <span class="${badgeClass(st.best_format)}">${st.best_format}</span>
+                ${formatBadge(m)}
                 ${st.dvd_count > 1 ? `<span class="badge badge-dark">${st.dvd_count} Discs</span>` : ""}
                 ${st.has_both ? `<span class="badge badge-dark">+MP4</span>` : ""}
                 ${m.organized ? `<span class="badge badge-dvd9" title="Organized">✓</span>` : ""}
               </div>
-              <span class="badge badge-dark badge-tr mono">${esc(primary.ext)}</span>
+              ${primary.ext ? `<span class="badge badge-dark badge-tr mono">${esc(primary.ext)}</span>` : ""}
             </div>
             <div class="card-body">
               <div class="card-title">${esc(m.title)}</div>
               <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
               <div class="card-foot">
-                <span class="mono">${st.total_size_gb.toFixed(2)} GB</span>
+                ${wishlist ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
                 <span>${esc(m.scraper_source || "Unscraped")}</span>
               </div>
             </div>
@@ -286,7 +321,7 @@ function renderMoviesView() {
     </div>`;
   } else {
     html += `<div class="table-wrap"><table>
-      <thead><tr>${state.selectMode ? "<th></th>" : ""}<th>Title</th><th>Year</th><th>Studio</th><th>Format</th><th>Organized</th><th class="right">Size</th><th class="right">Scraper</th></tr></thead>
+      <thead><tr>${state.selectMode ? "<th></th>" : ""}<th>Title</th><th>Year</th><th>Studio</th><th>Format</th>${wishlist ? `<th>Priority</th><th>Notes</th>` : `<th>Organized</th><th class="right">Size</th>`}<th class="right">Scraper</th></tr></thead>
       <tbody>
         ${pageMovies.map((m) => {
           const isSel = state.selectedIds.has(m.id);
@@ -296,9 +331,10 @@ function renderMoviesView() {
             <td><strong>${esc(m.title)}</strong></td>
             <td class="muted">${m.year || "—"}</td>
             <td class="muted">${esc(m.studio || "—")}</td>
-            <td><span class="${badgeClass(m.status.best_format)}">${m.status.best_format}</span>${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
+            <td>${formatBadge(m)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
+            ${wishlist ? `<td><span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span></td><td class="muted small">${esc(m.wanted_notes || "—")}</td>` : `
             <td>${m.organized ? `<span class="badge badge-dvd9">✓ Yes</span>` : `<span class="muted small">No</span>`}</td>
-            <td class="right mono small">${m.status.total_size_gb.toFixed(2)} GB</td>
+            <td class="right mono small">${m.status.total_size_gb.toFixed(2)} GB</td>`}
             <td class="right muted small">${esc(m.scraper_source || "—")}</td>
           </tr>`;
         }).join("")}
@@ -352,18 +388,20 @@ function renderMovieDetailView() {
             <div class="row wrap gap-xs">
               <h1 style="margin:0;font-size:20px">${esc(m.title)}</h1>
               <span class="muted">(${m.year || "—"})</span>
-              <span class="${badgeClass(st.best_format)}">${st.best_format}</span>
+              ${formatBadge(m)}
               ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
+              ${m.match_status === "review" ? `<button id="openReviewBtn" class="badge badge-mp4" style="cursor:pointer">Needs review</button>` : ""}
             </div>
             <div class="muted small">${esc(m.studio || "Unknown Studio")} ${m.director ? "· Directed by " + esc(m.director) : ""} ${m.runtime ? "· " + m.runtime + " min" : ""}</div>
           </div>
         </div>
         <div class="row wrap gap-sm">
-          <button id="toggleOrganizedBtn" class="btn ${m.organized ? "btn-secondary" : "btn-secondary"}" style="${m.organized ? "border-color:var(--dvd9-bd);color:var(--dvd9-fg)" : ""}">
+          ${!m.files.length ? "" : `<button id="toggleOrganizedBtn" class="btn ${m.organized ? "btn-secondary" : "btn-secondary"}" style="${m.organized ? "border-color:var(--dvd9-bd);color:var(--dvd9-fg)" : ""}">
             ${m.organized ? "✓ Organized" : "Mark Organized"}
-          </button>
+          </button>`}
           <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
-          ${!st.has_dvd9 ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
+          ${m.wanted ? `<button id="removeWishBtn" class="btn btn-secondary">Remove from Wishlist</button>` : ""}
+          ${!st.has_dvd9 && !m.wanted ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
         </div>
       </div>
 
@@ -387,7 +425,7 @@ function renderMovieDetailView() {
           <div class="panel" style="padding:0;overflow:hidden">
             <div class="subtabs">
               <button data-detail-tab="details" class="tab-btn ${state.detailTab === "details" ? "active" : ""}">Details</button>
-              <button data-detail-tab="files" class="tab-btn ${state.detailTab === "files" ? "active" : ""}">File Info (${m.files.length})</button>
+              ${m.files.length ? `<button data-detail-tab="files" class="tab-btn ${state.detailTab === "files" ? "active" : ""}">File Info (${m.files.length})</button>` : ""}
               <button data-detail-tab="edit" class="tab-btn ${state.detailTab === "edit" ? "active" : ""}">Edit &amp; Scrape</button>
             </div>
             <div class="subtab-panel">
@@ -480,10 +518,23 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Rating</span><strong>${m.rating ? "★ " + Number(m.rating).toFixed(1) : "—"}</strong></div>
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
-              <div class="kv"><span class="kv-label">Studio</span><span>${esc(m.studio || "—")}</span></div>
+              <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button class="chip" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
+              ${m.files.length ? `
               <div class="kv"><span class="kv-label">Best Format</span><span class="${badgeClass(st.best_format)}">${st.best_format}</span></div>
-              <div class="kv"><span class="kv-label">Total Size</span><span class="mono">${st.total_size_gb.toFixed(2)} GB</span></div>
+              <div class="kv"><span class="kv-label">Total Size</span><span class="mono">${st.total_size_gb.toFixed(2)} GB</span></div>` : ""}
+              ${m.wanted ? `
+              <form id="wishForm" class="stack gap-xs divider-top pt-md">
+                <span class="kv-label small">Wishlist</span>
+                <div class="row gap-xs">
+                  <select name="target_format" class="select flex-1" aria-label="Wanted format">${["DVD9", "DVD5", "Any DVD"].map((x) => `<option ${m.wanted === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+                  <select name="priority" class="select flex-1" aria-label="Priority">${["High", "Medium", "Low"].map((x) => `<option ${m.wanted_priority === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+                </div>
+                <div class="row gap-xs">
+                  <input name="notes" class="input flex-1" placeholder="Notes" value="${esc(m.wanted_notes)}" />
+                  <button type="submit" class="btn btn-secondary">Save</button>
+                </div>
+              </form>` : ""}
               <div class="kv divider-top pt-md" style="align-items:flex-start">
                 <span class="kv-label">Sources</span>
                 <div class="row wrap gap-xs" style="justify-content:flex-end">
@@ -511,7 +562,13 @@ function renderPerformersView() {
   if (!state.performers.length) {
     return `<div class="empty"><h3>No performers yet</h3><p>Scrape a movie to automatically import its cast and portraits.</p></div>`;
   }
+  const unused = state.summary.unused_performers || 0;
   return `
+    ${unused ? `
+      <div class="toolbar" style="margin-bottom:14px">
+        <span class="small muted">${unused} performer(s) are not in any movie.</span>
+        <button id="delUnusedPerfBtn" class="btn btn-secondary">Remove them</button>
+      </div>` : ""}
     <div class="poster-grid">
       ${state.performers.map((p) => `
         <button class="movie-card" data-open-performer="${p.id}">
@@ -585,7 +642,7 @@ function renderPerformerDetailView() {
                 <button class="movie-card" data-open-movie="${m.id}">
                   <div style="position:relative">
                     ${posterHtml(m)}
-                    <div class="badges-tl"><span class="${badgeClass(m.status.best_format)}">${m.status.best_format}</span></div>
+                    <div class="badges-tl">${formatBadge(m)}</div>
                   </div>
                   <div class="card-body">
                     <div class="card-title">${esc(m.title)}</div>
@@ -616,26 +673,81 @@ function renderPerformerDetailView() {
     </div>`;
 }
 
-function renderWishlistView() {
-  if (!state.wishlist.length) {
-    return `<div class="empty"><h3>Wishlist is empty</h3><p>Click <strong>+ Add Wishlist</strong> to search movies via your scrapers.</p></div>`;
+function renderReviewView() {
+  if (!state.review.length) {
+    return `<div class="empty"><h3>Nothing to review</h3><p>Movies appear here when automatic scraping finds several or uncertain matches.</p></div>`;
   }
+  const shown = state.review.slice(0, 50);
   return `
-    <div class="table-wrap"><table>
-      <thead><tr><th>Title</th><th>Year</th><th>Studio</th><th>Target</th><th>Priority</th><th>Notes</th><th class="right">Action</th></tr></thead>
-      <tbody>
-        ${state.wishlist.map((w) => `
-          <tr>
-            <td><strong>${esc(w.title)}</strong></td>
-            <td class="muted">${w.year || "—"}</td>
-            <td class="muted">${esc(w.studio || "—")}</td>
-            <td><span class="${badgeClass(w.target_format === "DVD9" ? "DVD9" : "DVD5")}">${esc(w.target_format)}</span></td>
-            <td><span class="${priorityClass(w.priority)}">${esc(w.priority)}</span></td>
-            <td class="muted small">${esc(w.notes || "—")}</td>
-            <td class="right"><button class="btn btn-secondary" data-del-wl="${w.id}">Remove</button></td>
-          </tr>`).join("")}
-      </tbody>
-    </table></div>`;
+    <div class="stack gap-md">
+      <div class="muted small">${state.review.length} movie(s) need a choice${state.review.length > shown.length ? `, showing the first ${shown.length}` : ""}. Your titles and years are kept.</div>
+      ${shown.map((m) => `
+        <div class="panel stack gap-sm" data-review-row="${m.id}">
+          <div class="row wrap justify-between gap-sm">
+            <div style="min-width:0">
+              <button class="chip" data-open-movie="${m.id}"><strong>${esc(m.title)}</strong> ${m.year || ""}</button>
+              <div class="mono muted small" style="margin-top:6px;word-break:break-all">${esc((m.files[0]?.path || "").split("/").pop())}</div>
+            </div>
+            <div class="row gap-xs">
+              <button class="btn btn-secondary" data-review-manual="${m.id}">Search manually</button>
+              <button class="btn btn-secondary" data-review="${m.id}" data-action="dismiss">None of these</button>
+            </div>
+          </div>
+          ${m.candidates.length ? `
+            <div class="stack gap-xs">
+              <strong class="small">Which movie is it?</strong>
+              ${m.candidates.map((c, i) => `
+                <div class="list-item">
+                  <div style="min-width:0">
+                    <strong>${esc(c.title)}</strong> <span class="${c.year === m.year ? "" : "muted"}">${c.year || "no year"}</span>
+                    <div class="muted small">${esc([c.studio, c.scraper_source].filter(Boolean).join(" · "))}
+                      ${/^https?:/.test(c.scraper_id) ? ` · <a href="${esc(c.scraper_id)}" target="_blank" rel="noopener noreferrer">Open page ↗</a>` : ""}</div>
+                  </div>
+                  <button class="btn btn-primary" data-review="${m.id}" data-action="match" data-index="${i}">Use this</button>
+                </div>`).join("")}
+            </div>` : ""}
+          ${m.cover_candidates.length ? `
+            <div class="stack gap-xs">
+              <strong class="small">Which cover is it?</strong>
+              <div class="cover-row">
+                ${m.cover_candidates.map((c, i) => `
+                  <button class="cover-option" data-review="${m.id}" data-action="cover" data-index="${i}" title="${esc(c.title)}">
+                    <img src="${esc(c.thumbnail_url)}" alt="" loading="lazy" />
+                    <span>${esc(c.title)}</span><span class="muted">${esc(c.source)}</span>
+                  </button>`).join("")}
+              </div>
+            </div>` : ""}
+        </div>`).join("")}
+    </div>`;
+}
+
+function renderCollectionsView() {
+  const isSeries = state.collection === "series";
+  const items = state[state.collection];
+  return `
+    <div class="stack gap-md">
+      <div class="toolbar">
+        <div class="row gap-xs">
+          <button data-collection="series" class="btn-pill ${isSeries ? "active" : ""}">Series</button>
+          <button data-collection="studios" class="btn-pill ${isSeries ? "" : "active"}">Studios</button>
+        </div>
+        <span class="muted small">${items.length} ${isSeries ? "series with at least two volumes" : "studios"}</span>
+      </div>
+      ${!items.length ? `<div class="empty"><h3>Nothing here yet</h3><p>${isSeries ? "Numbered titles are grouped here." : "Studios appear once movies have metadata."}</p></div>`
+      : isSeries ? items.map((s, i) => `
+        <div class="panel stack gap-sm">
+          <div class="row wrap justify-between gap-sm">
+            <div><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.studio)}</span>
+              <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to #${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
+            ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${i}">Add missing to Wishlist</button>` : ""}
+          </div>
+          <div class="row wrap gap-xs">
+            ${s.owned.map((o) => `<button class="badge badge-dvd9" style="cursor:pointer" data-open-movie="${o.id}" title="${esc(o.title)}">${o.number}</button>`).join("")}
+          </div>
+          ${s.missing.length ? `<div class="muted small">Missing: ${s.missing.slice(0, 60).map((n) => (s.wanted.includes(n) ? `<strong title="In your Wishlist">${n}</strong>` : n)).join(", ")}${s.missing.length > 60 ? "…" : ""}</div>` : ""}
+        </div>`).join("")
+      : `<div class="panel row wrap gap-sm">${items.map((s) => `<button class="chip" data-studio="${esc(s.name)}">${esc(s.name)} <span class="badge">${s.count}</span></button>`).join("")}</div>`}
+    </div>`;
 }
 
 function renderTagsView() {
@@ -678,7 +790,8 @@ function renderTasksView() {
           <h2 style="margin:0;font-size:16px">Tasks</h2>
           <div class="row gap-sm">
             <button id="tasksRefreshBtn" class="btn btn-secondary">Refresh</button>
-            <button id="tasksScanBtn" class="btn btn-primary">Scan Library</button>
+            <button id="autoScrapeBtn" class="btn btn-primary">Auto-Scrape Now</button>
+            <button id="tasksScanBtn" class="btn btn-secondary">Scan Library</button>
           </div>
         </div>
         ${state.tasks.length ? `
@@ -688,10 +801,11 @@ function renderTasksView() {
                 <div class="stack gap-xs">
                   <div class="row gap-xs">
                     <strong>#${t.id} ${esc(t.name)}</strong>
-                    <span class="${t.status === "error" ? "badge badge-high" : (t.status === "running" ? "badge badge-mp4" : "badge badge-dvd9")}">${esc(t.status)}</span>
+                    <span class="${["error", "interrupted", "cancelled"].includes(t.status) ? "badge badge-high" : (t.status === "running" ? "badge badge-mp4" : "badge badge-dvd9")}">${esc(t.status)}</span>
                   </div>
-                  <div class="muted small">${esc(t.detail || "")}</div>
+                  <div class="muted small">${t.total && t.status === "running" ? `${t.done} / ${t.total} · ` : ""}${esc(t.detail || "")}</div>
                 </div>
+                ${t.status === "running" && t.cancellable ? `<button class="btn btn-secondary" data-cancel-task="${t.id}">Stop</button>` : ""}
                 <span class="mono muted small">${esc(t.started_at)}</span>
               </div>`).join("")}
           </div>
@@ -727,9 +841,76 @@ function renderTasksView() {
 }
 
 function renderSettingsView() {
+  const auto = state.settings || { cover_sources: [] };
+  const isMainstream = (s) => s.type === "Built-in";
+  const scraperRow = (s) => `
+            <div class="list-item">
+              <div class="stack gap-xs" style="min-width:0;flex:1">
+                <div class="row wrap gap-xs">
+                  <input type="checkbox" data-toggle-scraper="${s.id}" ${s.enabled ? "checked" : ""} />
+                  <strong>${esc(s.name)}</strong>
+                  <span class="badge">${esc(s.type)}</span>
+                  <select class="select" data-scraper-scope="${s.id}" style="min-width:110px;padding:3px 6px;font-size:11.5px" title="Scraper scope">
+                    <option value="both" ${(s.scope || "both") === "both" ? "selected" : ""}>Movies + Performers</option>
+                    <option value="movies" ${s.scope === "movies" ? "selected" : ""}>Movies only</option>
+                    <option value="performers" ${s.scope === "performers" ? "selected" : ""}>Performers only</option>
+                  </select>
+                </div>
+                <div class="mono muted small" style="word-break:break-all">${esc(s.source)}</div>
+                ${s.builtin ? `
+                  <div class="row gap-xs" style="margin-top:4px">
+                    <input type="password" class="input" data-scraper-key="${s.id}" placeholder="${s.has_api_key ? "API key saved (paste to replace)" : "Paste API key..."}" />
+                    <button type="button" class="btn btn-secondary" data-save-key="${s.id}">Save Key</button>
+                  </div>
+                ` : ""}
+              </div>
+              <div class="row gap-xs">
+                <button type="button" class="btn btn-secondary" data-test-scraper="${s.id}">Test</button>
+                ${!s.builtin ? `<button type="button" class="icon-btn" data-del-scraper="${s.id}" title="Remove">×</button>` : ""}
+              </div>
+            </div>`;
   const activeFolders = state.folders.filter((f) => f.enabled).length;
   return `
     <div class="grid-2">
+      <!-- Automation -->
+      <div class="panel stack gap-md">
+        <div>
+          <h2 style="margin:0;font-size:16px">Automation</h2>
+          <p class="muted small" style="margin:2px 0 0">Finds metadata, covers and performer details on its own. Only empty fields are filled in, and movies marked Organized are skipped. Uncertain matches go to Review.</p>
+        </div>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="autoScrapeChk" ${auto.auto_scrape ? "checked" : ""} /> Scrape automatically after each scan and at startup</label>
+        <label class="row gap-sm small">Scan the library
+          <select id="scanIntervalSelect" class="select">
+            ${[[0, "only when I click Scan"], [6, "every 6 hours"], [12, "every 12 hours"], [24, "every day"], [168, "every week"]].map(([h, lbl]) => `<option value="${h}" ${Number(auto.scan_interval_hours) === h ? "selected" : ""}>${lbl}</option>`).join("")}
+          </select>
+        </label>
+        <div class="stack gap-xs small">
+          <span class="muted">Automatic covers from</span>
+          <div class="row wrap gap-md">
+            ${["TPDB", "jeedoo.com", "AdultDVDMarketplace"].map((c) => `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>`).join("")}
+          </div>
+          <span class="muted">AdultDVDMarketplace is used last, with 10 seconds between searches.</span>
+        </div>
+      </div>
+
+      <!-- Backups -->
+      <div class="panel stack gap-md">
+        <div class="row justify-between wrap gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px">Backups</h2>
+            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept.</p>
+          </div>
+          <button type="button" id="backupBtn" class="btn btn-secondary">Back Up Now</button>
+        </div>
+        <div class="stack gap-xs" style="max-height:190px;overflow-y:auto">
+          ${state.backups.length ? state.backups.map((b) => `
+            <div class="list-item">
+              <span class="small">${esc(new Date(b.created_at * 1000).toLocaleString("en-GB"))} <span class="muted">· ${(b.size_bytes / 1048576).toFixed(1)} MB</span></span>
+              <button type="button" class="btn btn-secondary" data-restore="${esc(b.name)}">Restore</button>
+            </div>`).join("") : `<div class="muted small">No backups yet.</div>`}
+        </div>
+      </div>
+
       <!-- /media Subfolders -->
       <div class="panel stack gap-md">
         <div class="row justify-between wrap gap-sm">
@@ -777,36 +958,16 @@ function renderSettingsView() {
         </div>
 
         <div class="row gap-sm">
-          <input id="scraperTestQueryInput" class="input flex-1" type="text" value="${esc(state.scraperTestQuery)}" placeholder="Test query (e.g. 5 guy cream pie 10)" />
+          <input id="scraperTestQueryInput" class="input flex-1" type="text" value="${esc(state.scraperTestQuery || sanitizeQuery(state.summary.sample_title))}" placeholder="Title to test the scrapers with" />
         </div>
 
         <div class="stack gap-xs">
-          ${state.scrapers.map((s) => `
-            <div class="list-item">
-              <div class="stack gap-xs" style="min-width:0;flex:1">
-                <div class="row wrap gap-xs">
-                  <input type="checkbox" data-toggle-scraper="${s.id}" ${s.enabled ? "checked" : ""} />
-                  <strong>${esc(s.name)}</strong>
-                  <span class="badge">${esc(s.type)}</span>
-                  <select class="select" data-scraper-scope="${s.id}" style="min-width:110px;padding:3px 6px;font-size:11.5px" title="Scraper scope">
-                    <option value="both" ${(s.scope || "both") === "both" ? "selected" : ""}>Movies + Performers</option>
-                    <option value="movies" ${s.scope === "movies" ? "selected" : ""}>Movies only</option>
-                    <option value="performers" ${s.scope === "performers" ? "selected" : ""}>Performers only</option>
-                  </select>
-                </div>
-                <div class="mono muted small" style="word-break:break-all">${esc(s.source)}</div>
-                ${s.builtin ? `
-                  <div class="row gap-xs" style="margin-top:4px">
-                    <input type="password" class="input" data-scraper-key="${s.id}" placeholder="${s.has_api_key ? "API key saved (paste to replace)" : "Paste API key..."}" />
-                    <button type="button" class="btn btn-secondary" data-save-key="${s.id}">Save Key</button>
-                  </div>
-                ` : ""}
-              </div>
-              <div class="row gap-xs">
-                <button type="button" class="btn btn-secondary" data-test-scraper="${s.id}">Test</button>
-                ${!s.builtin ? `<button type="button" class="icon-btn" data-del-scraper="${s.id}" title="Remove">×</button>` : ""}
-              </div>
-            </div>`).join("")}
+          ${state.scrapers.filter((s) => !isMainstream(s)).map(scraperRow).join("")}
+          ${state.scrapers.some(isMainstream) ? `
+            <details class="advanced" ${state.scrapers.some((s) => isMainstream(s) && s.enabled) ? "open" : ""}>
+              <summary>Mainstream movie scrapers (TMDB, OMDb)</summary>
+              <div class="stack gap-xs">${state.scrapers.filter(isMainstream).map(scraperRow).join("")}</div>
+            </details>` : ""}
         </div>
 
         ${state.scraperTestResult ? `
@@ -898,7 +1059,9 @@ function render() {
   if (state.selectedMovie) out.innerHTML = renderMovieDetailView();
   else if (state.selectedPerformer) out.innerHTML = renderPerformerDetailView();
   else if (state.tab === "movies") out.innerHTML = renderMoviesView();
-  else if (state.tab === "wishlist") out.innerHTML = renderWishlistView();
+  else if (state.tab === "review") out.innerHTML = renderReviewView();
+  else if (state.tab === "collections") out.innerHTML = renderCollectionsView();
+  else if (state.tab === "wishlist") out.innerHTML = renderMoviesView();
   else if (state.tab === "performers") out.innerHTML = renderPerformersView();
   else if (state.tab === "tags") out.innerHTML = renderTagsView();
   else if (state.tab === "tasks") out.innerHTML = renderTasksView();
@@ -907,9 +1070,116 @@ function render() {
   bindEvents();
 }
 
+// ---------- Status Bar & Automation ----------
+let summaryTimer = null;
+async function refreshSummary() {
+  clearTimeout(summaryTimer);
+  const wasRunning = state.summary.running.length > 0;
+  try { state.summary = await api("/api/summary"); } catch (e) { /* the server may be restarting */ }
+  const { running, review } = state.summary;
+  const count = document.getElementById("reviewCount");
+  count.textContent = review;
+  count.classList.toggle("hidden", !review);
+  const bar = document.getElementById("taskBar");
+  const task = running.find((t) => t.total) || running[0];
+  bar.classList.toggle("hidden", !task);
+  if (task) {
+    bar.innerHTML = `
+      <div class="container">
+        <strong>${esc(task.name)}</strong>
+        ${task.total ? `<div class="progress"><div style="width:${Math.round((task.done / task.total) * 100)}%"></div></div><span class="mono">${task.done}/${task.total}</span>` : ""}
+        <span class="task-text muted">${esc(task.detail)}</span>
+        ${task.cancellable ? `<button class="btn btn-secondary" data-cancel-task="${task.id}">Stop</button>` : ""}
+      </div>`;
+    bindCancel(bar);
+  }
+  if (wasRunning && !running.length && !state.selectedMovie && !state.selectedPerformer && ["movies", "wishlist", "tasks"].includes(state.tab)) loadCurrentTab();
+  summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : 30000);
+}
+
+function bindCancel(root) {
+  root.querySelectorAll("[data-cancel-task]").forEach((b) => (b.onclick = async () => {
+    try { await api(`/api/tasks/${b.dataset.cancelTask}/cancel`, { method: "POST", body: "{}" }); toast("Stopping after the current movie"); } catch (e) { toast(e.message); }
+    refreshSummary();
+  }));
+}
+
+function showMoviesBy(filters) {
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null, tab: "movies", page: 1, tagFilter: "", performerFilter: "", studioFilter: "", ...filters });
+  loadCurrentTab();
+}
+
+function bindAutomation() {
+  bindCancel(document.getElementById("tabContent"));
+  const on = (id, fn) => { const el = document.getElementById(id); if (el) el[el.matches("select, input") ? "onchange" : "onclick"] = async () => { try { await fn(el); } catch (e) { toast(e.message); } }; };
+  const each = (sel, fn) => document.querySelectorAll(sel).forEach((el) => {
+    el[el.matches("input") ? "onchange" : "onclick"] = async () => { try { await fn(el); } catch (e) { toast(e.message); el.disabled = false; } };
+  });
+  const post = (url, body = {}) => api(url, { method: "POST", body: JSON.stringify(body) });
+  const save = async (body) => { state.settings = await api("/api/settings", { method: "PATCH", body: JSON.stringify(body) }); toast("Saved"); };
+
+  on("autoScrapeChk", (el) => save({ auto_scrape: el.checked }));
+  on("scanIntervalSelect", (el) => save({ scan_interval_hours: Number(el.value) }));
+  each("[data-cover-source]", () => save({ cover_sources: [...document.querySelectorAll("[data-cover-source]")].filter((c) => c.checked).map((c) => c.dataset.coverSource) }));
+  on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
+  each("[data-restore]", async (el) => {
+    if (!confirm("Replace the current library data with this backup? The current data is backed up first.")) return;
+    await post("/api/backups/restore", { name: el.dataset.restore });
+    toast("Backup restored");
+    refreshSummary();
+    loadCurrentTab();
+  });
+  on("autoScrapeBtn", async () => {
+    const res = await post("/api/auto-scrape");
+    toast(res.task_id ? "Auto-scrape started" : "Auto-scrape is already waiting to start");
+    await refreshSummary();
+    loadCurrentTab();
+  });
+  on("delUnusedPerfBtn", async () => {
+    if (!confirm(`Remove ${state.summary.unused_performers} performer(s) that are not in any movie?`)) return;
+    const res = await post("/api/performers/delete-unused");
+    toast(`Removed ${res.deleted} performer(s)`);
+    await refreshSummary();
+    loadCurrentTab();
+  });
+  on("openReviewBtn", () => { state.search = state.selectedMovie.title; document.getElementById("searchInput").value = state.search; state.selectedMovie = null; state.tab = "review"; return loadCurrentTab(); });
+
+  each("[data-review]", async (el) => {
+    const { review, action, index } = el.dataset;
+    el.disabled = true;
+    if (action !== "dismiss") toast("Saving…");
+    const movie = await post(`/api/movies/${review}/review`, { action, index: index === undefined ? undefined : Number(index) });
+    toast(action === "dismiss" ? "Dismissed" : `Updated "${movie.title}"`);
+    await loadCurrentTab();
+    refreshSummary();
+  });
+  each("[data-review-manual]", async (el) => {
+    state.navHistory.push({ view: "tab", tab: "review" });
+    state.selectedMovie = await api(`/api/movies/${el.dataset.reviewManual}`);
+    state.selectedFileIdx = 0;
+    render();
+    openScrapeModal("movie", state.selectedMovie);
+  });
+  each("[data-collection]", (el) => { state.collection = el.dataset.collection; return loadCurrentTab(); });
+  each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio, search: "", missing: "" }));
+  each("[data-wish-series]", async (el) => {
+    const s = state.series[Number(el.dataset.wishSeries)];
+    if (s.missing.length - s.wanted.length > 20 && !confirm(`Add ${s.missing.length - s.wanted.length} titles to the Wishlist?`)) return;
+    el.disabled = true;
+    const titles = s.missing.filter((n) => !s.wanted.includes(n)).map((n) => `${s.name} #${n}`);
+    const res = await post("/api/wishlist/bulk", { titles, studio: s.studio });
+    toast(`Added ${res.added} title(s) to the Wishlist`);
+    refreshSummary();
+    loadCurrentTab();
+  });
+}
+
 function bindEvents() {
+  bindAutomation();
   // Movies filters, pagination & multi-select
   document.querySelectorAll("[data-fmt]").forEach((b) => (b.onclick = () => { state.format = b.dataset.fmt; state.page = 1; loadCurrentTab(); }));
+  const missSel = document.getElementById("missingSelect");
+  if (missSel) missSel.onchange = (e) => { state.missing = e.target.value; state.page = 1; loadCurrentTab(); };
   const orgSel = document.getElementById("orgSelect");
   if (orgSel) orgSel.onchange = (e) => { state.organized = e.target.value; state.page = 1; loadCurrentTab(); };
   const extSel = document.getElementById("extSelect");
@@ -959,7 +1229,8 @@ function bindEvents() {
     if (!ids.length) return;
     try {
       const res = await api("/api/movies/identify", { method: "POST", body: JSON.stringify({ ids }) });
-      toast(`Identify started for ${res.queued} movie(s) — check Tasks & Logs`);
+      toast(`Identify started for ${res.queued} movie(s)`);
+      refreshSummary();
       state.selectMode = false;
       state.selectedIds.clear();
       render();
@@ -973,6 +1244,7 @@ function bindEvents() {
   document.querySelectorAll("[data-clear]").forEach((b) => (b.onclick = () => {
     if (b.dataset.clear === "tag") state.tagFilter = "";
     if (b.dataset.clear === "performer") state.performerFilter = "";
+    if (b.dataset.clear === "studio") state.studioFilter = "";
     state.page = 1;
     loadCurrentTab();
   }));
@@ -1073,17 +1345,17 @@ function bindEvents() {
   if (movieToWl) movieToWl.onclick = async () => {
     const m = state.selectedMovie;
     try {
-      await api("/api/wishlist", {
+      state.selectedMovie = await api("/api/wishlist", {
         method: "POST",
         body: JSON.stringify({
-          title: m.title,
-          year: m.year,
-          studio: m.studio,
+          movie_id: m.id,
           target_format: m.status.has_dvd5 ? "DVD9" : "Any DVD",
           priority: m.status.has_dvd5 ? "Low" : "High",
           notes: m.status.has_dvd5 ? "Upgrade DVD5 to DVD9" : "Missing full DVD image",
         }),
       });
+      render();
+      refreshSummary();
       toast(`Added "${m.title}" to Wishlist`);
     } catch (e) { toast(e.message); }
   };
@@ -1242,12 +1514,29 @@ function bindEvents() {
     } catch (err) { toast(err.message); }
   };
 
-  // Wishlist delete
-  document.querySelectorAll("[data-del-wl]").forEach((b) => (b.onclick = async () => {
-    await api(`/api/wishlist/${b.dataset.delWl}`, { method: "DELETE" });
-    toast("Removed from Wishlist");
-    loadCurrentTab();
-  }));
+  const removeWishBtn = document.getElementById("removeWishBtn");
+  if (removeWishBtn) removeWishBtn.onclick = async () => {
+    const m = state.selectedMovie;
+    if (!m.files.length && !confirm(`Remove "${m.title}" from the Wishlist?`)) return;
+    try {
+      await api(`/api/wishlist/${m.id}`, { method: "DELETE" });
+      toast("Removed from Wishlist");
+      refreshSummary();
+      if (!m.files.length) return goBack();
+      state.selectedMovie = await api(`/api/movies/${m.id}`);
+      render();
+    } catch (e) { toast(e.message); }
+  };
+  const wishForm = document.getElementById("wishForm");
+  if (wishForm) wishForm.onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const values = Object.fromEntries(new FormData(wishForm));
+      state.selectedMovie = await api("/api/wishlist", { method: "POST", body: JSON.stringify({ movie_id: state.selectedMovie.id, ...values }) });
+      toast("Saved");
+      render();
+    } catch (err) { toast(err.message); }
+  };
 
   // Settings: folders
   document.querySelectorAll("[data-toggle-folder]").forEach((chk) => (chk.onchange = async () => {
@@ -1383,7 +1672,7 @@ async function runWishlistSearch() {
     box.querySelectorAll("[data-pick-wl]").forEach((b) => (b.onclick = () => {
       state.wlSelected = state.wlResults[Number(b.dataset.pickWl)];
       renderSelectedWl();
-      runWishlistSearch();
+      box.querySelectorAll("[data-pick-wl]").forEach((x) => x.classList.toggle("selected", x === b));
     }));
   } catch (e) {
     box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">${esc(e.message)}</div>`;
@@ -1426,6 +1715,8 @@ document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () =
   state.navHistory = [];
   state.selectedMovie = null;
   state.selectedPerformer = null;
+  if (state.tab !== b.dataset.tab) Object.assign(state, { format: "ALL", ext: "ALL", organized: "ALL", missing: "", sort: "title", page: 1, selectMode: false });
+  state.selectedIds.clear();
   state.tab = b.dataset.tab;
   loadCurrentTab();
 }));
@@ -1433,6 +1724,7 @@ document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () =
 let searchDebounce = null;
 function onSearch(val) {
   state.search = val;
+  state.page = 1;
   document.getElementById("searchInput").value = val;
   document.getElementById("searchInputMobile").value = val;
   if (state.selectedMovie || state.selectedPerformer) {
@@ -1450,16 +1742,19 @@ document.getElementById("scanBtn").onclick = async () => {
   toast("Scanning selected /media subfolders...");
   try {
     const res = await api("/api/scan", { method: "POST", body: "{}" });
+    refreshSummary();
     toast(`Scan done: ${res.folders_scanned} folder(s), +${res.files_added} added, ${res.files_updated} updated, ${res.files_removed} removed${res.errors.length ? `. ${res.errors.join(". ")}` : ""}`);
     loadCurrentTab();
   } catch (e) { toast(e.message); }
 };
 
-document.getElementById("addWishlistBtn").onclick = () => {
+document.getElementById("addWishlistBtn").onclick = async () => {
   state.wlSelected = null;
   renderSelectedWl();
   document.getElementById("wlSearchInput").value = "";
   document.getElementById("wishlistModal").classList.remove("hidden");
+  const scrapers = ((await api("/api/scrapers").catch(() => ({}))).items || []).filter((x) => x.enabled && x.scope !== "performers");
+  document.getElementById("wlScraperSelect").innerHTML = `<option value="ALL">All Scrapers</option>` + scrapers.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
   runWishlistSearch();
   setTimeout(() => document.getElementById("wlSearchInput").focus(), 40);
 };
@@ -1474,27 +1769,38 @@ document.getElementById("wishlistForm").onsubmit = async (e) => {
   const s = state.wlSelected;
   const title = s ? s.title : document.getElementById("wlTitle").value.trim();
   if (!title) { toast("Pick a scraper result or enter a title manually"); return; }
-  await api("/api/wishlist", {
-    method: "POST",
-    body: JSON.stringify({
-      title,
-      year: s ? s.year : (document.getElementById("wlYear").value ? Number(document.getElementById("wlYear").value) : null),
-      studio: s ? s.studio : document.getElementById("wlStudio").value.trim(),
-      director: s ? s.director : "",
-      poster_url: s ? s.poster_url : "",
-      scraper_source: s ? s.scraper_source : "",
-      scraper_id: s ? s.scraper_id : "",
-      target_format: document.getElementById("wlTarget").value,
-      priority: document.getElementById("wlPriority").value,
-      notes: document.getElementById("wlNotes").value.trim(),
-    }),
-  });
-  document.getElementById("wishlistModal").classList.add("hidden");
-  e.target.reset();
-  state.wlSelected = null;
-  state.tab = "wishlist";
-  toast(`Added "${title}" to Wishlist`);
-  loadCurrentTab();
+  const submit = e.target.querySelector("[type=submit]");
+  const label = submit.textContent;
+  submit.disabled = true;
+  submit.textContent = "Getting cast and cover…";
+  try {
+    const movie = await api("/api/wishlist", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        year: s ? s.year : Number(document.getElementById("wlYear").value) || null,
+        studio: s ? s.studio : document.getElementById("wlStudio").value.trim(),
+        scraper_db_id: s ? s.scraper_db_id : null,
+        scraper_id: s ? s.scraper_id : "",
+        target_format: document.getElementById("wlTarget").value,
+        priority: document.getElementById("wlPriority").value,
+        notes: document.getElementById("wlNotes").value.trim(),
+      }),
+    });
+    document.getElementById("wishlistModal").classList.add("hidden");
+    e.target.reset();
+    Object.assign(state, { wlSelected: null, tab: "wishlist", selectedMovie: movie, selectedPerformer: null, selectedFileIdx: 0, detailTab: "details" });
+    state.navHistory = [{ view: "tab", tab: "wishlist" }];
+    toast(`Added "${movie.title}" to Wishlist`);
+    refreshSummary();
+    render();
+    window.scrollTo({ top: 0 });
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    submit.disabled = false;
+    submit.textContent = label;
+  }
 };
 
 document.getElementById("closeFolderBrowser").onclick = () => document.getElementById("folderBrowserModal").classList.add("hidden");
@@ -1541,7 +1847,7 @@ async function openScrapeModal(kind, entity) {
   }
   state.scrapeCtx = { kind, id: entity.id, candidates: [], preview: null };
   document.getElementById("scrapeModalTitle").textContent = kind === "movie" ? `Scrape Movie: ${entity.title}` : `Scrape Performer: ${entity.name}`;
-  document.getElementById("smQueryInput").value = String(kind === "movie" ? entity.title : entity.name).replace(/[#:!?"'()\[\]{}*^~`|\\/]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  document.getElementById("smQueryInput").value = sanitizeQuery(kind === "movie" ? entity.title : entity.name);
   const sel = document.getElementById("smScraperSelect");
   const enabled = state.scrapers.filter((s) => {
     if (!s.enabled) return false;
@@ -1716,12 +2022,12 @@ async function previewScrapeCandidate(idx) {
             grid.innerHTML = `<div class="muted small" style="grid-column:1/-1">No covers found for "${esc(q)}".</div>`;
             return;
           }
-          grid.innerHTML = items.slice(0, 14).map((it, i) => `
+          grid.innerHTML = items.slice(0, 20).map((it, i) => `
             <button type="button" class="movie-card" data-sm-cover-pick="${i}" title="${esc(it.title)}" style="display:block;flex:0 0 180px;width:180px">
               <div style="width:180px;height:260px;background:#0a0e16;display:flex;align-items:center;justify-content:center;overflow:hidden">
                 <img src="${esc(it.thumbnail_url || it.image_url)}" alt="" loading="lazy" style="max-width:100%;max-height:100%;width:auto;height:auto;object-fit:contain;display:block" />
               </div>
-              <div style="padding:6px 8px;font-size:11.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}</div>
+              <div style="padding:6px 8px;font-size:11.5px;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(it.title || "")}<br /><span class="muted">${esc(it.source)} · ${it.width} × ${it.height}</span></div>
             </button>`).join("");
           grid.querySelectorAll("[data-sm-cover-pick]").forEach((btn) => (btn.onclick = () => {
             const picked = items[Number(btn.dataset.smCoverPick)];
@@ -1916,6 +2222,7 @@ async function runDdgSearch() {
   try {
     const data = await api(`/api/images/search?q=${encodeURIComponent(q)}`);
     const items = data.items || [];
+    if (data.errors?.length) toast(data.errors.join(". "));
     if (!items.length) {
       grid.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px">No images found for "${esc(q)}".</div>`;
       return;
@@ -1927,6 +2234,7 @@ async function runDdgSearch() {
         </div>
         <div class="card-body" style="min-height:48px">
           <div class="card-title" style="font-size:12.5px;white-space:normal;line-height:1.3">${esc(it.title || it.source || "Image")}</div>
+          <div class="muted small">${esc(it.source)} · ${it.width} × ${it.height}</div>
         </div>
       </button>`).join("");
     grid.querySelectorAll("[data-ddg-pick]").forEach((btn) => (btn.onclick = async () => {
@@ -2006,4 +2314,4 @@ document.getElementById("closeMergePerfModal").onclick = () => document.getEleme
 document.getElementById("mergePerfSearch").oninput = renderMergePerfList;
 
 // Initial load
-loadCurrentTab();
+refreshSummary().then(loadCurrentTab);

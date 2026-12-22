@@ -190,6 +190,18 @@ td.right, th.right { text-align: right; }
 .empty p { margin: 0; color: var(--muted); font-size: 13px; }
 .toast { position: fixed; bottom: 18px; right: 18px; z-index: 60; padding: 10px 15px; border-radius: 10px; background: var(--card); border: 1px solid var(--border); box-shadow: 0 12px 32px rgba(0,0,0,0.45); font-size: 13px; font-weight: 500; }
 
+.task-bar { border-top: 1px solid var(--border); background: var(--bg); font-size: 12px; }
+.task-bar .container { display: flex; align-items: center; gap: 12px; padding-top: 6px; padding-bottom: 6px; }
+.task-bar .task-text { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.progress { flex: 0 0 160px; height: 6px; border-radius: 999px; background: var(--secondary); overflow: hidden; }
+.progress > div { height: 100%; background: var(--primary); }
+.cover-row { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 6px; }
+.cover-option { flex: 0 0 120px; padding: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--bg); cursor: pointer; text-align: left; }
+.cover-option:hover { border-color: var(--primary); }
+.cover-option img { width: 100%; height: 168px; object-fit: contain; display: block; background: #0a0e16; }
+.cover-option span { display: block; padding: 4px 6px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.advanced summary { cursor: pointer; font-size: 12px; color: var(--muted); padding: 4px 0; }
+
 /* Responsive */
 @media (max-width: 1080px) {
   .poster-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -198,6 +210,7 @@ td.right, th.right { text-align: right; }
 @media (max-width: 780px) {
   .desktop-only { display: none; }
   .mobile-only { display: block; }
+  .header-actions .btn { padding-left: 9px; padding-right: 9px; }
   .grid-2, .grid-3, .wl-results { grid-template-columns: 1fr; }
   .poster-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cast-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }

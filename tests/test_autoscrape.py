@@ -1,0 +1,438 @@
+"""Automatic matching, covers, review and backups. Run: python -m unittest discover -s tests"""
+
+from __future__ import annotations
+
+import json
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from app import autoscrape, image_search, scrapers, server as server_mod  # noqa: E402
+from app.db import Database  # noqa: E402
+from app.logger import get_tasks  # noqa: E402
+from app.matching import ACCEPT_SCORE, confident, rank, score_title, search_queries  # noqa: E402
+
+
+def png(width: int, height: int) -> bytes:
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", width, height) + b"\0" * 9
+
+
+class MatchingTests(unittest.TestCase):
+    def test_same_movie_is_accepted(self) -> None:
+        for title, year, other, other_year in [
+            ("Jack's Trip #13", 2009, "Jack\u2019s Trip 13", 2009),
+            ("Mr Smith Returns #7", 2005, "Mr. Smith Returns Vol. 7", 2005),
+            ("The Road Girl #29", 2001, "Road Girl 29, The", None),
+            ("A Good Source #3", 2004, "Good Source #3, a", 2004),
+            ("Night Shift #1", 2003, "Night Shift 1: The Beginning", 2003),
+            ("Night Shift #1", 2003, "Night Shift", 2003),
+            ("Night Shift Stories #12", 2008, "Night Shift 12", 2008),
+            ("Night Shift #9", 2008, "Night Shift 09 (Re-release)", None),
+        ]:
+            with self.subTest(title=title, other=other):
+                self.assertGreaterEqual(score_title(title, year, other, other_year), ACCEPT_SCORE)
+
+    def test_other_movies_are_not_accepted(self) -> None:
+        for title, year, other, other_year in [
+            ("Night Shift #8", 2005, "Night Shift 9", 2005),
+            ("Night Shift #8", 2005, "Old Night Shift 8", 2007),
+            ("Night Shift #2", 1999, "Night Shift 2", 2015),
+            ("Night Shift", 1999, "Night Shift", None),
+            ("Night Shift", 1999, "Night Shift 4", 1999),
+            ("Night Shift #9", 2006, "Night Shift #09, Scene #02", 2006),
+        ]:
+            with self.subTest(title=title, other=other):
+                self.assertLess(score_title(title, year, other, other_year), ACCEPT_SCORE)
+
+    def test_two_equal_movies_need_a_choice(self) -> None:
+        items = [{"title": "Idol 2", "year": 2005, "studio": s} for s in ("One", "Two")]
+        self.assertIsNone(confident(rank("Idol #2", 2005, items)))
+        self.assertIsNotNone(confident(rank("Idol #2", 2005, items[:1] * 2)))
+
+    def test_queries_keep_apostrophes_and_leave_out_the_year(self) -> None:
+        self.assertEqual(search_queries("Jack\u2019s Trip #13")[0], "Jack's Trip 13")
+        self.assertIn("Mr. Smith Returns 7", search_queries("Mr Smith Returns #7"))
+        self.assertEqual(scrapers._sanitize_query("Jack\u2019s Trip #13"), "Jack's Trip 13")
+
+
+class CoverSearchTests(unittest.TestCase):
+    ADMP = (
+        '<a href="/dvd_view_1.html"><img src="https://x.test/images/ivd_med_front_image/1.jpg" alt="Shift 2"></a>'
+        '<a href="/dvd_view_2.html"><img src="https://x.test/images/medium/2.jpg" alt="Shift 3"></a>'
+    )
+    JEEDOO = (
+        '<a href="/product/5-Shift-2/"><img src="https://img1.jeedoo.com/180/5.webp" alt="DVD Shift 2"></a>'
+        '<a href="/stream-download/vod_ms_6/"><img src="data:image/gif;base64,AA" '
+        'data-srcset="https://vod.jeedoo.com/180/6_1.webp 180w, https://vod.jeedoo.com/600/6_1.webp 600w" alt="Shift  3"></a>'
+        '<a href="/login/"><img src="https://img1.jeedoo.com/180/9.webp" alt="Banner"></a>'
+    )
+
+    def _get(self, url: str, **_kwargs: object) -> mock.Mock:
+        return mock.Mock(text=self.JEEDOO if "jeedoo" in url else self.ADMP)
+
+    def test_sources_are_combined_with_the_large_images(self) -> None:
+        with mock.patch.object(image_search, "_get", self._get):
+            res = image_search.search_cover_images("Shift 2")
+        self.assertEqual(res["errors"], [])
+        self.assertEqual(
+            [(i["source"], i["image_url"]) for i in res["items"][:2]],
+            [
+                ("AdultDVDMarketplace", "https://x.test/images/ivd_large_front_image/1.jpg"),
+                ("jeedoo.com", "https://img1.jeedoo.com/600/5.webp"),
+            ],
+        )
+        self.assertIn("https://vod.jeedoo.com/600/6_1.webp", [i["image_url"] for i in res["items"]])
+        self.assertEqual(len(res["items"]), 4)
+
+    def test_one_source_down_does_not_hide_the_other(self) -> None:
+        def _get(url: str, **kwargs: object) -> mock.Mock:
+            if "jeedoo" in url:
+                raise OSError("502")
+            return self._get(url)
+
+        with mock.patch.object(image_search, "_get", _get):
+            res = image_search.search_cover_images("Shift 2")
+        self.assertEqual(len(res["items"]), 2)
+        self.assertEqual(res["errors"], ["jeedoo.com is not available right now"])
+
+    def test_image_sizes_come_from_the_header(self) -> None:
+        jpeg = b"\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08" + struct.pack(">HH", 1132, 800) + b"\0" * 12
+        webp = b"RIFF\0\0\0\0WEBPVP8 " + b"\0" * 10 + struct.pack("<HH", 560, 800)
+        self.assertEqual(image_search.image_info(jpeg), (".jpg", 800, 1132))
+        self.assertEqual(image_search.image_info(webp), (".webp", 560, 800))
+        self.assertEqual(image_search.image_info(png(3, 4)), (".png", 3, 4))
+        self.assertIsNone(image_search.image_info(b"<html>"))
+
+
+class AutoScrapeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(Path(tmp.name))
+        with self.db.connect() as conn:
+            conn.execute("UPDATE scrapers SET enabled = 0 WHERE name != 'IAFD'")
+        self.server = server_mod.AppServer(("127.0.0.1", 0), self.db, Path(tmp.name))
+        self.scraper = self.server.scraper
+        for pace in (self.scraper._admp_pace, self.scraper._jeedoo_pace, self.scraper._source_pace):
+            pace.seconds = 0
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.sites: dict[str, list[dict]] = {"iafd": [], "jeedoo.com": [], "AdultDVDMarketplace": []}
+        self.images: dict[str, bytes] = {}
+        self.queries: list[str] = []
+        patches = [
+            mock.patch.object(scrapers, "search_one", self._search),
+            mock.patch.object(autoscrape, "fetch_movie_preview", self._details),
+            mock.patch.object(server_mod, "fetch_movie_preview", self._details),
+            mock.patch.object(autoscrape, "fetch_image", self._image),
+            mock.patch.object(autoscrape, "search_performers", lambda db, name: []),
+            mock.patch.dict(
+                autoscrape.COVER_SOURCES,
+                {n: (lambda q, n=n: self._covers(n)) for n in ("jeedoo.com", "AdultDVDMarketplace")},
+            ),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    # ---------- Fake sites ----------
+    def _search(self, scraper: dict, query: str) -> list[dict]:
+        self.queries.append(query)
+        if self.sites["iafd"] is None:
+            raise OSError("down")
+        return [{"scraper_db_id": scraper["id"], "scraper_source": "IAFD", **i} for i in self.sites["iafd"]]
+
+    def _details(self, db, scraper_id, external_id, title, year=None, skip=None):
+        return {
+            "title": title, "year": year, "studio": "Site Studio", "director": "Site Director", "runtime": 90,
+            "rating": 0.0, "summary": "", "tags": ["Swallow", "DP"], "scraper_source": "IAFD",
+            "scraper_id": external_id, "performers": [{"name": "Some One"}],
+        }, ""
+
+    def _covers(self, name: str) -> list[dict]:
+        if self.sites[name] is None:
+            raise OSError("502")
+        return self.sites[name]
+
+    def _image(self, url: str) -> tuple:
+        data = self.images[url]
+        return data, *image_search.image_info(data)
+
+    # ---------- Helpers ----------
+    def _add(self, title: str, year: int | None) -> int:
+        info = {"path": f"/media/{title}.iso", "ext": "ISO", "size_bytes": 1, "disc_type": "DVD5"}
+        return self.db.upsert_movie_with_file(title, year, info)[0]
+
+    def _cover(self, title: str, url: str, width: int, height: int) -> dict:
+        self.images[url] = png(width, height)
+        return {"title": title, "image_url": url, "thumbnail_url": url, "source": "x"}
+
+    def _wait(self, tid: int) -> dict:
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            task = next(t for t in get_tasks(50) if t["id"] == tid)
+            if task["status"] != "running":
+                return task
+            time.sleep(0.02)
+        self.fail("The task never finished")
+
+    def _request(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        url = f"http://127.0.0.1:{self.server.server_port}{path}"
+        data = json.dumps(body).encode() if body is not None else None
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data, method=method), timeout=10) as res:
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.load(exc)
+
+    # ---------- Tests ----------
+    def test_metadata_and_largest_cover_are_filled_in(self) -> None:
+        mid = self._add("Shift #2", 2005)
+        self.db.update_movie(mid, {"director": "Typed By Hand"})
+        self.sites["iafd"] = [
+            {"title": "Old Shift 2", "year": 2005, "scraper_id": "http://iafd/old"},
+            {"title": "Shift 2", "year": 2005, "scraper_id": "http://iafd/2"},
+        ]
+        self.sites["jeedoo.com"] = [self._cover("Shift 2", "http://j/2", 200, 285)]
+        self.sites["AdultDVDMarketplace"] = [self._cover("Shift 2", "http://a/2", 800, 1132)]
+        task = self._wait(self.scraper.start())
+        movie = self.db.get_movie(mid)
+        self.assertEqual((task["status"], task["done"], task["total"]), ("done", 1, 1))
+        self.assertEqual((movie["title"], movie["year"]), ("Shift #2", 2005))
+        self.assertEqual((movie["scraper_id"], movie["studio"], movie["director"]), ("http://iafd/2", "Site Studio", "Typed By Hand"))
+        self.assertEqual(movie["tags"], ["Cum Swallowing", "DP"])
+        self.assertEqual(movie["match_status"], "matched")
+        saved = self.db.posters_dir / Path(movie["poster_url"]).name
+        self.assertEqual(image_search.image_info(saved.read_bytes())[1], 800)
+        self.assertEqual(len(self.db.list_backups()), 1)
+        self.assertEqual(self.db.movies_to_scrape("2000-01-01"), [])
+        self.assertNotIn("2005", " ".join(self.queries))
+
+    def test_uncertain_match_waits_for_review_and_can_be_applied(self) -> None:
+        mid = self._add("Shift #2", 1999)
+        self.sites["iafd"] = [{"title": "Shift 2", "year": 2015, "studio": "S", "scraper_id": "http://iafd/2"}]
+        self._wait(self.scraper.start())
+        movie = self.db.get_movie(mid)
+        self.assertEqual((movie["match_status"], movie["scraper_source"]), ("review", ""))
+        _, res = self._request("GET", "/api/review")
+        self.assertEqual(res["items"][0]["candidates"][0]["year"], 2015)
+        self.assertEqual(len(self._request("GET", "/api/movies?missing=review")[1]["items"]), 1)
+        self.assertEqual(self._request("POST", f"/api/movies/{mid}/review", {"action": "match", "index": 5})[0], 409)
+        status, movie = self._request("POST", f"/api/movies/{mid}/review", {"action": "match", "index": 0})
+        self.assertEqual((status, movie["match_status"], movie["studio"], movie["year"]), (200, "matched", "Site Studio", 1999))
+
+    def test_dismissed_and_organized_movies_are_left_alone(self) -> None:
+        dismissed, organized = self._add("Shift #2", 1999), self._add("Shift #3", 1999)
+        self._request("POST", f"/api/movies/{dismissed}/review", {"action": "dismiss"})
+        self.db.update_movie(organized, {"organized": True})
+        self.assertEqual(self.db.movies_to_scrape("9999"), [])
+
+    def test_failed_searches_are_not_repeated_until_later(self) -> None:
+        mid = self._add("Shift #2", 1999)
+        self._wait(self.scraper.start())
+        self.assertEqual(self.db.get_movie(mid)["match_status"], "missing")
+        self.assertEqual(self.db.movies_to_scrape("2000-01-01"), [])
+        self.assertEqual(self.db.movies_to_scrape("9999"), [mid])
+
+    def test_cover_source_that_is_down_is_tried_again(self) -> None:
+        mid = self._add("Shift #2", 1999)
+        self.sites["jeedoo.com"] = None
+        self._wait(self.scraper.start())
+        self.assertEqual(self.db.movies_to_scrape("2000-01-01"), [mid])
+
+    def test_scene_stills_and_unnumbered_titles_are_not_used_as_covers(self) -> None:
+        still, plain = self._add("Shift #2", 2005), self._add("Plain", 2005)
+        self.sites["jeedoo.com"] = [
+            self._cover("Shift 2", "http://j/still", 800, 450),
+            self._cover("Plain", "http://j/plain", 560, 800),
+        ]
+        self._wait(self.scraper.start())
+        self.assertEqual(self.db.get_movie(still)["poster_url"], "")
+        movie = self.db.get_movie(plain)
+        self.assertEqual((movie["poster_url"], movie["match_status"]), ("", "review"))
+
+    def test_run_stops_when_no_source_answers(self) -> None:
+        for n in range(1, 9):
+            self._add(f"Shift #{n}", 2000)
+        self.sites["iafd"] = None
+        task = self._wait(self.scraper.start())
+        self.assertEqual(task["status"], "error")
+        self.assertIn("5 failed", task["detail"])
+        self.assertEqual(len(self.db.movies_to_scrape("2000-01-01")), 8)
+
+    def test_cancel(self) -> None:
+        ids = [self._add(f"Shift #{n}", 2000) for n in range(1, 30)]
+        started = threading.Event()
+
+        def slow(_movie_id: int) -> tuple[str, bool]:
+            started.set()
+            time.sleep(0.05)
+            return "matched", False
+
+        with mock.patch.object(self.scraper, "scrape_movie", slow):
+            tid = self.scraper.start(ids)
+            started.wait(5)
+            self.assertEqual(self._request("POST", f"/api/tasks/{tid}/cancel", {})[0], 200)
+            task = self._wait(tid)
+        self.assertEqual(task["status"], "cancelled")
+        self.assertLess(task["done"], len(ids))
+
+    def test_linked_covers_are_saved(self) -> None:
+        mid = self._add("Shift #2", 2005)
+        self._cover("", "http://t/images/ivd_large_front_image/1.jpg", 800, 1132)
+        self.db.update_movie(mid, {"poster_url": "http://t/images/ivd_med_front_image/1.jpg", "scraper_source": "TPDB"})
+        self._wait(self.scraper.start())
+        self.assertTrue(self.db.get_movie(mid)["poster_url"].startswith("/assets/posters/"))
+        self.assertEqual(self.db.remote_covers(), [])
+
+    def test_backup_and_restore(self) -> None:
+        mid = self._add("Shift #2", 2005)
+        name = self._request("POST", "/api/backups", {})[1]["name"]
+        self.db.update_movie(mid, {"title": "Changed"})
+        self.assertEqual(self._request("POST", "/api/backups/restore", {"name": "../x.db"})[0], 400)
+        status, res = self._request("POST", "/api/backups/restore", {"name": name})
+        self.assertEqual((status, self.db.get_movie(mid)["title"]), (200, "Shift #2"))
+        self._request("POST", "/api/backups/restore", {"name": res["previous"]})
+        self.assertEqual(self.db.get_movie(mid)["title"], "Changed")
+
+    def test_api_keys_are_not_sent_to_the_page(self) -> None:
+        sid = self.db.list_scrapers()[0]["id"]
+        _, updated = self._request("PATCH", f"/api/scrapers/{sid}", {"api_key": "secret-value"})
+        _, listed = self._request("GET", "/api/scrapers")
+        self.assertNotIn("secret-value", json.dumps([updated, listed]))
+        self.assertTrue(updated["has_api_key"])
+        self.assertEqual(self.db.get_scraper(sid)["api_key"], "secret-value")
+
+    def test_series_show_missing_volumes(self) -> None:
+        for n in (1, 2, 5):
+            self._add(f"Shift #{n}", 2000 + n)
+        self._add("Alone #4", 2000)
+        _, res = self._request("GET", "/api/series")
+        self.assertEqual([(s["name"], s["missing"]) for s in res["items"]], [("Shift", [3, 4])])
+
+    # ---------- Wishlist ----------
+    def _wish(self, **values: object) -> tuple[int, dict]:
+        body = {"title": "Shift 2", "year": 2005, "scraper_db_id": 1, "scraper_id": "http://iafd/2", "target_format": "Any DVD"}
+        return self._request("POST", "/api/wishlist", {**body, **values})
+
+    def test_wish_is_a_complete_movie_outside_the_library(self) -> None:
+        self.sites["jeedoo.com"] = [self._cover("Shift 2", "http://j/2", 560, 800)]
+        status, movie = self._wish()
+        self.assertEqual((status, movie["wanted"], movie["files"], movie["studio"]), (201, "Any DVD", [], "Site Studio"))
+        self.assertEqual([p["name"] for p in movie["performers"]], ["Some One"])
+        self.assertTrue(movie["poster_url"].startswith("/assets/posters/"))
+        self.assertEqual(self._request("GET", "/api/movies")[1]["items"], [])
+        self.assertEqual(len(self._request("GET", "/api/movies?wishlist=1")[1]["items"]), 1)
+        self.assertEqual(self._wish(title="Shift #2")[0], 409)
+
+    def test_wish_becomes_a_library_movie_when_the_file_arrives(self) -> None:
+        wish = self._wish()[1]
+        self.assertEqual(self._add("Shift #2", 2005), wish["id"])
+        movie = self.db.get_movie(wish["id"])
+        self.assertEqual((movie["title"], movie["wanted"], movie["studio"]), ("Shift #2", "", "Site Studio"))
+        self.assertEqual(self._request("GET", "/api/movies?wishlist=1")[1]["items"], [])
+
+    def test_file_without_a_year_also_fulfils_a_wish(self) -> None:
+        wish = self._wish(title="Plain", year=2005)[1]
+        self.assertEqual(self._add("plain", None), wish["id"])
+        self.assertEqual(self.db.get_movie(wish["id"])["year"], 2005)
+
+    def test_file_with_another_name_is_joined_when_scraped(self) -> None:
+        wish = self._wish(target_format="DVD9")[1]
+        owned = self._add("disc backup 07", None)
+        self.assertEqual(len(self.db.list_movies(wishlist=True)), 1)
+        details = {"scraper_source": wish["scraper_source"], "scraper_id": wish["scraper_id"]}
+        status, movie = self._request("PATCH", f"/api/movies/{owned}", details)  # Edit & Scrape
+        self.assertEqual((status, movie["studio"], movie["wanted"]), (200, "Site Studio", "DVD9"))
+        self.assertEqual([p["name"] for p in movie["performers"]], ["Some One"])
+        self.assertIsNone(self.db.get_movie(wish["id"]))
+
+    def test_renaming_a_movie_to_a_wish_joins_them(self) -> None:
+        wish = self._wish()[1]
+        owned = self._add("disc backup 07", None)
+        status, movie = self._request("PATCH", f"/api/movies/{owned}", {"title": "Shift 2", "year": 2005})
+        self.assertEqual((status, movie["title"], movie["wanted"]), (200, "Shift 2", ""))
+        self.assertIsNone(self.db.get_movie(wish["id"]))
+
+    def test_other_volume_does_not_take_the_wish(self) -> None:
+        wish = self._wish()[1]
+        owned = self._add("disc backup 07", None)
+        self._request("PATCH", f"/api/movies/{owned}", {"title": "Shift 3", "year": 2005, "scraper_id": "http://iafd/3", "scraper_source": "IAFD"})
+        self.assertEqual(self.db.get_movie(wish["id"])["wanted"], "Any DVD")
+
+    def test_dvd9_wish_stays_until_a_dvd9_arrives(self) -> None:
+        wish = self._wish(target_format="DVD9")[1]
+        self._add("Shift #2", 2005)
+        self.assertEqual(self.db.get_movie(wish["id"])["wanted"], "DVD9")
+        info = {"path": "/media/b.iso", "ext": "ISO", "size_bytes": 1, "disc_type": "DVD9"}
+        self.db.upsert_movie_with_file("Shift #2", 2005, info)
+        self.assertEqual(self.db.get_movie(wish["id"])["wanted"], "")
+
+    def test_removing_a_wish_keeps_owned_movies(self) -> None:
+        wish, owned = self._wish()[1]["id"], self._add("Other #4", 2001)
+        self._request("POST", "/api/wishlist", {"movie_id": owned, "target_format": "DVD9"})
+        for movie_id in (wish, owned):
+            self.assertEqual(self._request("DELETE", f"/api/wishlist/{movie_id}")[0], 200)
+        self.assertIsNone(self.db.get_movie(wish))
+        self.assertEqual(self.db.get_movie(owned)["wanted"], "")
+
+    def test_old_wishlist_rows_become_movies(self) -> None:
+        with self.db.connect() as conn:
+            conn.execute("INSERT INTO wishlist (title, year, target_format, notes, created_at) VALUES ('Old Wish', 1999, 'DVD5', 'n', '2020')")
+        self.db._init_schema()
+        self.db._init_schema()
+        items = self.db.list_movies(wishlist=True)
+        self.assertEqual([(m["title"], m["year"], m["wanted"], m["wanted_notes"]) for m in items], [("Old Wish", 1999, "DVD5", "n")])
+
+    def test_missing_volumes_are_added_and_scraped(self) -> None:
+        self._add("Shift #1", 2001), self._add("Shift #4", 2004)
+        self.sites["iafd"] = [{"title": "Shift 3", "year": 2003, "scraper_id": "http://iafd/3"}]
+        titles = ["Shift #2", "Shift #3", "Shift #4"]
+        _, res = self._request("POST", "/api/wishlist/bulk", {"titles": titles})
+        self.assertEqual(res["added"], 2)
+        self._wait(get_tasks(1)[0]["id"])
+        third = next(m for m in self.db.list_movies(wishlist=True) if m["title"] == "Shift #3")
+        self.assertEqual((third["year"], third["studio"]), (2003, "Site Studio"))
+        self.assertEqual(self.db.list_series()[0]["wanted"], [2, 3])
+
+    def test_chosen_movies_go_ahead_of_an_automatic_run(self) -> None:
+        for n in range(1, 6):
+            self._add(f"Shift #{n}", 2000)
+        order: list[int] = []
+        entered, go = threading.Event(), threading.Event()
+
+        def scrape(movie_id: int) -> tuple[str, bool]:
+            order.append(movie_id)
+            entered.set()
+            go.wait(5)
+            return "matched", False
+
+        with mock.patch.object(self.scraper, "scrape_movie", scrape):
+            automatic = self.scraper.start()
+            entered.wait(5)
+            chosen = self.scraper.start([999])
+            go.set()
+            self.assertEqual(self._wait(chosen)["status"], "done")
+            self.assertEqual(self._wait(automatic)["done"], 5)
+        self.assertEqual(order.index(999), 1)
+
+    def test_settings_are_checked_and_saved(self) -> None:
+        body = {"auto_scrape": False, "scan_interval_hours": 6, "cover_sources": ["jeedoo.com", "other"]}
+        self._request("PATCH", "/api/settings", body)
+        _, res = self._request("GET", "/api/settings")
+        self.assertEqual((res["auto_scrape"], res["scan_interval_hours"], res["cover_sources"]), (False, 6, ["jeedoo.com"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

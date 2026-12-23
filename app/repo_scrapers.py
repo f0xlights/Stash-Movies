@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from . import USER_AGENT
 from .db import Database
 from .logger import log
 
@@ -35,7 +36,7 @@ def _gh_get_json(url: str, timeout: int = 15) -> Any:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "StashMoviesLite/1.0",
+            "User-Agent": USER_AGENT,
             "Accept": "application/vnd.github+json",
         },
     )
@@ -48,7 +49,7 @@ def _gh_get_json(url: str, timeout: int = 15) -> Any:
 
 
 def _download_text(url: str, timeout: int = 20) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "StashMoviesLite/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8", errors="replace")
 

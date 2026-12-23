@@ -1,4 +1,4 @@
-"""SQLite database layer for StashMovies Lite."""
+"""SQLite database layer for Stash-Movies."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import urllib.parse
+import zipfile
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -17,7 +18,7 @@ from typing import Any
 
 from . import net
 from .image_search import COVER_ORDER, image_info
-from .matching import ACCEPT_SCORE, parse_title, score_title, series_name
+from .matching import ACCEPT_SCORE, parse_title, score_title, series_name, without_hash
 
 _lock = threading.Lock()
 
@@ -108,6 +109,11 @@ def _natural_key(text: str) -> list[Any]:
     """Sort key where 2 comes before 10, and "Title 2" and "Title #2" are the same."""
     text = re.sub(r"[^\w]+|_+", " ", (text or "").lower()).strip()
     return [int(part) if part.isdigit() else part.strip() for part in re.split(r"([0-9]+)", text)]
+
+
+def _uses_hash(matches: list[re.Match[str]]) -> bool:
+    """Whether most titles of a series have a # before the number."""
+    return 2 * sum(bool(m.group(2)) for m in matches) >= len(matches)
 
 
 def _build_source_url(source: str, ext_id: str) -> str:
@@ -480,6 +486,13 @@ class Database:
                 # Earlier versions missed titles on IAFD, common or unique ones: search again for what was not found
                 conn.execute("UPDATE movies SET scraped_at = '' WHERE match_status = 'missing'")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('iafd_search_fixed', 'true')")
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'wish_titles_fixed'").fetchone():
+                # Earlier versions added missing volumes with a # and kept it: read their titles from the site again
+                conn.execute(
+                    "UPDATE movies SET scraper_source = '', scraper_id = '', scraped_at = '' WHERE wanted_notes = 'Missing from series' "
+                    f"AND title GLOB '*#[0-9]*' AND match_status = 'matched' AND organized = 0 AND NOT {HAS_FILES}"
+                )
+                conn.execute("INSERT INTO settings (key, value) VALUES ('wish_titles_fixed', 'true')")
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'performers_to_check'").fetchone():
                 # Earlier versions joined performers with the same name. The next runs check these against IAFD
                 rows = [(r, len(_person_pages(r))) for r in conn.execute("SELECT * FROM performers ORDER BY id").fetchall()]
@@ -887,11 +900,17 @@ class Database:
                 "SELECT id FROM movies WHERE lower(title) = lower(?) AND COALESCE(year, 0) = COALESCE(?, 0)",
                 (title, year or 0),
             ).fetchone()
+            if not movie_row:  # "Title #2" may have been renamed to "Title 2", as on its site
+                same_year = conn.execute("SELECT id, title FROM movies WHERE COALESCE(year, 0) = ?", (year or 0,)).fetchall()
+                movie_row = next((r for r in same_year if without_hash(r["title"]) == without_hash(title)), None)
             wish = None if movie_row else self._find_wish(conn, title, year)
             if movie_row:
                 movie_id = movie_row["id"]
             elif wish:
-                movie_id = wish  # keeps its cast and cover, and is named after the file like any other movie
+                movie_id = wish  # keeps its cast and cover
+                row = conn.execute("SELECT title, scraper_source FROM movies WHERE id = ?", (wish,)).fetchone()
+                if row["scraper_source"] and parse_title(row["title"]) == parse_title(title):
+                    title = row["title"]  # the spelling of the site
                 conn.execute(
                     "UPDATE movies SET title=?, sort_title=?, year=COALESCE(?, year), updated_at=? WHERE id=?",
                     (title, title.lower(), year, now, movie_id),
@@ -1329,16 +1348,9 @@ class Database:
         with self.connect() as conn:
             rows = conn.execute(
                 """
-                SELECT p.*, COUNT(c.movie_id) AS movie_count, COALESCE(SUM(c.tier = 3), 0) AS dvd9,
-                       COALESCE(SUM(c.tier = 2), 0) AS dvd5, COALESCE(SUM(c.tier = 1), 0) AS mp4
+                SELECT p.*, COUNT(mp.movie_id) AS movie_count
                 FROM performers p
-                LEFT JOIN (
-                    SELECT mp.performer_id, mp.movie_id,
-                           MAX(CASE f.disc_type WHEN 'DVD9' THEN 3 WHEN 'DVD5' THEN 2 WHEN 'MP4' THEN 1 ELSE 0 END) AS tier
-                    FROM movie_performers mp
-                    LEFT JOIN media_files f ON f.movie_id = mp.movie_id
-                    GROUP BY mp.performer_id, mp.movie_id
-                ) c ON c.performer_id = p.id
+                LEFT JOIN movie_performers mp ON mp.performer_id = p.id
                 GROUP BY p.id
                 """
             ).fetchall()
@@ -1367,7 +1379,7 @@ class Database:
             found.sort(key=lambda r: -r["id"])
         shown = found[(max(1, page) - 1) * per_page :][:per_page] if per_page else found
         return {
-            "items": [self._serialize_performer(r, r["movie_count"], r["dvd9"], r["dvd5"], r["mp4"]) for r in shown],
+            "items": [self._serialize_performer(r, r["movie_count"]) for r in shown],
             "total": len(found),
             "countries": sorted(countries, key=lambda c: (-countries[c], c)),
             "genders": sorted({label(r) for r in rows} - {""}),
@@ -1389,22 +1401,15 @@ class Database:
                 (perf_id,),
             ).fetchall()
             movies = []
-            dvd9 = dvd5 = mp4 = 0
             for mr in mrows:
                 hydrated = self._hydrate_movie(conn, mr)
                 hydrated["role"] = mr["role"] or ""
                 movies.append(hydrated)
-                if hydrated["status"]["has_dvd9"]:
-                    dvd9 += 1
-                elif hydrated["status"]["has_dvd5"]:
-                    dvd5 += 1
-                elif hydrated["status"]["has_mp4"]:
-                    mp4 += 1
-            obj = self._serialize_performer(r, len(movies), dvd9, dvd5, mp4)
+            obj = self._serialize_performer(r, len(movies))
             obj["movies"] = movies
             return obj
 
-    def _serialize_performer(self, r: sqlite3.Row, movie_count: int, dvd9: int, dvd5: int, mp4: int) -> dict[str, Any]:
+    def _serialize_performer(self, r: sqlite3.Row, movie_count: int) -> dict[str, Any]:
         try:
             tags = json.loads(r["tags_json"] or "[]")
         except json.JSONDecodeError:
@@ -1430,9 +1435,6 @@ class Database:
             "scraper_source": r["scraper_source"] or "",
             "scraper_id": r["scraper_id"] or "",
             "movie_count": movie_count,
-            "dvd9": dvd9,
-            "dvd5": dvd5,
-            "mp4": mp4,
         }
 
     def _find_performer_match(
@@ -1530,7 +1532,7 @@ class Database:
                             pass
             return cur.rowcount > 0
 
-    def add_movie_performer(self, movie_id: int, name: str, role: str = "") -> dict[str, Any] | None:
+    def add_movie_performer(self, movie_id: int, name: str) -> dict[str, Any] | None:
         clean_name = name.strip()
         if not clean_name:
             return None
@@ -1558,8 +1560,32 @@ class Database:
                 (movie_id,),
             ).fetchone()[0]
             conn.execute(
-                "INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order) VALUES (?, ?, ?, ?)",
-                (movie_id, perf_id, role.strip(), max_order + 1),
+                "INSERT OR IGNORE INTO movie_performers (movie_id, performer_id, billing_order) VALUES (?, ?, ?)",
+                (movie_id, perf_id, max_order + 1),
+            )
+            conn.commit()
+        return self.get_movie(movie_id)
+
+    def set_cast_tags(self, movie_id: int, perf_id: int, tags: list[Any]) -> dict[str, Any] | None:
+        """Save the tags of one performer in a movie. New ones are added to the movie too, as when it is scraped."""
+        known = self.known_tags()
+        tags = [known.get(t.lower(), t) for t in normalize_tags(tags)]
+        with _lock, self.connect() as conn:
+            row = conn.execute(
+                "SELECT m.tags_json, mp.tags_json AS cast_json FROM movie_performers mp JOIN movies m ON m.id = mp.movie_id "
+                "WHERE mp.movie_id = ? AND mp.performer_id = ?",
+                (movie_id, perf_id),
+            ).fetchone()
+            if not row:
+                return None
+            before = {t.lower() for t in json.loads(row["cast_json"] or "[]")}
+            added = [t for t in tags if t.lower() not in before]
+            conn.execute(
+                "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?", (json.dumps(tags), movie_id, perf_id)
+            )
+            conn.execute(
+                "UPDATE movies SET tags_json=?, updated_at=? WHERE id=?",
+                (json.dumps(normalize_tags([*json.loads(row["tags_json"] or "[]"), *added])), utc_now(), movie_id),
             )
             conn.commit()
         return self.get_movie(movie_id)
@@ -1623,13 +1649,13 @@ class Database:
             )
 
             # Re-link movies without violating PRIMARY KEY
-            for mp in conn.execute("SELECT movie_id, role, billing_order FROM movie_performers WHERE performer_id = ?", (source_id,)).fetchall():
+            for mp in conn.execute("SELECT movie_id, role, billing_order, tags_json FROM movie_performers WHERE performer_id = ?", (source_id,)).fetchall():
                 conn.execute(
                     """
-                    INSERT OR IGNORE INTO movie_performers (movie_id, performer_id, role, billing_order)
-                    VALUES (?, ?, ?, ?)
+                    INSERT OR IGNORE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (mp["movie_id"], target_id, mp["role"], mp["billing_order"]),
+                    (mp["movie_id"], target_id, mp["role"], mp["billing_order"], mp["tags_json"]),
                 )
             conn.execute("DELETE FROM movie_performers WHERE performer_id = ?", (source_id,))
             conn.execute("DELETE FROM performers WHERE id = ?", (source_id,))
@@ -1954,6 +1980,22 @@ class Database:
         files = sorted(self.backups_dir.glob("stash_movies_*.db"), reverse=True)
         return [{"name": f.name, "size_bytes": f.stat().st_size, "created_at": f.stat().st_mtime} for f in files]
 
+    def zip_backup(self, name: str, folder: Path) -> Path | None:
+        """Write a backup as a zip file in the folder. Returns None if the backup does not exist."""
+        if name not in {b["name"] for b in self.list_backups()}:
+            return None
+        target = folder / f"{Path(name).stem}.zip"
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(self.backups_dir / name, name)
+        return target
+
+    def delete_backups(self, names: list[str]) -> int:
+        """Delete the given backups. Returns how many existed."""
+        found = {b["name"] for b in self.list_backups()} & set(names)
+        for name in found:
+            (self.backups_dir / name).unlink(missing_ok=True)
+        return len(found)
+
     def restore_backup(self, name: str) -> str:
         """Replace the database with a backup. Returns the name of a new backup of the replaced data."""
         if name not in {b["name"] for b in self.list_backups()}:
@@ -2115,22 +2157,24 @@ class Database:
         return [dict(r) for r in rows]
 
     def unify_series_titles(self) -> int:
-        """Write the volumes of a series in one way: "Title 2" becomes "Title #2" when other volumes have the #."""
-        groups: dict[tuple[str, ...], list[sqlite3.Row]] = {}
+        """Write the volumes of a series in one way, with or without a # before the number.
+
+        Movies that were found on a site decide, and are never renamed. Without any, the # is used if one volume has it.
+        """
+        groups: dict[tuple[str, ...], list[tuple[sqlite3.Row, re.Match[str]]]] = {}
         renamed = 0
         with _lock, self.connect() as conn:
-            for r in conn.execute("SELECT id, title FROM movies").fetchall():
-                parsed = parse_title(r["title"])
-                if parsed.number is not None and parsed.number < 1000:
-                    groups.setdefault(parsed.words, []).append(r)
+            for r in conn.execute("SELECT id, title, scraper_source FROM movies").fetchall():
+                m = re.fullmatch(r"(.*[^\s#\d.:-])\s+(#?)(\d{1,3})", r["title"])
+                if m:
+                    groups.setdefault(parse_title(r["title"]).words, []).append((r, m))
             for rows in groups.values():
-                if not any(re.search(r"#\d+$", r["title"]) for r in rows):
-                    continue
-                for r in rows:
-                    m = re.fullmatch(r"(.*[^\s#\d.:-])\s+(\d{1,3})", r["title"])
-                    if not m:
+                found = [m for r, m in rows if r["scraper_source"]]
+                use_hash = _uses_hash(found) if found else any(m.group(2) for _, m in rows)
+                for r, m in rows:
+                    if r["scraper_source"] or bool(m.group(2)) == use_hash:
                         continue
-                    title = f"{m.group(1)} #{int(m.group(2))}"
+                    title = f"{m.group(1)} {'#' if use_hash else ''}{int(m.group(3))}"
                     try:
                         conn.execute("UPDATE movies SET title=?, sort_title=? WHERE id=?", (title, title.lower(), r["id"]))
                         renamed += 1
@@ -2302,11 +2346,13 @@ class Database:
             if len(owned) < 2:
                 continue
             missing = [n for n in range(1, max(owned)) if n not in owned]
+            numbers = [m for v in owned.values() if (m := re.search(r"(\s)(#?)\d+$", v["title"]))]
             out.append(
                 {
                     "name": g["name"],
                     "studio": g["studio"],
                     "owned": [{"number": n, **owned[n]} for n in sorted(owned)],
+                    "prefix": "#" if _uses_hash(numbers) else "",  # how the missing titles are written
                     "missing": missing,
                     "wanted": [n for n in missing if (words, n) in wanted],
                 }

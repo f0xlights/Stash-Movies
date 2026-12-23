@@ -1,6 +1,6 @@
 FROM python:3.11-slim
 
-LABEL org.opencontainers.image.title="StashMovies Lite"
+LABEL org.opencontainers.image.title="Stash-Movies"
 LABEL org.opencontainers.image.description="Lightweight Stash-inspired full movie organizer for MP4 and full DVD images (ISO, IMG, BIN, MDS) with automatic DVD9/DVD5 detection."
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

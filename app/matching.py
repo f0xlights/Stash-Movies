@@ -54,6 +54,11 @@ def parse_title(title: str) -> Title:
     return Title(_words(re.sub(r"\([^)]*\)\s*$", "", text) or text), None)
 
 
+def without_hash(title: str) -> str:
+    """The same text for "Title #2" and "Title 2", which are spelled differently on every site."""
+    return " ".join(re.sub(r"\s#\s*(?=\d)", " ", title or "").lower().split())
+
+
 def series_name(title: str) -> str:
     """Display name of the series a numbered title belongs to."""
     m = _VOLUME.match(clean_quotes(title).strip())

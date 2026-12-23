@@ -111,6 +111,20 @@ class DvdImageTest(unittest.TestCase):
     def test_duration_comes_from_the_disc(self):
         self.assertEqual(self.disc(make_ifo([[(0, 49, 3600), (50, 99, 1830)]])).duration, 5430)
 
+    def test_picture_audio_and_subtitles_come_from_the_disc(self):
+        ifo = bytearray(make_ifo([[(0, 99, 100)]]))
+        ifo[0x200:0x202] = bytes([0b01011100, 0])  # MPEG-2, PAL, 16:9, 720 pixels
+        struct.pack_into(">H", ifo, 0x202, 2)
+        ifo[0x204:0x208] = bytes([0b00000100, 5]) + b"en"
+        ifo[0x20C:0x210] = bytes([0b11000000, 1]) + b"\0\0"
+        struct.pack_into(">H", ifo, 0x254, 3)
+        for i, code in enumerate((b"it", b"it", b"en")):
+            ifo[0x258 + i * 6 : 0x25A + i * 6] = code
+        image = self.disc(bytes(ifo))
+        self.assertEqual(image.video, {"codec": "MPEG-2", "standard": "PAL", "width": 720, "height": 576, "aspect": "16:9"})
+        self.assertEqual([(a["codec"], a["channels"], a["language"]) for a in image.audio], [("Dolby Digital", 6, "en"), ("DTS", 2, "")])
+        self.assertEqual(image.subtitles, ["it", "en"])
+
     def test_reads_across_files_in_order(self):
         image = self.disc(make_ifo([[(0, 99, 100)]]))
         data = b"".join(image.read(image.ranges_from(0)))
@@ -201,6 +215,18 @@ class PlaybackTest(unittest.TestCase):
         status, body = self.get(f"/api/stream/{self.ids['Good']}?start=10")
         self.assertEqual(status, 200)
         self.assertAlmostEqual(self.seconds(body), 10, delta=2)
+
+    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is not installed")
+    def test_details_of_a_video_file(self):
+        path = Path(tempfile.mkdtemp()) / "a.mp4"
+        self.addCleanup(shutil.rmtree, path.parent)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x240:d=2", "-f", "lavfi", "-i", "sine=d=2",
+                        "-c:v", "mpeg4", "-c:a", "aac", str(path)], check=True)
+        info = transcode.probe_file(path)
+        self.assertEqual((info["video"]["codec"], info["video"]["width"], round(info["duration"])), ("MPEG4", 320, 2))
+        self.assertEqual(info["audio"][0]["codec"], "AAC")
+        path.write_bytes(b"x")
+        self.assertTrue(transcode.probe_file(path)["error"])
 
     def test_unusable_gpu_falls_back_to_cpu(self):
         with mock.patch.object(transcode, "gpu_args", return_value=transcode._vaapi_args("/dev/dri/none", False)):

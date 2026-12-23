@@ -32,7 +32,7 @@ from .image_search import (
     save_cover,
 )
 from .logger import finish_task, log, start_task, update_task
-from .matching import ACCEPT_SCORE, confident, parse_title, rank, search_queries
+from .matching import ACCEPT_SCORE, confident, parse_title, rank, search_queries, without_hash
 from .scanner import scan_library
 from .scrapers import fetch_movie_preview, fetch_performer_preview, find_movie, iafd_scraper, search_movies, search_performers
 from .transcode import prune_previews
@@ -428,7 +428,10 @@ class AutoScraper:
             log("WARN", "cover", f"Could not look for the back cover: {exc}")
 
     def fill(self, movie_id: int, details: dict[str, Any]) -> None:
-        """Copy details into the fields of a movie that are still empty."""
+        """Copy details into the fields of a movie that are still empty.
+
+        The title keeps its words, but the volume number is written as on the site ("Title 2" or "Title #2").
+        """
         movie = self.db.get_movie(movie_id)
         if not movie:
             return
@@ -444,12 +447,22 @@ class AutoScraper:
             url = _build_source_url(details.get("scraper_source") or "", details.get("scraper_id") or "")
             if url:
                 data["urls"] = [{"label": details.get("scraper_source") or "", "url": url}]
+        names: dict[str, Any] = {}
+        title = str(details.get("title") or "").strip()
+        if title and title != movie["title"] and not movie["scraper_source"]:
+            if without_hash(title) == without_hash(movie["title"]) or (
+                # The title of a missing volume was only a guess, there is no file with that name
+                not movie["files"] and parse_title(title) == parse_title(movie["title"])
+            ):
+                names["title"] = title
         if details.get("year") and not movie["year"]:
+            names["year"] = details["year"]
+        if names:
             try:
-                self.db.update_movie(movie_id, {**data, "year": details["year"]})
+                self.db.update_movie(movie_id, {**data, **names})
                 return
             except DuplicateMovieError:
-                pass  # the same movie exists with this year: keep the entry as it is
+                pass  # the same movie exists with this title and year: keep the entry as it is
         self.db.update_movie(movie_id, data)
 
     # ---------- Covers ----------
@@ -751,7 +764,7 @@ class AutoScraper:
                 log("WARN", "cover", f"Could not save the cover of '{movie['title']}': {exc}")
         renamed = self.db.unify_series_titles()
         if renamed:
-            log("INFO", "auto-scrape", f"Wrote {renamed} title(s) like the rest of their series, with # before the number")
+            log("INFO", "auto-scrape", f"Wrote {renamed} title(s) like the rest of their series")
         photos = self.db.cache_performer_photos()
         tags = self.db.merge_synonym_tags()
         if saved or photos or tags:

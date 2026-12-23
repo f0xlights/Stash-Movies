@@ -1,4 +1,4 @@
-/* StashMovies Lite — Frontend SPA (Zero build step, English UI) */
+/* Stash-Movies — Frontend SPA (Zero build step, English UI) */
 
 const state = {
   tab: "movies",
@@ -431,6 +431,10 @@ function renderMovieDetailView() {
               <span class="muted">(${m.year || "—"})</span>
               ${formatBadge(m)}
               ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
+              ${m.files.length === 1 ? `<span class="muted small">.${esc(f.ext)} · ${f.size_gb.toFixed(2)} GB</span>` : m.files.map((file, i) => `
+                <button data-select-file="${i}" class="btn-pill ${i === idx ? "active" : ""}" title="${esc(file.path)}">
+                  ${file.disc_label ? esc(file.disc_label) + " · " : ""}${file.disc_type} (.${esc(file.ext)} · ${file.size_gb.toFixed(2)} GB)
+                </button>`).join("")}
               ${m.match_status === "review" ? `<button id="openReviewBtn" class="badge badge-mp4" style="cursor:pointer">Needs review</button>` : ""}
             </div>
             <div class="muted small">${esc(m.studio || "Unknown Studio")} ${m.director ? "· Directed by " + esc(m.director) : ""} ${m.runtime ? "· " + m.runtime + " min" : ""}</div>
@@ -449,21 +453,10 @@ function renderMovieDetailView() {
       <div class="detail-layout">
         <div class="stack gap-md">
           ${m.files.length ? `
-            <div class="row wrap justify-between gap-sm">
-              <div class="row wrap gap-xs">
-                <span class="muted small">Source:</span>
-                ${m.files.map((file, i) => `
-                  <button data-select-file="${i}" class="btn-pill ${i === idx ? "active" : ""}">
-                    ${file.disc_label ? esc(file.disc_label) + " · " : ""}${file.disc_type} (.${esc(file.ext)} · ${file.size_gb.toFixed(2)} GB)
-                  </button>
-                `).join("")}
-              </div>
-            </div>
-
             <div id="playerMount"></div>
           ` : ""}
 
-          <div class="panel" style="padding:0;overflow:hidden">
+          <div class="panel" style="padding:0">
             <div class="subtabs">
               <button data-detail-tab="details" class="tab-btn ${state.detailTab === "details" ? "active" : ""}">Details</button>
               ${m.files.length ? `<button data-detail-tab="files" class="tab-btn ${state.detailTab === "files" ? "active" : ""}">File Info (${m.files.length})</button>` : ""}
@@ -490,46 +483,27 @@ function renderMovieDetailView() {
                               ${portraitHtml(p)}
                               <div class="card-body">
                                 <div class="card-title">${esc(p.name)}</div>
-                                <div class="muted small">${esc(p.role || "Cast")}${p.age_at_movie ? ` · <strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
-                                ${(p.tags && p.tags.length) ? `<div class="row wrap gap-xs" style="margin-top:4px">${p.tags.map((t) => `<span class="badge" style="font-size:10.5px;padding:1px 6px">${esc(t)}</span>`).join("")}</div>` : ""}
+                                <div class="muted small">${esc(p.role)}${p.role && p.age_at_movie ? " · " : ""}${p.age_at_movie ? `<strong style="color:var(--fg)">${p.age_at_movie} yo</strong>` : ""}</div>
                               </div>
                             </button>
+                            <div class="cast-tags" data-cast-tags="${p.id}">${castTagsHtml(p)}</div>
                           </div>
                         `).join("")}
                       </div>
                     ` : `<p class="muted small">No performers linked yet.</p>`}
                     <form id="addCastForm" class="row wrap gap-xs" style="margin-top:12px">
                       <input id="addCastName" class="input flex-1" type="text" placeholder="Add performer name to cast..." required />
-                      <input id="addCastRole" class="input" style="max-width:160px" type="text" placeholder="Role (opt)" />
                       <button type="submit" class="btn btn-secondary">+ Add to Cast</button>
                     </form>
                   </div>
 
                   <div>
                     <div class="muted small" style="font-weight:700;text-transform:uppercase;margin-bottom:8px">Tags</div>
-                    <div class="row wrap gap-xs">
-                      ${m.tags.length ? m.tags.map((t) => `<button class="chip" data-filter-tag="${esc(t)}"># ${esc(t)}</button>`).join("") : `<span class="muted small">No tags</span>`}
-                    </div>
+                    <div id="movieTags" class="row wrap gap-xs">${movieTagsHtml(m.tags)}</div>
                   </div>
                 </div>
               ` : state.detailTab === "files" ? `
-                <div class="stack gap-sm">
-                  ${m.files.map((file) => `
-                    <div class="list-item">
-                      <div class="stack gap-xs" style="min-width:0">
-                        <div class="row wrap gap-xs">
-                          ${file.disc_label ? `<span class="badge">${esc(file.disc_label)}</span>` : ""}
-                          <span class="mono" style="word-break:break-all;font-weight:600">${esc(file.path)}</span>
-                        </div>
-                        <div class="muted small">
-                          Size: <strong class="mono">${file.size_gb.toFixed(2)} GB</strong> · Ext: <strong class="mono">.${esc(file.ext)}</strong> · ${esc(file.detected_by)}
-                          ${file.paired_file ? ` · Paired: <span class="mono">${esc(file.paired_file)}</span>` : ""}
-                        </div>
-                      </div>
-                      <span class="${badgeClass(file.disc_type)}">${file.disc_type}</span>
-                    </div>
-                  `).join("")}
-                </div>
+                ${renderFileInfo(m.files)}
               ` : `
                 <form id="editMovieForm" class="stack gap-md">
                   <div class="grid-2 gap-sm">
@@ -538,8 +512,8 @@ function renderMovieDetailView() {
                     <label class="field"><span>Studio</span><input name="studio" class="input" value="${esc(m.studio)}" /></label>
                     <label class="field"><span>Director</span><input name="director" class="input" value="${esc(m.director)}" /></label>
                     <label class="field"><span>Runtime (min)</span><input name="runtime" type="number" class="input" value="${m.runtime || 0}" /></label>
-                    <label class="field"><span>Tags (comma separated)</span><input name="tags" class="input" value="${esc(m.tags.join(", "))}" /></label>
                   </div>
+                  <div class="field"><span>Tags</span><div id="movieTagPicker"></div></div>
                   <div class="field"><label for="moviePageLink">Get the data from a movie page</label>
                     <div class="row gap-sm">
                       <input id="moviePageLink" class="input mono flex-1" style="min-width:0" placeholder="https://www.iafd.com/title.rme/..." />
@@ -567,8 +541,6 @@ function renderMovieDetailView() {
                 ${m.back_url ? `<div class="poster-box cover-back"><img src="${esc(m.back_url)}" alt="Back cover" /></div>` : ""}
               </button>` : posterHtml(m)}
             <div class="stack gap-xs" style="padding:14px">
-              ${m.poster_width ? `<div class="muted small">Cover ${m.poster_width} × ${m.poster_height}${m.back_url ? " · hover for the back, click to enlarge" : " · no back cover"}</div>` : ""}
-              <div class="kv"><span class="kv-label">Rating</span><strong>${m.rating ? "★ " + Number(m.rating).toFixed(1) : "—"}</strong></div>
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
               <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button class="chip" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
@@ -662,7 +634,6 @@ function renderPerformersView() {
               <div class="muted small">${esc(p.country || "—")} ${p.born ? "· " + esc(p.born.slice(0, 4)) : ""}</div>
               <div class="card-foot">
                 <span>${p.movie_count} ${p.movie_count === 1 ? "movie" : "movies"}</span>
-                <span>${p.dvd9} DVD9${p.dvd5 ? " · " + p.dvd5 + " DVD5" : ""}${p.mp4 ? " · " + p.mp4 + " MP4" : ""}</span>
               </div>
             </div>
           </button>`).join("")}
@@ -714,11 +685,6 @@ function renderPerformerDetailView() {
               </div>
             </div>
             ${p.bio ? `<p class="muted small divider-top pt-md" style="margin:0">${esc(p.bio)}</p>` : ""}
-            <div class="row wrap gap-xs divider-top pt-md">
-              <span class="badge badge-dvd9">${p.dvd9} DVD9</span>
-              <span class="badge badge-dvd5">${p.dvd5} DVD5</span>
-              <span class="badge badge-mp4">${p.mp4} MP4</span>
-            </div>
           </div>
         </aside>
 
@@ -845,7 +811,7 @@ function renderCollectionsView() {
         <div class="panel stack gap-sm">
           <div class="row wrap justify-between gap-sm">
             <div><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.studio)}</span>
-              <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to #${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
+              <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to ${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
             ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${i}">Add missing to Wishlist</button>` : ""}
           </div>
           <div class="row wrap gap-xs">
@@ -1042,15 +1008,22 @@ function renderSettingsView() {
         <div class="row justify-between wrap gap-sm">
           <div>
             <h2 style="margin:0;font-size:16px">Backups</h2>
-            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept.</p>
+            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept. A backup holds the database, with your API keys and passwords, but no images.</p>
           </div>
-          <button type="button" id="backupBtn" class="btn btn-secondary">Back Up Now</button>
+          <div class="row wrap gap-xs">
+            ${state.backups.length > 1 ? `<button type="button" id="deleteOldBackupsBtn" class="btn btn-danger">Delete Old Backups</button>` : ""}
+            <button type="button" id="backupBtn" class="btn btn-secondary">Back Up Now</button>
+          </div>
         </div>
         <div class="stack gap-xs" style="max-height:190px;overflow-y:auto">
           ${state.backups.length ? state.backups.map((b) => `
-            <div class="list-item">
+            <div class="list-item wrap gap-xs">
               <span class="small">${esc(new Date(b.created_at * 1000).toLocaleString("en-GB"))} <span class="muted">· ${(b.size_bytes / 1048576).toFixed(1)} MB</span></span>
-              <button type="button" class="btn btn-secondary" data-restore="${esc(b.name)}">Restore</button>
+              <div class="row gap-xs">
+                <a class="btn btn-secondary" href="/api/backups/download?name=${encodeURIComponent(b.name)}" download>Download ZIP</a>
+                <button type="button" class="btn btn-secondary" data-restore="${esc(b.name)}">Restore</button>
+                <button type="button" class="btn btn-danger" data-delete-backup="${esc(b.name)}">Delete</button>
+              </div>
             </div>`).join("") : `<div class="muted small">No backups yet.</div>`}
         </div>
       </div>
@@ -1293,8 +1266,10 @@ let summaryTimer = null;
 async function refreshSummary() {
   clearTimeout(summaryTimer);
   const wasRunning = state.summary.running.length > 0;
+  const before = state.summary;
   try { state.summary = await api("/api/summary"); } catch (e) { /* the server may be restarting */ }
   const { running, review } = state.summary;
+  const libraryChanged = before.movies !== undefined && (before.movies !== state.summary.movies || before.wishlist !== state.summary.wishlist);
   const count = document.getElementById("reviewCount");
   count.textContent = review;
   count.classList.toggle("hidden", !review);
@@ -1311,7 +1286,9 @@ async function refreshSummary() {
       </div>`;
     bindCancel(bar);
   }
-  if (wasRunning && !running.length && !state.selectedMovie && !state.selectedPerformer && ["movies", "wishlist", "tasks"].includes(state.tab)) loadCurrentTab();
+  const inList = !state.selectedMovie && !state.selectedPerformer;
+  if (wasRunning && !running.length && inList && ["movies", "wishlist", "collections", "tasks"].includes(state.tab)) loadCurrentTab();
+  else if (libraryChanged && inList && state.tab === "collections") loadCurrentTab();
   else if (state.tab === "tasks" && !state.selectedMovie && !state.selectedPerformer && (running.length || state.tasks.length)) loadCurrentTab();
   summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : state.tab === "tasks" && state.tasks.length ? 15000 : 30000);
 }
@@ -1364,6 +1341,17 @@ function bindAutomation() {
       box.innerHTML = res.items.map((x) => `<div><span class="badge ${x.ok ? "badge-dvd9" : "badge-high"}">${x.ok ? "OK" : "Failed"}</span> <strong>${esc(x.site)}</strong> <span class="muted">${esc(x.detail)}</span></div>`).join("");
     } finally { el.disabled = false; }
   });
+  const deleteBackups = async (names, question) => {
+    if (!confirm(question)) return;
+    const res = await post("/api/backups/delete", { names });
+    toast(`Deleted ${res.deleted} backup(s)`);
+    loadCurrentTab();
+  };
+  on("deleteOldBackupsBtn", () => {
+    const old = state.backups.slice(1).map((b) => b.name);
+    return deleteBackups(old, `Delete ${old.length} old backup(s) and keep only the latest one? This cannot be undone.`);
+  });
+  each("[data-delete-backup]", (el) => deleteBackups([el.dataset.deleteBackup], "Delete this backup? This cannot be undone."));
   on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
   each("[data-restore]", async (el) => {
     if (!confirm("Replace the current library data with this backup? The current data is backed up first.")) return;
@@ -1413,12 +1401,22 @@ function bindAutomation() {
     const s = state.series[Number(el.dataset.wishSeries)];
     if (s.missing.length - s.wanted.length > 20 && !confirm(`Add ${s.missing.length - s.wanted.length} titles to the Wishlist?`)) return;
     el.disabled = true;
-    const titles = s.missing.filter((n) => !s.wanted.includes(n)).map((n) => `${s.name} #${n}`);
+    const titles = s.missing.filter((n) => !s.wanted.includes(n)).map((n) => `${s.name} ${s.prefix}${n}`);
     const res = await post("/api/wishlist/bulk", { titles, studio: s.studio });
     toast(`Added ${res.added} title(s) to the Wishlist`);
     refreshSummary();
     loadCurrentTab();
   });
+}
+
+function bindTagFilters() {
+  document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
+    state.selectedMovie = null;
+    state.selectedPerformer = null;
+    state.tagFilter = b.dataset.filterTag;
+    state.tab = "movies";
+    loadCurrentTab();
+  }));
 }
 
 function bindEvents() {
@@ -1572,6 +1570,7 @@ function bindEvents() {
     } catch (e) { toast(e.message); }
   };
   const editMovieForm = document.getElementById("editMovieForm");
+  const tagPicker = editMovieForm && createTagPicker(document.getElementById("movieTagPicker"), state.selectedMovie.tags);
   if (editMovieForm) editMovieForm.onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(editMovieForm);
@@ -1587,7 +1586,7 @@ function bindEvents() {
           runtime: Number(fd.get("runtime") || 0),
           summary: fd.get("summary"),
           poster_url: fd.get("poster_url") || "",
-          tags: String(fd.get("tags") || "").split(",").map((t) => t.trim()).filter(Boolean),
+          tags: tagPicker.value(),
         }),
       });
       const back = String(fd.get("back_url") || "").trim();
@@ -1652,12 +1651,11 @@ function bindEvents() {
   if (addCastForm) addCastForm.onsubmit = async (e) => {
     e.preventDefault();
     const name = document.getElementById("addCastName").value.trim();
-    const role = document.getElementById("addCastRole").value.trim();
     if (!name) return;
     try {
       state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/performers`, {
         method: "POST",
-        body: JSON.stringify({ name, role }),
+        body: JSON.stringify({ name }),
       });
       toast(`Added "${name}" to cast`);
       render();
@@ -1709,13 +1707,9 @@ function bindEvents() {
   if (clBtn) clBtn.onclick = async () => { await api("/api/logs", { method: "DELETE" }); toast("Logs cleared"); loadCurrentTab(); };
 
   // Tags filter, delete & merge
-  document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
-    state.selectedMovie = null;
-    state.selectedPerformer = null;
-    state.tagFilter = b.dataset.filterTag;
-    state.tab = "movies";
-    loadCurrentTab();
-  }));
+  bindTagFilters();
+  bindCastTags();
+  bindFileInfo();
   document.querySelectorAll("[data-del-tag]").forEach((b) => (b.onclick = async (e) => {
     e.stopPropagation();
     const name = b.dataset.delTag;
@@ -2557,6 +2551,13 @@ async function renderMergePerfList() {
 
 document.getElementById("closeMergePerfModal").onclick = () => document.getElementById("mergePerfModal").classList.add("hidden");
 document.getElementById("mergePerfSearch").oninput = renderMergePerfList;
+
+// The version is set in app/__init__.py
+api("/api/health").then(({ version }) => {
+  const el = document.getElementById("appVersion");
+  el.textContent = `v${version}`;
+  el.classList.remove("hidden");
+}).catch(() => {});
 
 // Initial load
 refreshSummary().then(openAddress);

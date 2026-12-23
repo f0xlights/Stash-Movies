@@ -10,7 +10,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from . import net
+from . import USER_AGENT, net
 from .db import Database
 from .logger import log
 from .matching import clean_quotes, confident, rank, score_title, search_queries
@@ -28,14 +28,14 @@ except ImportError:
 
 
 def _http_get_json(url: str, headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
-    resp = net.get(url, headers={"User-Agent": "StashMoviesLite/1.0", **(headers or {})}, timeout=timeout)
+    resp = net.get(url, headers={"User-Agent": USER_AGENT, **(headers or {})}, timeout=timeout)
     if not resp.ok:
         raise RuntimeError(f"HTTP Error {resp.status_code}: {resp.reason}")
     return resp.json()
 
 
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 15) -> Any:
-    headers = {"Accept": "application/json", "User-Agent": "StashMoviesLite/1.0", **(headers or {})}
+    headers = {"Accept": "application/json", "User-Agent": USER_AGENT, **(headers or {})}
     resp = net.request("POST", url, json=payload, headers=headers, timeout=timeout)
     if not resp.ok:
         raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:400]}")

@@ -3,22 +3,20 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>StashMovies Lite</title>
+  <title>Stash-Movies</title>
+  <link rel="icon" href="/favicon.ico" sizes="32x32" />
+  <link rel="icon" href="/logo.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <meta name="theme-color" content="#101622" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="container topbar-inner">
       <div class="brand" id="brandHome" role="button" tabindex="0">
-        <div class="brand-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"></circle>
-            <circle cx="12" cy="12" r="3"></circle>
-            <path d="M12 2v3M12 19v3M2 12h3M19 12h3"></path>
-          </svg>
-        </div>
-        <span class="brand-name">StashMovies</span>
-        <span class="badge-lite">LITE</span>
+        <img class="brand-icon" src="/logo.svg" alt="" />
+        <span class="brand-name">Stash-Movies</span>
+        <span id="appVersion" class="brand-version hidden"></span>
       </div>
 
       <div class="search-wrap desktop-only">
@@ -314,6 +312,8 @@
   <div id="toast" class="toast hidden"></div>
 
   <script src="/player.js"></script>
+  <script src="/tagpicker.js"></script>
+  <script src="/fileinfo.js"></script>
   <script src="/identify.js"></script>
   <script src="/app.js"></script>
 </body>

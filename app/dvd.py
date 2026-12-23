@@ -8,6 +8,7 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 SECTOR = 2048
 READ_SECTORS = 128
@@ -60,6 +61,9 @@ class DvdImage:
         self.path = path
         self.programs: list[Program] = []
         self.vobu_starts: list[int] = []
+        self.video: dict[str, Any] | None = None
+        self.audio: list[dict[str, Any]] = []
+        self.subtitles: list[str] = []  # language codes, empty when the disc does not say
         try:
             with open(path, "rb") as f:
                 files = self._video_ts_files(f)
@@ -116,6 +120,7 @@ class DvdImage:
         ifo = f.read(min(size, MAX_TABLE_BYTES))
         if ifo[:12] != b"DVDVIDEO-VTS":
             return False
+        self._parse_streams(ifo)
         try:
             programs = self._parse_programs(ifo)
         except (struct.error, IndexError, ValueError):
@@ -132,6 +137,36 @@ class DvdImage:
         except struct.error:
             pass  # only used to start exactly on a video unit
         return True
+
+    def _parse_streams(self, ifo: bytes) -> None:
+        """Picture format, audio tracks and subtitles, as declared for the whole title set."""
+        if len(ifo) < SECTOR or self.video:
+            return
+        first, second = ifo[0x200], ifo[0x201]
+        pal = (first >> 4) & 3 == 1
+        size = (second >> 2) & 3
+        height = 576 if pal else 480
+        self.video = {
+            "codec": "MPEG-2" if first >> 6 == 1 else "MPEG-1",
+            "standard": "PAL" if pal else "NTSC",
+            "width": (720, 704, 352, 352)[size],
+            "height": height // 2 if size == 3 else height,
+            "aspect": "16:9" if (first >> 2) & 3 == 3 else "4:3",
+        }
+
+        def _language(at: int) -> str:
+            code = ifo[at : at + 2].decode("latin-1").lower()
+            return code if re.fullmatch("[a-z]{2}", code) and code != "xx" else ""
+
+        for i in range(min(8, _u16(ifo, 0x202))):
+            at = 0x204 + i * 8
+            self.audio.append({
+                "codec": {0: "Dolby Digital", 2: "MPEG", 3: "MPEG", 4: "PCM", 6: "DTS"}.get(ifo[at] >> 5, ""),
+                "channels": (ifo[at + 1] & 7) + 1,
+                "language": _language(at + 2),
+            })
+        # Widescreen and letterbox versions of one language are listed separately
+        self.subtitles = list(dict.fromkeys(_language(0x256 + i * 6 + 2) for i in range(min(32, _u16(ifo, 0x254)))))
 
     def _parse_programs(self, ifo: bytes) -> list[Program]:
         table = _u32(ifo, 0xCC) * SECTOR

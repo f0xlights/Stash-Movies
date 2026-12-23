@@ -1,4 +1,4 @@
-# StashMovies Lite
+# <img src="web/logo.svg" width="32" alt=""> Stash-Movies
 
 A lightweight, **Stash-inspired full-movie organizer** built for large libraries of `.mp4` files and full DVD disc images (`.iso`, `.img`, `.bin`, `.mds`). Preview images are small, created only for the discs you open, and can be turned off.
 
@@ -23,8 +23,8 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | Screen | What it includes |
 | --- | --- |
 | **Movies** | Clean poster grid or compact table view, format filters (`All`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), extension filters (`.ISO`, `.IMG`, `.BIN`, `.MDS`, `.MP4`), `2 Discs` badges, and sorting. |
-| **Movie Detail** *(full-page Stash-style)* | Source switcher (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages), clickable tags, `File Info` tab, and `Edit & Scrape` tab. |
-| **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts and `DVD9 / DVD5 / MP4` breakdown; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
+| **Movie Detail** *(full-page Stash-style)* | Source switcher next to the title (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages) with their own tags, clickable tags, a `File Info` tab with length, picture format, audio and subtitle languages read from the disc, and an `Edit & Scrape` tab. |
+| **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
 | **Wishlist** | Movies you do not own yet, organized like the others: search, pick one, and it is added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
 | **Collections** | Series with the volumes you own and the missing ones, which can be added to the Wishlist together, and studios. |
@@ -41,7 +41,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 1. Go to **Docker** → **Add Container**.
 2. Fill in the main fields:
-   - **Name:** `StashMovies-Lite`
+   - **Name:** `Stash-Movies`
    - **Repository:** `ghcr.io/f0xlights/stash-movies:latest`
    - **Network Type:** `Bridge`
    - **WebUI:** `http://[IP]:[PORT:9998]/`
@@ -57,9 +57,9 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 1. Copy [`unraid/stash-movies.xml`](unraid/stash-movies.xml) to:
    ```text
-   /boot/config/plugins/dockerMan/templates-user/my-StashMovies-Lite.xml
+   /boot/config/plugins/dockerMan/templates-user/my-Stash-Movies.xml
    ```
-2. Open **Docker** → **Add Container** → select **StashMovies-Lite** from the template dropdown → click **Apply**.
+2. Open **Docker** → **Add Container** → select **Stash-Movies** from the template dropdown → click **Apply**.
 
 ### Method C — Docker Compose
 
@@ -82,7 +82,7 @@ services:
 
 DVDs are converted to H.264 while they play. To do that on an Intel iGPU instead of the CPU:
 
-1. On Unraid, open **Docker** → **StashMovies-Lite** → **Edit** → **Add another Path, Port, Variable, Label or Device**.
+1. On Unraid, open **Docker** → **Stash-Movies** → **Edit** → **Add another Path, Port, Variable, Label or Device**.
 2. Choose **Device**, enter `/dev/dri` as the value, and click **Apply**.
 3. Play a DVD. The player shows `iGPU` or `CPU` next to the time, and **Tasks & Logs** gives the reason when the iGPU cannot be used.
 
@@ -104,8 +104,8 @@ Add the device only if `/dev/dri` exists on the server, otherwise the container 
 
 After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Scraper & Scan → Automation** has the settings: automatic scraping, scheduled scans, and cover sources.
 
-- Only empty fields are filled in. Titles and years from your files are kept, and movies marked **Organized** are skipped.
-- Volumes of a series are written in one way: `Title 2` becomes `Title #2` when other volumes have the `#`. File names are not changed.
+- Only empty fields are filled in. Titles and years from your files are kept, except for the `#` before a volume number, which is written as on the site. Movies marked **Organized** are skipped.
+- Volumes that no site has recognized yet are written like the rest of their series: `Title #2` becomes `Title 2` when the recognized volumes have no `#`, and the other way round. Missing volumes added to the Wishlist follow the same rule, then take the title of the site. File names are not changed.
 - Uncertain matches are never saved. They go to **Review**.
 - If a movie is not found, paste the link to its IAFD page in **Edit → Get the data from a movie page**, or in the search box of the scrape window. You see the data before it is saved.
 - Performers are recognized by their IAFD page, so two people called `Veronica` stay two entries. Use **Merge into…** if one person has two.
@@ -113,7 +113,7 @@ After each scan and at startup, the app looks up movies without metadata, then c
 - A cover is replaced by the one from a site higher in the list only if it shows the same picture. Covers you uploaded are kept, and so is a back cover you set by URL. Back covers are added when a site has them: on the movie page, hover the cover to see the back and click to enlarge it.
 - Adult Empire and AEBN are searched only through the proxy set in **Scraper & Scan → Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
-- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies can be restored from **Scraper & Scan → Backups**.
+- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies are kept. In **Scraper & Scan → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. To restore a downloaded copy, extract the `.db` file into `/config/backups` without renaming it.
 
 ---
 

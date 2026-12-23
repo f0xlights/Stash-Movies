@@ -51,7 +51,6 @@ function createDvdPlayer(file) {
       <div class="row wrap gap-sm" style="justify-content:center">
         <button type="button" class="btn btn-primary" data-play>Play Main Feature in Browser</button>
         <a class="btn btn-secondary" href="/api/files/${file.id}/playlist.m3u">Open Full Disc (VLC / M3U)</a>
-        <button type="button" class="btn btn-secondary" data-copy>Copy Path</button>
       </div>
     </div>`);
   const instance = { key: file.id, el, stop: () => {} };
@@ -62,10 +61,6 @@ function createDvdPlayer(file) {
   frame.onload = () => el.querySelector(".disc-player")?.prepend(frame);
   frame.src = `/api/files/${file.id}/poster.jpg`;
 
-  el.querySelector("[data-copy]").onclick = () => {
-    navigator.clipboard?.writeText(file.path).catch(() => {});
-    toast(`Copied: ${file.path}`);
-  };
   const playBtn = el.querySelector("[data-play]");
   playBtn.onclick = async () => {
     playBtn.disabled = true;

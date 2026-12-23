@@ -1,4 +1,4 @@
-"""HTTP server & REST API for StashMovies Lite."""
+"""HTTP server & REST API for Stash-Movies."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ import mimetypes
 import os
 import re
 import shutil
+import tempfile
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import identify, net
+from . import APP_NAME, __version__, identify, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
@@ -41,6 +42,7 @@ from .transcode import (
     gpu_args,
     preview_file,
     previews_enabled,
+    probe_file,
     stream_mp4,
 )
 
@@ -217,6 +219,23 @@ class Handler(BaseHTTPRequestHandler):
             "sprite": {"cols": SPRITE_COLS, "rows": SPRITE_ROWS},
         }
 
+    @staticmethod
+    def _file_info(mf: dict[str, Any], fp: Path) -> dict[str, Any]:
+        """Length, picture, audio and subtitles, read from the file itself."""
+        if mf["disc_type"] == "MP4":
+            return probe_file(fp)
+        disc = open_disc(fp)
+        image = disc.image
+        return {
+            "error": disc.error if not image else ("" if image.video else "The details of this disc cannot be read"),
+            "duration": image.duration if image else 0,
+            "episodes": len(image.programs) if image else 0,
+            "encrypted": bool(image and image.encrypted),
+            "video": image.video if image else None,
+            "audio": image.audio if image else [],
+            "subtitles": image.subtitles if image else [],
+        }
+
     def _send_preview(self, mf: dict[str, Any], fp: Path, kind: str) -> None:
         image = None
         duration = 0.0
@@ -387,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # API routes
         if path == "/api/health":
-            return self._send_json({"ok": True, "media_dir": str(self.server.media_dir), "ffmpeg": bool(shutil.which("ffmpeg"))})
+            return self._send_json({"ok": True, "name": APP_NAME, "version": __version__, "media_dir": str(self.server.media_dir), "ffmpeg": bool(shutil.which("ffmpeg"))})
 
         if path == "/api/movies":
             movies = self.server.db.list_movies(
@@ -468,6 +487,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/backups":
             return self._send_json({"items": self.server.db.list_backups()})
 
+        if path == "/api/backups/download":
+            with tempfile.TemporaryDirectory() as folder:
+                archive = self.server.db.zip_backup(q("name"), Path(folder))
+                if not archive:
+                    return self._send_json({"error": "Backup not found"}, 404)
+                return self._serve_file(archive, content_type="application/zip", as_attachment=True)
+
         if path == "/api/folders":
             return self._send_json({"media_dir": str(self.server.media_dir), "items": self.server.db.list_folders()})
 
@@ -543,13 +569,15 @@ class Handler(BaseHTTPRequestHandler):
                 start_sec = 0.0
             return self._stream_dvd(mf, fp, start_sec)
 
-        m = re.fullmatch(r"/api/files/(\d+)/(playback|poster\.jpg|sprite\.jpg)", path)
+        m = re.fullmatch(r"/api/files/(\d+)/(playback|info|poster\.jpg|sprite\.jpg)", path)
         if m:
             found = self._movie_file(int(m.group(1)))
             if not found:
                 return None
             if m.group(2) == "playback":
                 return self._send_json(self._playback_info(*found))
+            if m.group(2) == "info":
+                return self._send_json(self._file_info(*found))
             return self._send_preview(*found, kind=m.group(2).removesuffix(".jpg"))
 
         m = re.fullmatch(r"/api/files/(\d+)/playlist\.m3u", path)
@@ -617,6 +645,14 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/backups":
             return self._send_json({"name": self.server.db.backup()}, 201)
+
+        if path == "/api/backups/delete":
+            names = body.get("names")
+            if not isinstance(names, list) or not names:
+                return self._send_json({"error": "No backups selected"}, 400)
+            deleted = self.server.db.delete_backups([str(n) for n in names])
+            log("INFO", "backup", f"Deleted {deleted} backup(s)")
+            return self._send_json({"deleted": deleted})
 
         if path == "/api/backups/restore":
             try:
@@ -738,11 +774,7 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/movies/(\d+)/performers", path)
         if m:
-            updated = self.server.db.add_movie_performer(
-                int(m.group(1)),
-                str(body.get("name") or ""),
-                str(body.get("role") or ""),
-            )
+            updated = self.server.db.add_movie_performer(int(m.group(1)), str(body.get("name") or ""))
             return self._send_json(updated, 200 if updated else 400)
 
         m = re.fullmatch(r"/api/movies/(\d+)/cover-from-url", path)
@@ -850,6 +882,13 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_json()
         except Exception:
             return self._send_json({"error": "Invalid JSON body"}, 400)
+
+        m = re.fullmatch(r"/api/movies/(\d+)/performers/(\d+)", path)
+        if m:
+            if not isinstance(body.get("tags"), list):
+                return self._send_json({"error": "Tags are required"}, 400)
+            updated = self.server.db.set_cast_tags(int(m.group(1)), int(m.group(2)), body["tags"])
+            return self._send_json(updated or {"error": "Not in the cast"}, 200 if updated else 404)
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
         if m:

@@ -1,10 +1,11 @@
-"""Entrypoint for StashMovies Lite."""
+"""Entrypoint for Stash-Movies."""
 
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+from . import APP_NAME, __version__
 from .autoscrape import start_scheduler
 from .db import Database
 from .logger import persist_to
@@ -20,7 +21,7 @@ def main() -> None:
     db = Database(config_dir)
     persist_to(config_dir)
     server = AppServer((host, port), db=db, media_dir=media_dir)
-    print(f"StashMovies Lite listening on http://{host}:{port} (config={config_dir}, media={media_dir})", flush=True)
+    print(f"{APP_NAME} {__version__} listening on http://{host}:{port} (config={config_dir}, media={media_dir})", flush=True)
     start_scheduler(db, server.scraper)
     try:
         server.serve_forever()

@@ -15,6 +15,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -339,7 +340,7 @@ class AutoScrapeTests(AutoScrapeCase):
         task = self._wait(self.scraper.start())
         movie = self.db.get_movie(mid)
         self.assertEqual((task["status"], task["done"], task["total"]), ("done", 1, 1))
-        self.assertEqual((movie["title"], movie["year"]), ("Shift #2", 2005))
+        self.assertEqual((movie["title"], movie["year"]), ("Shift 2", 2005))  # the # follows the site
         self.assertEqual((movie["scraper_id"], movie["studio"], movie["director"]), ("http://iafd/2", "Site Studio", "Typed By Hand"))
         self.assertEqual(movie["tags"], ["Cum Swallowing", "DP"])
         self.assertEqual(movie["match_status"], "matched")
@@ -452,6 +453,22 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertTrue(self.db.get_movie(mid)["poster_url"].startswith("/assets/posters/"))
         self.assertEqual(self.db.remote_covers(), [])
 
+    def test_backups_are_downloaded_and_deleted(self) -> None:
+        self._add("Plain", 2000)
+        names = [self.db.backup() for _ in range(3)]
+        url = f"http://127.0.0.1:{self.server.server_port}/api/backups/download?name="
+        with urllib.request.urlopen(url + names[0], timeout=10) as res:
+            self.assertIn(names[0].replace(".db", ".zip"), res.headers["Content-Disposition"])
+            with zipfile.ZipFile(io.BytesIO(res.read())) as archive:
+                self.assertEqual(archive.namelist(), [names[0]])
+                self.assertEqual(archive.read(names[0]), (self.db.backups_dir / names[0]).read_bytes())
+        self.assertEqual(self._request("GET", "/api/backups/download?name=../stash_movies.db")[0], 404)
+        self.assertEqual(self._request("POST", "/api/backups/delete", {"names": []})[0], 400)
+        res = self._request("POST", "/api/backups/delete", {"names": [*names[:2], "../stash_movies.db"]})
+        self.assertEqual(res, (200, {"deleted": 2}))
+        self.assertEqual([b["name"] for b in self.db.list_backups()], names[2:])
+        self.assertTrue((self.db.backups_dir.parent / "stash_movies.db").exists())
+
     def test_backup_and_restore(self) -> None:
         mid = self._add("Shift #2", 2005)
         name = self._request("POST", "/api/backups", {})[1]["name"]
@@ -496,7 +513,7 @@ class AutoScrapeTests(AutoScrapeCase):
         wish = self._wish()[1]
         self.assertEqual(self._add("Shift #2", 2005), wish["id"])
         movie = self.db.get_movie(wish["id"])
-        self.assertEqual((movie["title"], movie["wanted"], movie["studio"]), ("Shift #2", "", "Site Studio"))
+        self.assertEqual((movie["title"], movie["wanted"], movie["studio"]), ("Shift 2", "", "Site Studio"))
         self.assertEqual(self._request("GET", "/api/movies?wishlist=1")[1]["items"], [])
 
     def test_file_without_a_year_also_fulfils_a_wish(self) -> None:
@@ -558,7 +575,7 @@ class AutoScrapeTests(AutoScrapeCase):
         _, res = self._request("POST", "/api/wishlist/bulk", {"titles": titles})
         self.assertEqual(res["added"], 2)
         self._wait(get_tasks(1)[0]["id"])
-        third = next(m for m in self.db.list_movies(wishlist=True) if m["title"] == "Shift #3")
+        third = next(m for m in self.db.list_movies(wishlist=True) if m["title"] == "Shift 3")
         self.assertEqual((third["year"], third["studio"]), (2003, "Site Studio"))
         self.assertEqual(self.db.list_series()[0]["wanted"], [2, 3])
 
@@ -594,8 +611,45 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual(titles()[0], "Shaft 3")
 
     def test_unify_keeps_both_when_both_spellings_exist(self) -> None:
-        self._add("Shift 2", 2000), self._add("Shift #2", 2000)
+        self._add("Shift 2", 2000)
+        self.db.update_movie(self._add("Other", 2000), {"title": "Shift #2"})
         self.assertEqual(self.db.unify_series_titles(), 0)
+
+    def _found(self, title: str, year: int) -> int:
+        mid = self._add(title, year)
+        self.db.update_movie(mid, {"scraper_source": "IAFD", "scraper_id": f"http://iafd/{title}"})
+        return mid
+
+    def test_unify_follows_the_spelling_of_the_site(self) -> None:
+        self._found("Shift 1", 2001), self._found("Shift 2", 2002)
+        wish = self.db.add_wish("Shift #3", None, "Any DVD", "Medium", "")
+        self.assertEqual(self.db.unify_series_titles(), 1)
+        self.assertEqual(self.db.get_movie(wish)["title"], "Shift 3")
+        self.assertEqual(sorted(m["title"] for m in self.db.list_movies()), ["Shift 1", "Shift 2"])
+
+    def test_missing_volumes_are_written_like_the_owned_ones(self) -> None:
+        self._found("Shift 1", 2001), self._found("Shift 3", 2003)
+        self._add("Night #1", 2001), self._add("Night #3", 2003)
+        self.assertEqual({s["name"]: s["prefix"] for s in self.db.list_series()}, {"Shift": "", "Night": "#"})
+
+    def test_another_file_joins_a_movie_renamed_like_on_the_site(self) -> None:
+        mid = self._found("Shift 2", 2002)
+        self.assertEqual(self._add("Shift #2", 2002), mid)
+        info = {"path": "/media/remake.iso", "ext": "ISO", "size_bytes": 1, "disc_type": "DVD5"}
+        self.assertNotEqual(self.db.upsert_movie_with_file("Shift #2", 2015, info)[0], mid)
+
+    def test_wishes_saved_with_a_hash_get_the_title_of_the_site(self) -> None:
+        self._found("Shift 1", 2001), self._found("Shift 3", 2003)
+        wish = self.db.add_wish("Shift #2", 2002, "Any DVD", "Medium", "Missing from series")
+        self.db.update_movie(wish, {"scraper_source": "IAFD", "scraper_id": "http://iafd/2"})
+        self.db.set_match(wish, match_status="matched", scraped_at="2020")
+        with self.db.connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = 'wish_titles_fixed'")
+        self.db._init_schema()
+        self.sites["iafd"] = [{"title": "Shift 2", "year": 2002, "scraper_id": "http://iafd/2"}]
+        self._wait(self.scraper.start())
+        self.assertEqual((self.db.get_movie(wish)["title"], self.db.get_movie(wish)["wanted"]), ("Shift 2", "Any DVD"))
+        self.assertEqual(self.db.list_series()[0]["wanted"], [2])
 
     def test_movies_and_performers_come_in_pages(self) -> None:
         cast = [{"name": f"Person {n:02}", "gender": "Woman" if n % 2 else "MALE", "country": "Italy" if n < 4 else ""} for n in range(10)]
@@ -604,11 +658,27 @@ class AutoScrapeTests(AutoScrapeCase):
         page = self._request("GET", "/api/movies?per_page=2&page=3")[1]
         self.assertEqual((page["total"], [m["title"] for m in page["items"]]), (5, ["Shift #5"]))
         page = self._request("GET", "/api/performers?per_page=3&page=2&sort=movies")[1]
-        self.assertEqual((page["total"], [(p["name"], p["movie_count"], p["dvd5"]) for p in page["items"]]),
-                         (10, [("Person 03", 4, 4), ("Person 04", 3, 3), ("Person 05", 3, 3)]))
+        self.assertEqual((page["total"], [(p["name"], p["movie_count"]) for p in page["items"]]),
+                         (10, [("Person 03", 4), ("Person 04", 3), ("Person 05", 3)]))
         self.assertEqual((page["genders"], page["countries"]), (["Female", "Male"], ["Italy"]))
         self.assertEqual(self._request("GET", "/api/performers?gender=Female&country=Italy")[1]["total"], 2)
         self.assertEqual(self._request("GET", "/api/performers?min_movies=5&search=person")[1]["total"], 2)
+
+    def test_tags_of_one_performer_in_a_movie(self) -> None:
+        mid = self._add("Shift #1", 2000)
+        self.db.update_movie(mid, {"tags": ["Bald"], "performers": [{"name": "Some One"}, {"name": "Other One"}]})
+        one, other = (p["id"] for p in self.db.get_movie(mid)["performers"])
+        url = f"/api/movies/{mid}/performers/{one}"
+        movie = self._request("PATCH", url, {"tags": ["bald", "Swallow", "New"]})[1]
+        self.assertEqual([p["tags"] for p in movie["performers"]], [["Bald", "Cum Swallowing", "New"], []])
+        self.assertEqual(movie["tags"], ["Bald", "Cum Swallowing", "New"])
+        movie = self._request("PATCH", url, {"tags": ["New"]})[1]
+        self.assertEqual((movie["performers"][0]["tags"], movie["tags"]), (["New"], ["Bald", "Cum Swallowing", "New"]))
+        self.assertEqual(self.db.add_movie_performer(mid, "Some One")["performers"][0]["tags"], ["New"])
+        self.assertEqual(self._request("PATCH", f"/api/movies/{mid}/performers/9999", {"tags": []})[0], 404)
+        self.db.remove_movie_performer(mid, other)
+        self.db.merge_performers(one, other)
+        self.assertEqual(self.db.get_movie(mid)["performers"][0]["tags"], ["New"])
 
     def test_movies_not_found_are_in_review_until_handled(self) -> None:
         missing, no_cover = self._add("Unknown", 2001), self._add("Shift #2", 2005)

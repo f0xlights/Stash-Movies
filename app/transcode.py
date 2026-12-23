@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import json
 import os
 import re
 import select
@@ -14,6 +15,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from .dvd import DvdImage
 from .logger import log
@@ -254,3 +256,31 @@ def prune_previews(folder: Path, file_ids: set[int]) -> None:
         m = re.match(r"(\d+)-(?:poster|sprite)-", item.name)
         if m and int(m.group(1)) not in file_ids:
             item.unlink(missing_ok=True)
+
+
+# ---------- File details ----------
+def probe_file(path: Path) -> dict[str, Any]:
+    """Length, picture, audio and subtitles of a video file, in the form used for discs."""
+    info: dict[str, Any] = {"error": "", "duration": 0, "episodes": 1, "encrypted": False, "video": None, "audio": [], "subtitles": []}
+    cmd = ["ffprobe", "-v", "error", "-of", "json", "-show_format", "-show_streams", str(path)]
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        data = json.loads(proc.stdout or b"{}")
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = {}
+    for s in data.get("streams", []):
+        codec = str(s.get("codec_name") or "").upper()
+        language = str((s.get("tags") or {}).get("language") or "")
+        language = "" if language == "und" else language
+        if s.get("codec_type") == "video" and not info["video"] and not (s.get("disposition") or {}).get("attached_pic"):
+            info["video"] = {"codec": codec, "standard": "", "width": s.get("width"), "height": s.get("height"),
+                             "aspect": s.get("display_aspect_ratio") or ""}
+        elif s.get("codec_type") == "audio":
+            info["audio"].append({"codec": codec, "channels": s.get("channels") or 0, "language": language})
+        elif s.get("codec_type") == "subtitle":
+            info["subtitles"].append(language)
+    if not info["video"]:
+        info["error"] = "The details of this file cannot be read"
+    else:
+        info["duration"] = float((data.get("format") or {}).get("duration") or 0)
+    return info

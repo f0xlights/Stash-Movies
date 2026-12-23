@@ -8,7 +8,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 ## How It Works
 
-1. **Mount `/media` once (read-only)** — Inside **Scraper & Scan**, use the built-in folder browser to select **only** the subfolders you want indexed. Everything else in `/media` is ignored.
+1. **Mount `/media` once (read-only)** — Inside **Settings → Library**, use the built-in folder browser to select **only** the subfolders you want indexed. Everything else in `/media` is ignored.
 2. **Fast zero-bloat scanning** — Parses movie title, year, and multi-disc labels (`Disc 1`, `Disc 2`, `Extras`) directly from filenames, grouping multiple discs and paired copies (`DVD + MP4`) under a **single movie entry**. `Part 2` is read as part of the title, so sequels stay separate. Files deleted from disk are removed on the next scan, except when their folder is missing, unreadable, or empty (for example, an unmounted share).
 3. **Automatic `DVD9` / `DVD5` detection** — Reads ISO-9660/UDF headers and payload size (`> 4.70 GB → DVD9`, otherwise `DVD5`) and automatically pairs multi-file disc images (`.mds+.mdf`, `.bin+.cue`).
 4. **Hybrid playback directly from the browser**:
@@ -22,14 +22,14 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 | Screen | What it includes |
 | --- | --- |
-| **Movies** | Clean poster grid or compact table view, format filters (`All`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), extension filters (`.ISO`, `.IMG`, `.BIN`, `.MDS`, `.MP4`), `2 Discs` badges, and sorting. |
-| **Movie Detail** *(full-page Stash-style)* | Source switcher next to the title (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages) with their own tags, clickable tags, a `File Info` tab with length, picture format, audio and subtitle languages read from the disc, and an `Edit & Scrape` tab. |
+| **Movies** | Clean poster grid or compact table view, format filters (`All`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), a **Filters** panel (several tags at once, performer, studio, missing data, Organized, file type), `2 Discs` badges, sorting, also by clicking the table columns, and **Select** to identify, tag or mark several movies. |
+| **Movie Detail** *(full-page Stash-style)* | Source switcher next to the title (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages) with their own tags, clickable tags, a `File Info` tab with length, picture format, audio and subtitle languages read from the disc, and an `Edit & Scrape` tab. **‹ ›** go through the list the movie was opened from. |
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
 | **Wishlist** | Movies you do not own yet, organized like the others: search, pick one, and it is added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
-| **Collections** | Series with the volumes you own and the missing ones, which can be added to the Wishlist together, and studios. |
-| **Tags** | Clickable tag index populated from scrapers to filter your library instantly. |
-| **Scraper & Scan** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |
+| **Collections** | Series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together, and studios. |
+| **Tags** | Clickable tag index populated from scrapers to filter your library instantly. Find, merge and delete tags. |
+| **Settings** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |
 
 ---
 
@@ -93,27 +93,28 @@ Add the device only if `/dev/dri` exists on the server, otherwise the container 
 ## First-Run Setup
 
 1. Open `http://<UNRAID_IP>:9998`.
-2. Go to **Scraper & Scan**.
+2. Go to **Settings → Library**.
 3. Click **Browse /media** and add only the movie subfolders you want indexed.
-4. *(Optional)* Paste your **TMDB** / **OMDb** API keys inside the scraper rows (saved in SQLite under `/config`), or add external YAML / Stash-Box / CLI / JSON API scrapers, then click **Test**.
+4. *(Optional)* Paste your **TMDB** / **OMDb** API keys inside the scraper rows of **Settings → Scrapers** (saved in SQLite under `/config`), or add external YAML / Stash-Box / CLI / JSON API scrapers, then click **Test**.
 5. Click **Scan**.
 
 ---
 
 ## Automation
 
-After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Scraper & Scan → Automation** has the settings: automatic scraping, scheduled scans, and cover sources.
+After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Settings → Library** has the switch for automatic scraping and the schedule for scans, **Settings → Covers & Proxy** the cover sites.
 
 - Only empty fields are filled in. Titles and years from your files are kept, except for the `#` before a volume number, which is written as on the site. Movies marked **Organized** are skipped.
 - Volumes that no site has recognized yet are written like the rest of their series: `Title #2` becomes `Title 2` when the recognized volumes have no `#`, and the other way round. Missing volumes added to the Wishlist follow the same rule, then take the title of the site. File names are not changed.
 - Uncertain matches are never saved. They go to **Review**.
 - If a movie is not found, paste the link to its IAFD page in **Edit → Get the data from a movie page**, or in the search box of the scrape window. You see the data before it is saved.
 - Performers are recognized by their IAFD page, so two people called `Veronica` stay two entries. Use **Merge into…** if one person has two.
-- Covers come from AEBN, Adult Empire, TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. The first site in the list that has the cover is used, whatever its size. Change the order in **Scraper & Scan → Automation**: the next run then checks the covers again. There are 2 seconds between two searches on the same site. The `robots.txt` of AdultDVDMarketplace asks automated clients for 10 seconds and not to use its search, so turn it off there if you prefer.
+- Covers come from AEBN, Adult Empire, TPDB, jeedoo.com and AdultDVDMarketplace, and are saved in `/config`. The first site in the list that has the cover is used, whatever its size. Change the order in **Settings → Covers & Proxy**: the next run then checks the covers again. There are 2 seconds between two searches on the same site. The `robots.txt` of AdultDVDMarketplace asks automated clients for 10 seconds and not to use its search, so turn it off there if you prefer.
 - A cover is replaced by the one from a site higher in the list only if it shows the same picture. Covers you uploaded are kept, and so is a back cover you set by URL. Back covers are added when a site has them: on the movie page, hover the cover to see the back and click to enlarge it.
-- Adult Empire and AEBN are searched only through the proxy set in **Scraper & Scan → Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
+- Adult Empire and AEBN are searched only through the proxy set in **Settings → Covers & Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
-- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies are kept. In **Scraper & Scan → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. To restore a downloaded copy, extract the `.db` file into `/config/backups` without renaming it.
+- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies are kept. In **Settings → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. **Download Full Backup** makes one ZIP that also has the covers, performer photos and installed scrapers. **Restore from File…** accepts both kinds of ZIP, also on a new installation, which then only needs the same `/media` folders.
+- Covers and photos that are missing in `/config`, for example after restoring a backup without images, are downloaded again from their site. If they are no longer there, the app looks for another cover.
 
 ---
 
@@ -127,7 +128,7 @@ Works like **Identify** in Stash. Open it from **Movies → Select → Identify�
 - **Options**: mark as Organized, performer genders, movies with more than one match, and new performers with a single name. Skipped ones can get a tag of your choice.
 - Each source can have its own options, which replace the default ones.
 - Movies marked **Organized** are never changed. Uncertain matches go to **Review**.
-- The cover comes from the cover sites in **Scraper & Scan → Automation**. With **Merge**, a cover that is already there stays.
+- The cover comes from the cover sites in **Settings → Covers & Proxy**. With **Merge**, a cover that is already there stays.
 
 **Save as Default** keeps the settings for the next time. They do not change the automatic runs, which fill in only empty fields.
 
@@ -141,7 +142,7 @@ Drop Stash-compatible YAML scraper files into:
 /mnt/user/appdata/stash-movies/scrapers/
 ```
 
-Then register them in **Scraper & Scan → Add External Scraper** with type `YAML (Stash-compatible)` and path `/config/scrapers/<your-file>.yml`. You can also add:
+Then register them in **Settings → Scrapers → Add a scraper by address or file** with type `YAML (Stash-compatible)` and path `/config/scrapers/<your-file>.yml`. You can also add:
 - **Stash-Box GraphQL** endpoints (e.g. `https://example.org/graphql`)
 - **External Script / CLI** executables (JSON over stdin/stdout)
 - **HTTP JSON API** URLs with `{query}` placeholder

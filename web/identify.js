@@ -111,7 +111,7 @@ function identifySourcesHtml() {
             </div>
             ${open ? `<div class="divider-top pt-md">${identifyOptionsHtml(String(id))}</div>` : ""}
           </div>`;
-      }).join("") || `<div class="muted small">${identify.info.available.length ? "No sources. Add at least one." : "No scraper can search movies. Switch one on in Scraper & Scan, or add its API key."}</div>`}
+      }).join("") || `<div class="muted small">${identify.info.available.length ? "No sources. Add at least one." : "No scraper can search movies. Switch one on in Settings → Scrapers, or add its API key."}</div>`}
       ${unused.length ? `<div class="row wrap gap-xs">${unused.map((s) => `<button type="button" class="btn btn-secondary" data-add-source="${s.id}">+ ${esc(s.name)}</button>`).join("")}</div>` : ""}
     </div>`;
 }
@@ -136,7 +136,7 @@ function renderIdentify() {
     </section>
     <section class="stack gap-xs">
       <h4>Default options</h4>
-      <p class="muted small"><strong>Ignore</strong> never changes the field. <strong>Merge</strong> fills it in if it is empty, and adds to performers, tags and links. <strong>Overwrite</strong> replaces it when the source has a value. Covers come from your cover sites, in the order set in Scraper &amp; Scan.</p>
+      <p class="muted small"><strong>Ignore</strong> never changes the field. <strong>Merge</strong> fills it in if it is empty, and adds to performers, tags and links. <strong>Overwrite</strong> replaces it when the source has a value. Covers come from your cover sites, in the order set in Settings → Covers &amp; Proxy.</p>
       ${identifyOptionsHtml("default")}
     </section>
     <datalist id="identifyTags">${info.tags.map((t) => `<option value="${esc(t)}"></option>`).join("")}</datalist>`;

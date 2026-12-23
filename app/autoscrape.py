@@ -13,6 +13,7 @@ import time
 from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -42,6 +43,8 @@ MIN_COVER_WIDTH = 150
 MAX_FAILURES = 5  # movies in a row that no source answered for
 PAGE_GONE = "no longer exists"  # from the IAFD script
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
+
+RECOVER_IMAGES: dict[str, Any] = {"recover_images": True}  # marks a job
 
 _scan_lock = threading.Lock()
 
@@ -132,6 +135,50 @@ class AutoScraper:
                 self._worker.start()
             return tid
 
+    def recover_images(self) -> int:
+        """Queue the download of images that are missing in /config. Returns the task id."""
+        with self._cond:
+            tid = start_task("Download Missing Images", "Waiting to start", total=0, cancellable=True)
+            self._jobs.append((tid, [], RECOVER_IMAGES))
+            if not self._worker:
+                self._worker = threading.Thread(target=self._work, daemon=True)
+                self._worker.start()
+            return tid
+
+    def _recover_images(self, tid: int, prefix: str = "") -> str:
+        """Download missing images again, under the same name. Returns the result as text, empty if nothing is missing."""
+        images = self.db.missing_images()
+        saved = gone = failed = 0
+        for i, image in enumerate(images):
+            if self._stop.is_set():
+                break
+            update_task(tid, done=i, total=len(images), detail=f"{prefix}Missing images: {saved} downloaded, {gone} no longer available, {failed} failed")
+            if not str(image["url"] or "").startswith("http"):
+                self.db.forget_image(image)
+                gone += 1
+                continue
+            try:
+                data = fetch_image(image["url"])[0]
+                target = image["folder"] / Path(image["path"]).name
+                partial = target.with_name(f"{target.name}.partial")
+                partial.write_bytes(data)
+                partial.replace(target)
+                saved += 1
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code in (404, 410):
+                    self.db.forget_image(image)
+                    gone += 1
+                else:
+                    failed += 1
+            except Exception as exc:
+                failed += 1  # tried again on the next run
+                log("WARN", "cover", f"Could not download the {image['kind']} of '{image['name']}': {exc}")
+        if not images:
+            return ""
+        result = f"{saved} missing image(s) downloaded, {gone} no longer available" + (f", {failed} failed (see logs)" if failed else "")
+        log("INFO", "cover", result)
+        return result
+
     def cancel(self, task_id: int) -> bool:
         with self._cond:
             if task_id == self._current:
@@ -183,6 +230,9 @@ class AutoScraper:
         return (datetime.now(timezone.utc) - RETRY_AFTER).isoformat(timespec="seconds")
 
     def _run(self, tid: int, ids: list[int] | None, config: dict[str, Any] | None = None) -> None:
+        if config is RECOVER_IMAGES:
+            detail = self._recover_images(tid) or "No images are missing"
+            return finish_task(tid, "cancelled" if self._stop.is_set() else "done", detail)
         automatic = ids is None
         if automatic:
             ids = self.db.movies_to_scrape(self._retry_before())
@@ -753,6 +803,9 @@ class AutoScraper:
 
     # ---------- Routine work ----------
     def _maintain(self, tid: int, summary: str) -> None:
+        self._recover_images(tid, f"{summary}. ")
+        if self._stop.is_set():
+            return
         update_task(tid, detail=f"{summary}. Saving linked images")
         saved = 0
         for movie in self.db.remote_covers():

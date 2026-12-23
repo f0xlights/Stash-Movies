@@ -1,20 +1,21 @@
 /* Tag field with a searchable list, like in Stash: pick existing tags, or type a new name and press Enter. */
 
-let tagNames = null; // [{ name, count }], the most used first
+const MAX_OPTIONS = 100; // shown at once, the rest is found by typing
+const pickerNames = {}; // by address: [{ name, count }], the most used first
 
-async function loadTagNames() {
-  try { tagNames = (await api("/api/tags")).items || []; } catch (e) { tagNames = tagNames || []; }
-  return tagNames;
-}
-
-// Fills `box` with the field. onChange receives the tags after each change
-function createTagPicker(box, initial, onChange = () => {}) {
+// Fills `box` with the field. onChange receives the tags after each change.
+// The same field also chooses a studio or a performer: `url` lists the names, `max` limits how many can be chosen
+function createTagPicker(box, initial, onChange = () => {}, { url = "/api/tags", max = Infinity, create = true, noun = "tag", placeholder = "Select tags…" } = {}) {
+  const names = () => pickerNames[url];
+  const loadNames = async () => {
+    try { pickerNames[url] = (await api(url)).items || []; } catch (e) { pickerNames[url] = names() || []; }
+  };
   let tags = [...initial];
   let active = 0;
   let options = [];
   box.classList.add("tag-picker");
   box.innerHTML = `
-    <div class="tag-picker-field"><input type="text" autocomplete="off" role="combobox" aria-expanded="false" aria-label="Add a tag" /></div>
+    <div class="tag-picker-field"><input type="text" autocomplete="off" role="combobox" aria-expanded="false" aria-label="Choose a ${noun}" /></div>
     <div class="tag-picker-list hidden" role="listbox"></div>`;
   const field = box.querySelector(".tag-picker-field");
   const input = field.querySelector("input");
@@ -25,7 +26,7 @@ function createTagPicker(box, initial, onChange = () => {}) {
     field.querySelectorAll(".chip").forEach((el) => el.remove());
     input.insertAdjacentHTML("beforebegin", tags.map((t, i) => `
       <span class="chip">${esc(t)}<button type="button" data-remove="${i}" aria-label="Remove ${esc(t)}">×</button></span>`).join(""));
-    input.placeholder = tags.length ? "" : "Select tags…";
+    input.placeholder = tags.length ? "" : placeholder;
   };
 
   const close = () => { list.classList.add("hidden"); input.setAttribute("aria-expanded", "false"); };
@@ -34,25 +35,28 @@ function createTagPicker(box, initial, onChange = () => {}) {
     const typed = input.value.trim();
     const q = typed.toLowerCase();
     const starts = (t) => (t.name.toLowerCase().startsWith(q) ? 0 : 1);
-    options = (tagNames || []).filter((t) => !has(t.name) && t.name.toLowerCase().includes(q)).sort((a, b) => starts(a) - starts(b));
-    if (typed && !has(typed) && !options.some((t) => t.name.toLowerCase() === q)) options.push({ name: typed, create: true });
+    options = (names() || []).filter((t) => !has(t.name) && t.name.toLowerCase().includes(q)).sort((a, b) => starts(a) - starts(b));
+    if (create && typed && !has(typed) && !options.some((t) => t.name.toLowerCase() === q)) options.push({ name: typed, create: true });
+    const more = options.length - MAX_OPTIONS;
+    if (more > 0) options = options.slice(0, MAX_OPTIONS);
     active = Math.min(active, Math.max(0, options.length - 1));
     list.innerHTML = options.map((t, i) => `
       <button type="button" tabindex="-1" role="option" aria-selected="${i === active}" class="${i === active ? "active" : ""}" data-option="${i}">
         <span>${t.create ? `Create "${esc(t.name)}"` : esc(t.name)}</span>${t.create ? "" : `<span class="muted">${t.count}</span>`}
-      </button>`).join("") || `<div class="muted small" style="padding:8px 10px">${tagNames ? "No other tags. Type a name to create one." : "Loading…"}</div>`;
+      </button>`).join("") || `<div class="muted small" style="padding:8px 10px">${!names() ? "Loading…" : create ? `No other ${noun}s. Type a name to create one.` : "Nothing found"}</div>`;
+    if (more > 0) list.insertAdjacentHTML("beforeend", `<div class="muted small" style="padding:8px 10px">${more} more. Type to find them.</div>`);
     list.classList.remove("hidden");
     input.setAttribute("aria-expanded", "true");
     list.querySelector(".active")?.scrollIntoView({ block: "nearest" });
   };
 
   const change = (next) => { tags = next; drawTags(); onChange([...tags]); };
-  const add = (names) => {
-    const fresh = names.map((n) => n.trim()).filter((n, i, all) => n && !has(n) && all.findIndex((x) => x.trim().toLowerCase() === n.toLowerCase()) === i);
+  const add = (added) => {
+    const fresh = added.map((n) => n.trim()).filter((n, i, all) => n && !has(n) && all.findIndex((x) => x.trim().toLowerCase() === n.toLowerCase()) === i);
     input.value = "";
     active = 0;
-    if (fresh.length) change([...tags, ...fresh.map((n) => (tagNames || []).find((t) => t.name.toLowerCase() === n.toLowerCase())?.name || n)]);
-    drawList();
+    if (fresh.length) change([...(max === 1 ? [] : tags), ...fresh.map((n) => (names() || []).find((t) => t.name.toLowerCase() === n.toLowerCase())?.name || n)].slice(0, max));
+    if (max === 1) close(); else drawList();
   };
 
   // Keeps the focus in the field while its buttons are used
@@ -64,11 +68,11 @@ function createTagPicker(box, initial, onChange = () => {}) {
     else if (option) add([options[Number(option.dataset.option)].name]);
     else if (list.classList.contains("hidden")) drawList();
   };
-  input.onfocus = () => { drawList(); loadTagNames().then(() => { if (document.activeElement === input) drawList(); }); };
-  input.onblur = close;
+  input.onfocus = () => { drawList(); loadNames().then(() => { if (document.activeElement === input) drawList(); }); };
+  input.onblur = () => { if (!create) input.value = ""; close(); };
   input.oninput = () => {
     active = 0;
-    if (input.value.includes(",")) add(input.value.split(","));
+    if (max > 1 && create && input.value.includes(",")) add(input.value.split(","));
     else drawList();
   };
   input.onkeydown = (e) => {
@@ -81,7 +85,8 @@ function createTagPicker(box, initial, onChange = () => {}) {
       e.preventDefault(); // or the form would be saved
       if (open && options[active]) add([options[active].name]);
     } else if (e.key === "Escape") {
-      if (open) close(); else input.blur();
+      if (open) { e.preventDefault(); close(); } // the window around it stays open
+      else input.blur();
     } else if (e.key === "Backspace" && !input.value && tags.length) {
       change(tags.slice(0, -1));
       drawList();
@@ -91,7 +96,7 @@ function createTagPicker(box, initial, onChange = () => {}) {
   return {
     input,
     // A name that was typed but not confirmed counts too
-    value: () => { const typed = input.value.trim(); return typed && !has(typed) ? [...tags, typed] : [...tags]; },
+    value: () => { const typed = input.value.trim(); return create && typed && !has(typed) ? [...(max === 1 ? [] : tags), typed] : [...tags]; },
   };
 }
 

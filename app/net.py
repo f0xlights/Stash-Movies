@@ -19,7 +19,7 @@ _proxy: dict[str, Any] = dict(DEFAULT_PROXY)
 
 class ProxyRequired(RuntimeError):
     def __init__(self) -> None:
-        super().__init__("This site needs a proxy. Set one up in Scraper & Scan")
+        super().__init__("This site needs a proxy. Set one up in Settings, under Covers & Proxy")
 
 
 def configure(proxy: dict[str, Any]) -> None:

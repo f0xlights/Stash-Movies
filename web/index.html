@@ -25,6 +25,7 @@
           <path d="m21 21-4.3-4.3"></path>
         </svg>
         <input id="searchInput" type="text" placeholder="Search movies, performers, studios, tags, filename..." />
+        <button type="button" class="search-clear hidden" aria-label="Clear the search">×</button>
       </div>
 
       <div class="header-actions">
@@ -42,7 +43,7 @@
         <button data-tab="performers" class="tab-btn">Performers</button>
         <button data-tab="tags" class="tab-btn">Tags</button>
         <button data-tab="tasks" class="tab-btn">Tasks &amp; Logs</button>
-        <button data-tab="settings" class="tab-btn">Scraper &amp; Scan</button>
+        <button data-tab="settings" class="tab-btn">Settings</button>
       </nav>
     </div>
     <div id="taskBar" class="task-bar hidden" role="status"></div>
@@ -55,6 +56,7 @@
         <path d="m21 21-4.3-4.3"></path>
       </svg>
       <input id="searchInputMobile" type="text" placeholder="Search movies, performers, tags..." />
+        <button type="button" class="search-clear hidden" aria-label="Clear the search">×</button>
     </div>
   </div>
 
@@ -286,6 +288,20 @@
   </div>
 
   <!-- Clear Database Confirmation Modal -->
+  <div id="bulkTagsModal" class="modal-backdrop hidden">
+    <form id="bulkTagsForm" class="modal-card modal-sm" style="overflow:visible">
+      <div class="modal-head">
+        <h3 id="bulkTagsTitle">Edit Tags</h3>
+        <button type="button" id="closeBulkTagsModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <div class="field"><span>Add</span><div id="bulkTagsAdd"></div></div>
+      <div class="field"><span>Remove</span><div id="bulkTagsRemove"></div></div>
+      <div class="row justify-end gap-sm pt-md divider-top">
+        <button type="submit" class="btn btn-primary">Save</button>
+      </div>
+    </form>
+  </div>
+
   <div id="clearDbModal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">
       <div class="modal-head">

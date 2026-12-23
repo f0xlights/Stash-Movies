@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import mimetypes
 import os
@@ -9,6 +10,7 @@ import re
 import shutil
 import tempfile
 import urllib.parse
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -104,6 +106,22 @@ def _checked_proxy(body: dict[str, Any], saved: dict[str, Any]) -> dict[str, Any
     }
 
 
+class _Download(io.RawIOBase):
+    """Response body as a file, in chunks if the client supports them."""
+
+    def __init__(self, wfile: Any, chunked: bool) -> None:
+        self._wfile, self._chunked = wfile, chunked
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Any) -> int:
+        size = len(data)
+        if size:
+            self._wfile.write(b"%x\r\n%b\r\n" % (size, bytes(data)) if self._chunked else data)
+        return size
+
+
 class AppServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -188,6 +206,82 @@ class Handler(BaseHTTPRequestHandler):
                 if not buf:
                     break
                 self.wfile.write(buf)
+
+    # ---------- Backups ----------
+    def _send_full_backup(self) -> None:
+        """Send the zip file while it is written, because a second copy of all images may not fit on the disk."""
+        chunked = self.request_version == "HTTP/1.1"
+        if chunked:  # lets the browser notice an interrupted download
+            self.protocol_version = "HTTP/1.1"
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="stash_movies_full_{datetime.now():%Y%m%d-%H%M%S}.zip"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        out = io.BufferedWriter(_Download(self.wfile, chunked), 256 * 1024)
+        try:
+            self.server.db.write_full_backup(out)
+            out.flush()
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+            log("INFO", "backup", "Full backup downloaded")
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the download was cancelled
+        except Exception as exc:
+            log("ERROR", "backup", f"The full backup is not complete: {exc}")
+
+    @staticmethod
+    def _check_idle() -> None:
+        running = [t["name"] for t in get_tasks() if t["status"] == "running"]
+        if running:
+            raise ValueError(f"{running[0]} is running. Wait until it ends, or stop it, and try again")
+
+    def _after_restore(self) -> int:
+        """Returns the number of images that are missing, and starts their download."""
+        self.server.db.apply_proxy()
+        missing = len(self.server.db.missing_images())
+        if missing:
+            self.server.scraper.recover_images()
+        return missing
+
+    def _restore_upload(self) -> None:
+        # Other websites cannot send this type without the browser asking first
+        if self.headers.get("Content-Type") != "application/octet-stream":
+            return self._send_json({"error": "Send the backup as application/octet-stream"}, 415)
+        db = self.server.db
+        left = _int(self.headers.get("Content-Length") or "")
+        if left <= 0:
+            return self._send_json({"error": "The file is empty"}, 400)
+        db.backups_dir.mkdir(parents=True, exist_ok=True)
+        fits = left < shutil.disk_usage(db.backups_dir).free
+        fd, name = tempfile.mkstemp(".partial", "upload-", db.backups_dir)
+        upload = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                while left:
+                    data = self.rfile.read(min(1024 * 1024, left))
+                    if not data:
+                        return None  # the upload was cancelled
+                    left -= len(data)
+                    if fits:  # otherwise read to the end, or the browser would not show the answer
+                        f.write(data)
+            if not fits:
+                raise ValueError("There is not enough free space in /config")
+            self._check_idle()
+            res = db.restore_file(upload)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 400)
+        except OSError as exc:
+            log("ERROR", "backup", f"Restoring the uploaded backup failed: {exc}")
+            return self._send_json({"error": f"The backup could not be restored: {exc}"}, 500)
+        finally:
+            upload.unlink(missing_ok=True)
+        log("INFO", "backup", f"Restored an uploaded backup with {res['files']} image and scraper file(s). The previous data was saved as {res['previous']}")
+        return self._send_json({**res, "missing_images": self._after_restore()})
 
     # ---------- DVD playback ----------
     def _movie_file(self, file_id: int) -> tuple[dict[str, Any], Path] | None:
@@ -413,14 +507,17 @@ class Handler(BaseHTTPRequestHandler):
                 search=q("search"),
                 fmt=q("format", "ALL"),
                 ext=q("ext", "ALL"),
-                tag=q("tag"),
+                tags=[t for t in qs.get("tag", []) if t],
                 performer=q("performer"),
                 organized=q("organized", "ALL"),
                 sort=q("sort", "title"),
                 studio=q("studio"),
                 missing=q("missing").upper(),
                 wishlist=q("wishlist") == "1",
+                reverse=q("reverse") == "1",
             )
+            if q("ids") == "1":  # to go from one movie to the next
+                return self._send_json({"ids": [m["id"] for m in movies]})
             total, per_page = len(movies), _int(q("per_page"))
             if per_page:
                 pages = max(1, -(-total // per_page))
@@ -432,6 +529,9 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             movie = self.server.db.get_movie(int(m.group(1)))
             return self._send_json(movie, 200 if movie else 404)
+
+        if path == "/api/performers/names":
+            return self._send_json({"items": self.server.db.performer_names()})
 
         if path == "/api/performers":
             return self._send_json(
@@ -485,7 +585,11 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/backups":
-            return self._send_json({"items": self.server.db.list_backups()})
+            db = self.server.db
+            return self._send_json({"items": db.list_backups(), "full_size": db.full_backup_size(), "missing_images": len(db.missing_images())})
+
+        if path == "/api/backups/full":
+            return self._send_full_backup()
 
         if path == "/api/backups/download":
             with tempfile.TemporaryDirectory() as folder:
@@ -618,6 +722,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if path == "/api/backups/upload":
+            return self._restore_upload()
         try:
             body = self._read_json()
         except Exception:
@@ -654,14 +760,17 @@ class Handler(BaseHTTPRequestHandler):
             log("INFO", "backup", f"Deleted {deleted} backup(s)")
             return self._send_json({"deleted": deleted})
 
+        if path == "/api/images/recover":
+            return self._send_json({"task_id": self.server.scraper.recover_images()}, 202)
+
         if path == "/api/backups/restore":
             try:
+                self._check_idle()
                 previous = self.server.db.restore_backup(str(body.get("name") or ""))
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
-            self.server.db.apply_proxy()
             log("INFO", "backup", f"Restored {body['name']}. The previous data was saved as {previous}")
-            return self._send_json({"restored": body["name"], "previous": previous})
+            return self._send_json({"restored": body["name"], "previous": previous, "missing_images": self._after_restore()})
 
         if path == "/api/performers/delete-unused":
             log("INFO", "backup", f"Database saved as {self.server.db.backup()}")
@@ -670,6 +779,10 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/movies/(\d+)/review", path)
         if m:
             return self._review_movie(int(m.group(1)), body)
+
+        if path == "/api/movies/bulk-tags":
+            ids = [int(i) for i in (body.get("ids") or [])]
+            return self._send_json({"updated": self.server.db.bulk_edit_tags(ids, body.get("add") or [], body.get("remove") or [])})
 
         if path == "/api/movies/bulk-organized":
             ids = [int(i) for i in (body.get("ids") or [])]

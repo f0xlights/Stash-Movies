@@ -13,7 +13,7 @@
   <Icon>https://raw.githubusercontent.com/f0xlights/Stash-Movies/main/web/icon.png</Icon>
   <Config Name="WebUI Port" Target="9998" Default="9998" Mode="tcp" Description="HTTP port for the Stash-Movies web UI." Type="Port" Display="always" Required="true" Mask="false">9998</Config>
   <Config Name="Config Path" Target="/config" Default="/mnt/user/appdata/stash-movies" Mode="rw" Description="SQLite database, cached posters/performer images, and /config/scrapers YAML directory." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/stash-movies</Config>
-  <Config Name="Media Root" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Root media folder. Choose which subfolders to scan inside Scraper &amp; Scan settings." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
+  <Config Name="Media Root" Target="/media" Default="/mnt/user/media" Mode="ro" Description="Root media folder. Choose which subfolders to scan in Settings, under Library." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/media</Config>
   <Config Name="Intel iGPU" Target="" Default="" Mode="" Description="Optional. Enter /dev/dri to convert DVDs on the Intel iGPU. Leave empty if the server has no iGPU: the container does not start when the device is missing." Type="Device" Display="always" Required="false" Mask="false"></Config>
   <Config Name="Preview images" Target="PREVIEWS" Default="auto" Mode="" Description="auto creates a still frame and seek-bar thumbnails on first use, stored in /config/previews. off disables them." Type="Variable" Display="advanced" Required="false" Mask="false">auto</Config>
 </Container>

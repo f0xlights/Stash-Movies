@@ -8,6 +8,7 @@ import json
 import random
 import sqlite3
 import struct
+import shutil
 import sys
 import tempfile
 import threading
@@ -469,6 +470,83 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual([b["name"] for b in self.db.list_backups()], names[2:])
         self.assertTrue((self.db.backups_dir.parent / "stash_movies.db").exists())
 
+    def _full_library(self) -> int:
+        mid = self._add("Plain", 2000)
+        self.db.update_movie(mid, {"tags": ["Beach"], "performers": [{"name": "Some One"}]})
+        with self.db.connect() as conn:
+            conn.execute("UPDATE movies SET poster_url='http://x/front.png', poster_path='front.png', back_path='back.png'")
+            conn.execute("UPDATE performers SET image_url='http://x/photo.png', image_path='photo.png'")
+        for path in (self.db.posters_dir / "front.png", self.db.posters_dir / "back.png", self.db.performers_dir / "photo.png"):
+            path.write_bytes(png(400, 600))
+        (self.db.scrapers_dir / "My").mkdir()
+        (self.db.scrapers_dir / "My" / "my.yml").write_text("name: My")
+        return mid
+
+    def _full_backup(self) -> bytes:
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.server.server_port}/api/backups/full", timeout=10) as res:
+            return res.read()
+
+    def _upload(self, data: bytes, kind: str = "application/octet-stream") -> tuple[int, dict]:
+        url = f"http://127.0.0.1:{self.server.server_port}/api/backups/upload"
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data, {"Content-Type": kind}), timeout=10) as res:
+                return res.status, json.load(res)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                return exc.code, json.load(exc)
+
+    def _wipe(self) -> None:
+        self.db.clear_database()
+        shutil.rmtree(self.db.scrapers_dir / "My")
+
+    def test_full_backup_restores_everything(self) -> None:
+        mid = self._full_library()
+        data = self._full_backup()
+        self._wipe()
+        status, res = self._upload(data)
+        self.assertEqual((status, res["files"], res["missing_images"]), (200, 4, 0))
+        movie = self.db.get_movie(mid)
+        self.assertEqual((movie["tags"], movie["poster_url"], movie["back_url"]), (["Beach"], "/assets/posters/front.png", "/assets/posters/back.png"))
+        self.assertEqual(movie["performers"][0]["image_url"], "/assets/performers/photo.png")
+        self.assertEqual((self.db.scrapers_dir / "My" / "my.yml").read_text(), "name: My")
+        self.assertEqual(list(self.db.backups_dir.glob("*.partial")), [])
+
+    def test_wrong_or_damaged_uploads_change_nothing(self) -> None:
+        mid = self._full_library()
+        data = bytearray(self._full_backup())
+        at = data.index(b"posters/front.png") + 20  # inside the image
+        data[at] ^= 0xFF
+        other = self.db.backups_dir.parent / "other.db"
+        with sqlite3.connect(other) as conn:
+            conn.execute("CREATE TABLE x (y)")
+        conn.close()
+        for upload in (bytes(data), bytes(data[: len(data) // 2]), b"hello", other.read_bytes()):
+            self.assertEqual(self._upload(upload)[0], 400)
+        self.assertEqual(self._upload(b"hello", "text/plain")[0], 415)
+        self.assertEqual(self.db.get_movie(mid)["title"], "Plain")
+
+    def test_archive_cannot_write_outside_its_folders(self) -> None:
+        self._full_library()
+        out = io.BytesIO(self._full_backup())
+        with zipfile.ZipFile(out, "a") as archive:
+            for name in ("../evil.png", "posters/../../evil.png", "/posters/evil.png", "posters/evil.html", "evil.png", "scrapers/../evil.yml"):
+                archive.writestr(name, "x")
+        self.assertEqual(self._upload(out.getvalue())[1]["files"], 4)
+        self.assertEqual([p for p in self.db.config_dir.parent.rglob("evil*")], [])
+
+    def test_missing_images_are_downloaded_again(self) -> None:
+        mid = self._full_library()
+        name = self.db.backup()
+        self.images["http://x/front.png"] = png(400, 600)
+        self._wipe()
+        res = self._request("POST", "/api/backups/restore", {"name": name})[1]
+        self.assertEqual(res["missing_images"], 3)
+        self._wait(get_tasks(1)[0]["id"])
+        self.assertEqual(self.db.get_movie(mid)["poster_url"], "/assets/posters/front.png")
+        self.assertEqual(self.db.get_movie(mid)["back_url"], "")  # had no link
+        self.assertEqual([i["kind"] for i in self.db.missing_images()], ["photo"])  # failed, and is tried again
+        self.assertEqual(self.db.get_movie(mid)["performers"][0]["image_url"], "http://x/photo.png")
+
     def test_backup_and_restore(self) -> None:
         mid = self._add("Shift #2", 2005)
         name = self._request("POST", "/api/backups", {})[1]["name"]
@@ -663,6 +741,25 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual((page["genders"], page["countries"]), (["Female", "Male"], ["Italy"]))
         self.assertEqual(self._request("GET", "/api/performers?gender=Female&country=Italy")[1]["total"], 2)
         self.assertEqual(self._request("GET", "/api/performers?min_movies=5&search=person")[1]["total"], 2)
+
+    def test_filters_order_and_neighbours(self) -> None:
+        for n, (studio, tags) in enumerate((("Beta", ["A", "B"]), ("", ["A"]), ("Alpha", ["B", "A"])), 1):
+            self.db.update_movie(self._add(f"Shift {n}", 2000 + n), {"studio": studio, "tags": tags, "performers": [{"name": f"P{n % 2}"}]})
+        titles = lambda query: [m["title"][-1] for m in self._request("GET", f"/api/movies?{query}")[1]["items"]]
+        self.assertEqual(titles("tag=A&tag=B"), ["1", "3"])
+        self.assertEqual((titles("sort=year"), titles("sort=year&reverse=1"), titles("reverse=1")), (["3", "2", "1"], ["1", "2", "3"], ["3", "2", "1"]))
+        self.assertEqual(titles("sort=studio"), ["3", "1", "2"])  # without a studio last
+        ids = self._request("GET", "/api/movies?ids=1&tag=B&sort=year")[1]["ids"]
+        self.assertEqual([self.db.get_movie(i)["title"] for i in ids], ["Shift 3", "Shift 1"])
+        self.assertEqual(self._request("GET", "/api/performers/names")[1]["items"], [{"name": "P1", "count": 2}, {"name": "P0", "count": 1}])
+
+    def test_tags_of_several_movies(self) -> None:
+        ids = [self._add(f"Shift {n}", 2000) for n in (1, 2)]
+        self.db.update_movie(ids[0], {"tags": ["Old", "Beach"]})
+        body = {"ids": [*ids, 999], "add": ["beach", "New"], "remove": ["old"]}
+        self.assertEqual(self._request("POST", "/api/movies/bulk-tags", body)[1], {"updated": 2})
+        self.assertEqual([self.db.get_movie(i)["tags"] for i in ids], [["Beach", "New"], ["Beach", "New"]])
+        self.assertEqual(self._request("POST", "/api/movies/bulk-tags", body)[1], {"updated": 0})
 
     def test_tags_of_one_performer_in_a_movie(self) -> None:
         mid = self._add("Shift #1", 2000)

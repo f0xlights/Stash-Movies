@@ -14,7 +14,9 @@ const state = {
   studios: [],
   collection: "series",
   settings: null,
+  settingsTab: "library",
   backups: [],
+  fullBackup: {},
   sort: "title",
   page: 1,
   perPage: 40,
@@ -27,7 +29,12 @@ const state = {
   countries: [],
   genders: [],
   reviewKind: "all",
-  tagFilter: "",
+  tagFilters: [],
+  filtersOpen: false,
+  focusFilter: "", // the filter field that keeps the focus after the list is loaded
+  sortReverse: false,
+  onlyIncomplete: false,
+  browse: null, // { ids }: the movies to go through with Previous and Next
   performerFilter: "",
   movies: [],
   performers: [],
@@ -89,7 +96,7 @@ function formatBadge(m) {
 }
 
 // Kept between visits
-const PREFS = ["viewMode", "perPage", "sort"];
+const PREFS = ["viewMode", "perPage", "sort", "sortReverse"];
 try { Object.assign(state, JSON.parse(localStorage.getItem("prefs") || "{}")); } catch (e) { /* private window */ }
 function savePrefs() {
   try { localStorage.setItem("prefs", JSON.stringify(Object.fromEntries(PREFS.map((k) => [k, state[k]])))); } catch (e) { /* private window */ }
@@ -116,6 +123,24 @@ async function api(url, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+
+// fetch does not report the progress of uploads
+function uploadFile(url, file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
+    xhr.onerror = () => reject(new Error("The upload was interrupted"));
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch (e) { /* answered by a proxy */ }
+      if (xhr.status < 300) resolve(data);
+      else reject(new Error(data.error || `HTTP ${xhr.status}`));
+    };
+    xhr.send(file);
+  });
 }
 
 function posterHtml(movie, cls = "poster-box") {
@@ -146,24 +171,31 @@ function portraitHtml(perf, cls = "portrait-box") {
 }
 
 // ---------- Data Loading ----------
+const NO_FILTERS = { format: "ALL", ext: "ALL", organized: "ALL", missing: "", studioFilter: "", performerFilter: "" };
+const clearFilters = () => Object.assign(state, NO_FILTERS, { tagFilters: [], page: 1 });
+
+// The filters and the order of the movie list, for the server
+function movieQuery() {
+  const qs = new URLSearchParams({
+    search: state.search,
+    format: state.format,
+    ext: state.ext,
+    organized: state.organized,
+    sort: state.sort,
+    reverse: state.sortReverse ? "1" : "",
+    performer: state.performerFilter,
+    studio: state.studioFilter,
+    missing: state.missing,
+    wishlist: state.tab === "wishlist" ? "1" : "",
+  });
+  state.tagFilters.forEach((t) => qs.append("tag", t));
+  return qs;
+}
+
 async function loadCurrentTab() {
   try {
     if (state.tab === "movies" || state.tab === "wishlist") {
-      const qs = new URLSearchParams({
-        search: state.search,
-        format: state.format,
-        ext: state.ext,
-        organized: state.organized,
-        sort: state.sort,
-        tag: state.tagFilter,
-        performer: state.performerFilter,
-        studio: state.studioFilter,
-        missing: state.missing,
-        wishlist: state.tab === "wishlist" ? "1" : "",
-        page: state.page,
-        per_page: state.perPage,
-      });
-      const data = await api(`/api/movies?${qs}`);
+      const data = await api(`/api/movies?${movieQuery()}&page=${state.page}&per_page=${state.perPage}`);
       state.movies = data.items || [];
       state.total = data.total;
       const maxPage = Math.max(1, Math.ceil(state.total / state.perPage));
@@ -199,6 +231,7 @@ async function loadCurrentTab() {
       ]);
       state.settings = settings;
       state.backups = backups.items || [];
+      state.fullBackup = backups;
       state.folders = f.items || [];
       state.mediaDir = f.media_dir || "/media";
       state.scrapers = s.items || [];
@@ -235,10 +268,13 @@ function renderMoviesView() {
   ].filter(([k]) => wishlist || state.format === k || !["MP4_ONLY", "BOTH"].includes(k) || state.summary.formats.includes("MP4"));
   const exts = ["ALL", ...new Set([...state.summary.extensions, ...(state.ext === "ALL" ? [] : [state.ext])])];
 
-  const chips = [];
-  if (state.tagFilter) chips.push({ k: "tag", label: `Tag: ${state.tagFilter}` });
-  if (state.performerFilter) chips.push({ k: "performer", label: `Performer: ${state.performerFilter}` });
-  if (state.studioFilter) chips.push({ k: "studio", label: `Studio: ${state.studioFilter}` });
+  const missingKinds = [["", "Show all"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]];
+  const chips = state.tagFilters.map((t) => ({ k: "tag", v: t, label: `Tag: ${t}` }));
+  if (state.performerFilter) chips.push({ k: "performerFilter", label: `Performer: ${state.performerFilter}` });
+  if (state.studioFilter) chips.push({ k: "studioFilter", label: `Studio: ${state.studioFilter}` });
+  if (state.missing) chips.push({ k: "missing", label: missingKinds.find(([k]) => k === state.missing)[1] });
+  if (state.organized !== "ALL") chips.push({ k: "organized", label: state.organized === "YES" ? "Organized" : "Not organized" });
+  if (state.ext !== "ALL") chips.push({ k: "ext", label: `.${state.ext}` });
 
   const total = state.total;
   const perPage = state.perPage;
@@ -255,25 +291,17 @@ function renderMoviesView() {
           ${pills.map(([k, lbl]) => `<button data-fmt="${k}" class="btn-pill ${state.format === k ? "active" : ""}">${lbl}</button>`).join("")}
         </div>
         <div class="row wrap gap-sm">
-          <select id="missingSelect" class="select" aria-label="Missing data">
-            ${[["", "Complete & incomplete"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]].map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
-          </select>
-          ${wishlist ? "" : `<select id="orgSelect" class="select">
-            <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Organized: All</option>
-            <option value="YES" ${state.organized === "YES" ? "selected" : ""}>Organized: Yes</option>
-            <option value="NO" ${state.organized === "NO" ? "selected" : ""}>Organized: No</option>
-          </select>
-          <select id="extSelect" class="select">
-            ${exts.map((e) => `<option value="${e}" ${state.ext === e ? "selected" : ""}>${e === "ALL" ? "All Extensions" : "." + e}</option>`).join("")}
-          </select>`}
-          <select id="sortSelect" class="select">
+          <select id="sortSelect" class="select" aria-label="Sort">
             <option value="title" ${state.sort === "title" ? "selected" : ""}>Sort: Title A–Z</option>
             <option value="year" ${state.sort === "year" ? "selected" : ""}>Sort: Release Year</option>
             <option value="added" ${state.sort === "added" ? "selected" : ""}>Sort: Recently Added</option>
             ${wishlist ? `<option value="priority" ${state.sort === "priority" ? "selected" : ""}>Sort: Priority</option>` : `
             <option value="size" ${state.sort === "size" ? "selected" : ""}>Sort: File Size</option>
-            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>`}
+            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>
+            <option value="organized" ${state.sort === "organized" ? "selected" : ""}>Sort: Organized</option>`}
+            <option value="studio" ${state.sort === "studio" ? "selected" : ""}>Sort: Studio</option>
           </select>
+          <button id="toggleFiltersBtn" class="btn-pill ${state.filtersOpen ? "active" : ""}" aria-expanded="${state.filtersOpen}">Filters${chips.length ? ` (${chips.length})` : ""}</button>
           <button id="toggleSelectModeBtn" class="btn-pill ${state.selectMode ? "active" : ""}">${state.selectMode ? "Cancel Select" : "Select"}</button>
           <div class="row gap-xs">
             <button id="viewGridBtn" class="btn-pill ${state.viewMode === "grid" ? "active" : ""}">Grid</button>
@@ -281,6 +309,24 @@ function renderMoviesView() {
           </div>
         </div>
       </div>
+
+      ${state.filtersOpen ? `
+        <div class="panel filter-grid">
+          <div class="field"><span>Tags (all of them)</span><div id="filterTags"></div></div>
+          <div class="field"><span>Performer</span><div id="filterPerformer"></div></div>
+          <div class="field"><span>Studio</span><div id="filterStudio"></div></div>
+          <label class="field"><span>Missing data</span><select id="missingSelect" class="select">
+            ${missingKinds.map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
+          </select></label>
+          ${wishlist ? "" : `<label class="field"><span>Organized</span><select id="orgSelect" class="select">
+            <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Show all</option>
+            <option value="YES" ${state.organized === "YES" ? "selected" : ""}>Yes</option>
+            <option value="NO" ${state.organized === "NO" ? "selected" : ""}>No</option>
+          </select></label>
+          <label class="field"><span>File type</span><select id="extSelect" class="select">
+            ${exts.map((e) => `<option value="${e}" ${state.ext === e ? "selected" : ""}>${e === "ALL" ? "Show all" : "." + e}</option>`).join("")}
+          </select></label>`}
+        </div>` : ""}
 
       ${state.selectMode ? `
         <div class="toolbar" style="border-color:var(--primary)">
@@ -291,6 +337,7 @@ function renderMoviesView() {
           </div>
           <div class="row wrap gap-sm">
             <button id="bulkIdentifyBtn" class="btn btn-primary" ${selCount ? "" : "disabled"}>Identify…</button>
+            <button id="bulkTagsBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Edit Tags…</button>
             ${wishlist ? "" : `<button id="bulkOrgYesBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Organized</button>
             <button id="bulkOrgNoBtn" class="btn btn-secondary" ${selCount ? "" : "disabled"}>Mark Unorganized</button>`}
           </div>
@@ -303,7 +350,8 @@ function renderMoviesView() {
 
       ${chips.length ? `
         <div class="row wrap gap-sm">
-          ${chips.map((c) => `<button data-clear="${c.k}" class="chip">${esc(c.label)} ×</button>`).join("")}
+          ${chips.map((c) => `<button data-clear="${c.k}" data-value="${esc(c.v || "")}" class="chip">${esc(c.label)} ×</button>`).join("")}
+          ${chips.length > 1 ? `<button id="clearFiltersBtn" class="chip muted">Clear all</button>` : ""}
         </div>` : ""}
   `;
 
@@ -314,7 +362,7 @@ function renderMoviesView() {
     html += `
       <div class="empty">
         <h3>${state.summary.movies ? "No movies match these filters" : "No movies in library yet"}</h3>
-        <p class="${state.summary.movies ? "hidden" : ""}">Add your subfolders under <span class="mono">/media</span> in <strong>Scraper &amp; Scan</strong>, then click <strong>Scan</strong>.</p>
+        <p class="${state.summary.movies ? "hidden" : ""}">Add your subfolders under <span class="mono">/media</span> in <strong>Settings</strong>, then click <strong>Scan</strong>.</p>
       </div></div>`;
     return html;
   }
@@ -347,8 +395,13 @@ function renderMoviesView() {
       }).join("")}
     </div>`;
   } else {
+    const th = (sort, label, cls = "") => {
+      const active = state.sort === sort;
+      const down = ["year", "size", "status", "added", "organized"].includes(sort) !== state.sortReverse;
+      return `<th class="${cls}" ${active ? `aria-sort="${down ? "descending" : "ascending"}"` : ""}><button type="button" class="th-sort ${active ? "active" : ""}" data-sort="${sort}">${label}${active ? (down ? " ▼" : " ▲") : ""}</button></th>`;
+    };
     html += `<div class="table-wrap"><table>
-      <thead><tr>${state.selectMode ? "<th></th>" : ""}<th>Title</th><th>Year</th><th>Studio</th><th>Format</th>${wishlist ? `<th>Priority</th><th>Notes</th>` : `<th>Organized</th><th class="right">Size</th>`}<th class="right">Scraper</th></tr></thead>
+      <thead><tr>${state.selectMode ? "<th></th>" : ""}${th("title", "Title")}${th("year", "Year")}${th("studio", "Studio")}${wishlist ? "<th>Format</th>" : th("status", "Format")}${wishlist ? `${th("priority", "Priority")}<th>Notes</th>` : `${th("organized", "Organized")}${th("size", "Size", "right")}`}<th class="right">Scraper</th></tr></thead>
       <tbody>
         ${pageMovies.map((m) => {
           const isSel = state.selectedIds.has(m.id);
@@ -386,6 +439,8 @@ function fmtUtc(text) {
   return isNaN(d) ? text : d.toLocaleString("en-GB");
 }
 
+const fmtSize = (bytes) => (bytes >= 1073741824 ? `${(bytes / 1073741824).toFixed(1)} GB` : `${((bytes || 0) / 1048576).toFixed(1)} MB`);
+
 function fmtTime(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
   const h = Math.floor(s / 3600);
@@ -411,6 +466,47 @@ function scraperLinkHtml(source, id) {
     return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(s || "Link")} ↗</a>`;
   }
   return `<span class="mono small">${esc(s)}:${esc(extId)}</span>`;
+}
+
+// Previous and Next, through the list that the movie was opened from
+function movieNavHtml() {
+  const ids = state.browse?.ids || [];
+  const at = ids.indexOf(state.selectedMovie.id);
+  if (at < 0 || ids.length < 2) return "";
+  return `
+    <button type="button" class="btn btn-secondary" data-go-movie="${ids[at - 1] ?? ""}" ${at ? "" : "disabled"} aria-label="Previous movie">‹</button>
+    <span class="mono muted small">${at + 1} / ${ids.length}</span>
+    <button type="button" class="btn btn-secondary" data-go-movie="${ids[at + 1] ?? ""}" ${at < ids.length - 1 ? "" : "disabled"} aria-label="Next movie">›</button>`;
+}
+
+function bindMovieNav() {
+  document.querySelectorAll("[data-go-movie]").forEach((b) => (b.onclick = async () => {
+    if (state.editing && !confirm("Leave without saving your changes?")) return;
+    try {
+      const movie = await api(`/api/movies/${b.dataset.goMovie}`);
+      Object.assign(state, { selectedMovie: movie, selectedFileIdx: 0 });
+      if (state.detailTab === "files" && !movie.files.length) state.detailTab = "details";
+      history.replaceState(history.state, "", pageAddress()); // Back returns to the list, not to the previous movie
+      render();
+    } catch (e) { toast(e.message); }
+  }));
+}
+
+// The list is asked for once, after the page is shown
+async function loadMovieNav() {
+  if (state.browse) return;
+  const browse = (state.browse = { ids: [] });
+  try { browse.ids = (await api(`/api/movies?${movieQuery()}&ids=1`)).ids; } catch (e) { return; }
+  const nav = document.getElementById("movieNav");
+  if (nav && state.selectedMovie && state.browse === browse) { nav.innerHTML = movieNavHtml(); bindMovieNav(); }
+}
+
+// Which movies come before and after the one that is opened. null: the movie list with its filters
+function browseFrom(id) {
+  if (state.selectedPerformer) return { ids: state.selectedPerformer.movies.map((m) => m.id) };
+  if (state.tab === "collections") return { ids: (state.series.find((s) => s.owned.some((o) => o.id === id))?.owned || []).map((o) => o.id) };
+  if (state.tab === "review") return { ids: state.review.filter((m) => state.reviewKind === "all" || m.reason === state.reviewKind).map((m) => m.id) };
+  return null;
 }
 
 function renderMovieDetailView() {
@@ -441,6 +537,7 @@ function renderMovieDetailView() {
           </div>
         </div>
         <div class="row wrap gap-sm">
+          <div id="movieNav" class="row gap-xs">${movieNavHtml()}</div>
           ${!m.files.length ? "" : `<button id="toggleOrganizedBtn" class="btn ${m.organized ? "btn-secondary" : "btn-secondary"}" style="${m.organized ? "border-color:var(--dvd9-bd);color:var(--dvd9-fg)" : ""}">
             ${m.organized ? "✓ Organized" : "Mark Organized"}
           </button>`}
@@ -522,6 +619,7 @@ function renderMovieDetailView() {
                   </div>
                   <label class="field"><span>Front Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
                   <label class="field"><span>Back Cover URL</span><input name="back_url" class="input mono" placeholder="https://..." value="${esc(m.back_url)}" /></label>
+                  <div><button type="button" class="btn btn-secondary" data-search-cover>Search Cover Online</button></div>
                   <label class="field"><span>Description</span><textarea name="summary" rows="3" class="textarea">${esc(m.summary)}</textarea></label>
                   <div class="row gap-sm">
                     <button type="submit" class="btn btn-primary">Save Changes</button>
@@ -545,9 +643,6 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
               <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button class="chip" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
-              ${m.files.length ? `
-              <div class="kv"><span class="kv-label">Best Format</span><span class="${badgeClass(st.best_format)}">${st.best_format}</span></div>
-              <div class="kv"><span class="kv-label">Total Size</span><span class="mono">${st.total_size_gb.toFixed(2)} GB</span></div>` : ""}
               ${m.wanted ? `
               <form id="wishForm" class="stack gap-xs divider-top pt-md">
                 <span class="kv-label small">Wishlist</span>
@@ -568,20 +663,7 @@ function renderMovieDetailView() {
                     : scraperLinkHtml(m.scraper_source, m.scraper_id)}
                 </div>
               </div>
-              <form id="quickCoverForm" class="stack gap-xs divider-top pt-md">
-                <div class="row justify-between">
-                  <span class="kv-label small">Set Cover by URL</span>
-                  <div class="row gap-sm small">
-                    <label class="row gap-xs" style="cursor:pointer"><input type="radio" name="side" value="front" checked /> Front</label>
-                    <label class="row gap-xs" style="cursor:pointer"><input type="radio" name="side" value="back" /> Back</label>
-                  </div>
-                </div>
-                <div class="row gap-xs">
-                  <input id="quickCoverUrl" class="input flex-1 mono" style="font-size:11.5px" placeholder="https://.../cover.jpg" value="${esc(m.poster_url && m.poster_url.startsWith('http') ? m.poster_url : '')}" />
-                  <button type="submit" class="btn btn-secondary" style="padding:6px 10px">Save</button>
-                </div>
-                <button type="button" id="openDdgCoverBtn" class="btn btn-secondary" style="width:100%">Search Cover Online</button>
-              </form>
+              ${m.poster_url ? "" : `<button type="button" class="btn btn-secondary" data-search-cover>Search Cover Online</button>`}
             </div>
           </div>
         </aside>
@@ -730,8 +812,11 @@ function renderPerformerDetailView() {
 
 const REVIEW_KINDS = [["all", "All"], ["choice", "Choose"], ["not_found", "Not found"], ["no_cover", "No cover"]];
 
+const nothingFound = (what) => `<div class="empty"><h3>No ${what} match "${esc(state.search)}"</h3></div>`;
+
 function renderReviewView() {
   const count = (kind) => state.review.filter((m) => kind === "all" || m.reason === kind).length;
+  if (!state.review.length && state.search) return nothingFound("movies to review");
   if (!state.review.length) {
     return `<div class="empty"><h3>Nothing to review</h3><p>Movies appear here when automatic scraping finds several matches, no match, or no cover.</p></div>`;
   }
@@ -765,10 +850,14 @@ function renderReviewView() {
           </div>
           ${m.candidates.length ? `
             <div class="stack gap-xs">
-              <strong class="small">Which movie is it?</strong>
+              <div class="row wrap justify-between gap-sm">
+                <strong class="small">Which movie is it?</strong>
+                ${m.candidates.some((c) => !c.poster_url) ? `<button type="button" class="btn-pill" data-candidate-covers="${m.id}">Show covers</button>` : ""}
+              </div>
               ${m.candidates.map((c, i) => `
-                <div class="list-item">
-                  <div style="min-width:0">
+                <div class="list-item candidate">
+                  <div class="candidate-cover" data-candidate-cover="${esc(c.title)}">${c.poster_url ? `<img src="${esc(imgSrc(c.poster_url))}" alt="" loading="lazy" />` : ""}</div>
+                  <div class="flex-1">
                     <strong>${esc(c.title)}</strong> <span class="${c.year === m.year ? "" : "muted"}">${c.year || "no year"}</span>
                     <div class="muted small">${esc([c.studio, c.scraper_source].filter(Boolean).join(" · "))}
                       ${/^https?:/.test(c.scraper_id) ? ` · <a href="${esc(c.scraper_id)}" target="_blank" rel="noopener noreferrer">Open page ↗</a>` : ""}</div>
@@ -794,9 +883,22 @@ function renderReviewView() {
     </div>`;
 }
 
+const MAX_MISSING = 60; // shown per series
+
+function volumesHtml(s) {
+  const owned = s.owned.map((o) => ({ n: o.number, html: `
+    <button type="button" class="volume" data-open-movie="${o.id}" title="${esc(o.title)}${o.year ? ` (${o.year})` : ""}">
+      ${o.poster_url ? `<img src="${esc(imgSrc(o.poster_url))}" alt="" loading="lazy" />` : ""}<span>${o.number}</span>
+    </button>` }));
+  const missing = s.missing.slice(0, MAX_MISSING).map((n) => ({ n, html: `
+    <div class="volume missing" title="${s.wanted.includes(n) ? "In your Wishlist" : "Missing"}"><strong>${n}</strong><small>${s.wanted.includes(n) ? "Wishlist" : "Missing"}</small></div>` }));
+  return [...owned, ...missing].sort((a, b) => a.n - b.n).map((v) => v.html).join("");
+}
+
 function renderCollectionsView() {
   const isSeries = state.collection === "series";
-  const items = state[state.collection];
+  const all = state[state.collection];
+  const items = isSeries && state.onlyIncomplete ? all.filter((s) => s.missing.length) : all;
   return `
     <div class="stack gap-md">
       <div class="toolbar">
@@ -804,26 +906,29 @@ function renderCollectionsView() {
           <button data-collection="series" class="btn-pill ${isSeries ? "active" : ""}">Series</button>
           <button data-collection="studios" class="btn-pill ${isSeries ? "" : "active"}">Studios</button>
         </div>
-        <span class="muted small">${items.length} ${isSeries ? "series with at least two volumes" : "studios"}</span>
+        <div class="row wrap gap-sm small">
+          ${isSeries ? `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" id="onlyIncompleteChk" ${state.onlyIncomplete ? "checked" : ""} /> Only incomplete series</label>` : ""}
+          <span class="muted">${items.length} ${isSeries ? "series" : "studios"}</span>
+        </div>
       </div>
-      ${!items.length ? `<div class="empty"><h3>Nothing here yet</h3><p>${isSeries ? "Numbered titles are grouped here." : "Studios appear once movies have metadata."}</p></div>`
-      : isSeries ? items.map((s, i) => `
+      ${!items.length && state.search ? nothingFound(isSeries ? "series" : "studios") : !items.length && all.length ? `<div class="empty"><h3>Every series is complete</h3></div>`
+      : !items.length ? `<div class="empty"><h3>Nothing here yet</h3><p>${isSeries ? "Numbered titles are grouped here." : "Studios appear once movies have metadata."}</p></div>`
+      : isSeries ? items.map((s) => `
         <div class="panel stack gap-sm">
           <div class="row wrap justify-between gap-sm">
             <div><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.studio)}</span>
               <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to ${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
-            ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${i}">Add missing to Wishlist</button>` : ""}
+            ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${all.indexOf(s)}">Add missing to Wishlist</button>` : ""}
           </div>
-          <div class="row wrap gap-xs">
-            ${s.owned.map((o) => `<button class="badge badge-dvd9" style="cursor:pointer" data-open-movie="${o.id}" title="${esc(o.title)}">${o.number}</button>`).join("")}
-          </div>
-          ${s.missing.length ? `<div class="muted small">Missing: ${s.missing.slice(0, 60).map((n) => (s.wanted.includes(n) ? `<strong title="In your Wishlist">${n}</strong>` : n)).join(", ")}${s.missing.length > 60 ? "…" : ""}</div>` : ""}
+          <div class="volumes">${volumesHtml(s)}</div>
+          ${s.missing.length > MAX_MISSING ? `<div class="muted small">and ${s.missing.length - MAX_MISSING} more missing volumes</div>` : ""}
         </div>`).join("")
       : `<div class="panel row wrap gap-sm">${items.map((s) => `<button class="chip" data-studio="${esc(s.name)}">${esc(s.name)} <span class="badge">${s.count}</span></button>`).join("")}</div>`}
     </div>`;
 }
 
 function renderTagsView() {
+  if (!state.tags.length && state.search) return nothingFound("tags");
   if (!state.tags.length) {
     return `<div class="empty"><h3>No tags yet</h3><p>Tags are automatically imported when you scrape movies.</p></div>`;
   }
@@ -832,19 +937,17 @@ function renderTagsView() {
       <form id="mergeTagsForm" class="toolbar">
         <div class="row wrap gap-sm flex-1">
           <strong class="small">Merge Tags</strong>
-          <select id="mergeTagSource" class="select">
-            <option value="">Source tag…</option>
-            ${state.tags.map((t) => `<option value="${esc(t.name)}">${esc(t.name)} (${t.count})</option>`).join("")}
-          </select>
-          <span class="muted small">→</span>
-          <input id="mergeTagTarget" class="input" style="max-width:220px" placeholder="Target tag (e.g. Creampie)" required />
+          <div id="mergeTagSource" class="merge-tag"></div>
+          <span class="muted small">into</span>
+          <div id="mergeTagTarget" class="merge-tag"></div>
           <button type="submit" class="btn btn-primary">Merge</button>
         </div>
       </form>
       <div class="panel stack gap-md">
+        <input id="tagListSearch" class="input" style="max-width:300px" placeholder="Find a tag…" aria-label="Find a tag" />
         <div class="row wrap gap-sm">
           ${state.tags.map((t) => `
-            <span class="chip" style="padding-right:6px">
+            <span class="chip" data-tag-name="${esc(t.name.toLowerCase())}" style="padding-right:6px">
               <button type="button" data-filter-tag="${esc(t.name)}" style="background:none;border:none;padding:0;cursor:pointer;color:inherit"># ${esc(t.name)}</button>
               <span class="badge">${t.count}</span>
               <button type="button" data-del-tag="${esc(t.name)}" title="Delete tag" style="background:none;border:none;padding:0 3px;cursor:pointer;color:var(--muted);font-size:14px">×</button>
@@ -861,7 +964,7 @@ function renderTasksView() {
       <div class="panel stack gap-sm">
         <div class="row wrap justify-between gap-sm">
           <h2 style="margin:0;font-size:16px">Tasks</h2>
-          <div class="row gap-sm">
+          <div class="row wrap gap-sm">
             <button id="tasksRefreshBtn" class="btn btn-secondary">Refresh</button>
             <button id="identifyAllBtn" class="btn btn-secondary">Identify…</button>
             <button id="autoScrapeBtn" class="btn btn-primary">Auto-Scrape Now</button>
@@ -915,6 +1018,9 @@ function renderTasksView() {
     </div>`;
 }
 
+const SETTINGS_TABS = [["library", "Library"], ["scrapers", "Scrapers"], ["covers", "Covers &amp; Proxy"], ["backups", "Backups"]];
+const NEEDS_KEY = ["Built-in", "Stash-Box", "JSON API"];
+
 function renderSettingsView() {
   const auto = state.settings || { cover_sources: [] };
   const proxy = auto.proxy || { type: "http", scope: "restricted", host: "", username: "" };
@@ -933,12 +1039,14 @@ function renderSettingsView() {
                   </select>
                 </div>
                 <div class="mono muted small" style="word-break:break-all">${esc(s.source)}</div>
-                ${s.builtin ? `
-                  <div class="row gap-xs" style="margin-top:4px">
-                    <input type="password" class="input" data-scraper-key="${s.id}" placeholder="${s.has_api_key ? "API key saved (paste to replace)" : "Paste API key..."}" />
-                    <button type="button" class="btn btn-secondary" data-save-key="${s.id}">Save Key</button>
-                  </div>
-                ` : ""}
+                ${NEEDS_KEY.includes(s.type) ? `
+                  <details class="advanced" ${s.has_api_key ? "" : "open"}>
+                    <summary>${s.has_api_key ? "API key saved. Change it" : "No API key"}</summary>
+                    <div class="row gap-xs">
+                      <input type="password" class="input flex-1" style="min-width:0" data-scraper-key="${s.id}" autocomplete="new-password" placeholder="Paste API key…" />
+                      <button type="button" class="btn btn-secondary" style="white-space:nowrap" data-save-key="${s.id}">Save Key</button>
+                    </div>
+                  </details>` : ""}
               </div>
               <div class="row gap-xs">
                 <button type="button" class="btn btn-secondary" data-test-scraper="${s.id}">Test</button>
@@ -946,89 +1054,8 @@ function renderSettingsView() {
               </div>
             </div>`;
   const activeFolders = state.folders.filter((f) => f.enabled).length;
-  return `
-    <div class="grid-2">
-      <!-- Automation -->
-      <div class="panel stack gap-md">
-        <div>
-          <h2 style="margin:0;font-size:16px">Automation</h2>
-          <p class="muted small" style="margin:2px 0 0">Finds metadata, covers and performer details on its own. Only empty fields are filled in, and movies marked Organized are skipped. Uncertain matches go to Review.</p>
-        </div>
-        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="autoScrapeChk" ${auto.auto_scrape ? "checked" : ""} /> Scrape automatically after each scan and at startup</label>
-        <label class="row gap-sm small">Scan the library
-          <select id="scanIntervalSelect" class="select">
-            ${[[0, "only when I click Scan"], [6, "every 6 hours"], [12, "every 12 hours"], [24, "every day"], [168, "every week"]].map(([h, lbl]) => `<option value="${h}" ${Number(auto.scan_interval_hours) === h ? "selected" : ""}>${lbl}</option>`).join("")}
-          </select>
-        </label>
-        <div class="stack gap-xs small">
-          <span class="muted">Cover sites, the preferred one first</span>
-          <div class="stack gap-xs">
-            ${(auto.cover_order || []).map((c, i, all) => `
-              <div class="list-item cover-site">
-                <label class="row gap-sm flex-1" style="cursor:pointer"><span class="muted">${i + 1}</span><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>
-                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="-1" title="Move up" aria-label="Move ${c} up" ${i ? "" : "disabled"}>↑</button>
-                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="1" title="Move down" aria-label="Move ${c} down" ${i < all.length - 1 ? "" : "disabled"}>↓</button>
-              </div>`).join("")}
-          </div>
-          <span class="muted">The first site that has the cover is used, whatever its size. After you change the order, the next run checks the covers again. TPDB is used only for movies without a cover. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
-        </div>
-        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Replace a cover when a site higher in the list has the same picture, and look for back covers</label>
-      </div>
-
-      <!-- Proxy -->
-      <form id="proxyForm" class="panel stack gap-md">
-        <div class="row justify-between wrap gap-sm">
-          <div>
-            <h2 style="margin:0;font-size:16px">Proxy</h2>
-            <p class="muted small" style="margin:2px 0 0">Needed for Adult Empire and AEBN covers. User name and password are optional.</p>
-          </div>
-          <label class="row gap-xs small" style="cursor:pointer"><input type="checkbox" name="enabled" ${proxy.enabled ? "checked" : ""} /> Use proxy</label>
-        </div>
-        <div class="grid-2 gap-sm">
-          <label class="field"><span>Type</span><select name="type" class="select" style="width:100%">
-            <option value="http" ${proxy.type === "http" ? "selected" : ""}>HTTP</option>
-            <option value="socks5" ${proxy.type === "socks5" ? "selected" : ""}>SOCKS5</option></select></label>
-          <label class="field"><span>Use it for</span><select name="scope" class="select" style="width:100%">
-            <option value="restricted" ${proxy.scope === "restricted" ? "selected" : ""}>Adult Empire and AEBN only</option>
-            <option value="all" ${proxy.scope === "all" ? "selected" : ""}>All scraping</option></select></label>
-          <label class="field"><span>Host</span><input name="host" class="input mono" placeholder="proxy.example.com" value="${esc(proxy.host)}" /></label>
-          <label class="field"><span>Port</span><input name="port" type="number" min="1" max="65535" class="input mono" placeholder="1080" value="${proxy.port || ""}" /></label>
-          <label class="field"><span>User name (optional)</span><input name="username" class="input" autocomplete="off" value="${esc(proxy.username)}" /></label>
-          <label class="field"><span>Password (optional)</span><input name="password" type="password" class="input" autocomplete="new-password" placeholder="${proxy.has_password ? "Saved. Type to replace" : ""}" /></label>
-        </div>
-        <div class="row wrap gap-sm">
-          <button type="submit" class="btn btn-primary">Save Proxy</button>
-          <button type="button" id="testProxyBtn" class="btn btn-secondary">Test Sites</button>
-        </div>
-        <div id="proxyTestResult" class="stack gap-xs small"></div>
-      </form>
-
-      <!-- Backups -->
-      <div class="panel stack gap-md">
-        <div class="row justify-between wrap gap-sm">
-          <div>
-            <h2 style="margin:0;font-size:16px">Backups</h2>
-            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept. A backup holds the database, with your API keys and passwords, but no images.</p>
-          </div>
-          <div class="row wrap gap-xs">
-            ${state.backups.length > 1 ? `<button type="button" id="deleteOldBackupsBtn" class="btn btn-danger">Delete Old Backups</button>` : ""}
-            <button type="button" id="backupBtn" class="btn btn-secondary">Back Up Now</button>
-          </div>
-        </div>
-        <div class="stack gap-xs" style="max-height:190px;overflow-y:auto">
-          ${state.backups.length ? state.backups.map((b) => `
-            <div class="list-item wrap gap-xs">
-              <span class="small">${esc(new Date(b.created_at * 1000).toLocaleString("en-GB"))} <span class="muted">· ${(b.size_bytes / 1048576).toFixed(1)} MB</span></span>
-              <div class="row gap-xs">
-                <a class="btn btn-secondary" href="/api/backups/download?name=${encodeURIComponent(b.name)}" download>Download ZIP</a>
-                <button type="button" class="btn btn-secondary" data-restore="${esc(b.name)}">Restore</button>
-                <button type="button" class="btn btn-danger" data-delete-backup="${esc(b.name)}">Delete</button>
-              </div>
-            </div>`).join("") : `<div class="muted small">No backups yet.</div>`}
-        </div>
-      </div>
-
-      <!-- /media Subfolders -->
+  const sections = {
+    library: () => `
       <div class="panel stack gap-md">
         <div class="row justify-between wrap gap-sm">
           <div>
@@ -1064,28 +1091,31 @@ function renderSettingsView() {
         </form>
       </div>
 
-      <!-- Scrapers & External Sources -->
+      <div class="panel stack gap-md">
+        <div>
+          <h2 style="margin:0;font-size:16px">Automatic Scan and Scrape</h2>
+          <p class="muted small" style="margin:2px 0 0">Scraping finds metadata, covers and performer details. Only empty fields are filled in, and movies marked Organized are skipped. Uncertain matches go to Review.</p>
+        </div>
+        <label class="row gap-sm small">Scan the library
+          <select id="scanIntervalSelect" class="select">
+            ${[[0, "only when I click Scan"], [6, "every 6 hours"], [12, "every 12 hours"], [24, "every day"], [168, "every week"]].map(([h, lbl]) => `<option value="${h}" ${Number(auto.scan_interval_hours) === h ? "selected" : ""}>${lbl}</option>`).join("")}
+          </select>
+        </label>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="autoScrapeChk" ${auto.auto_scrape ? "checked" : ""} /> Scrape automatically after each scan and at startup</label>
+      </div>`,
+    scrapers: () => `
       <div class="panel stack gap-md">
         <div class="row justify-between wrap gap-sm">
           <div>
-            <h2 style="margin:0;font-size:16px">Scrapers &amp; External Sources</h2>
-            <p class="muted small" style="margin:2px 0 0">Drop YAML scrapers into <span class="mono">${esc(state.scrapersDir)}</span> or add GraphQL / CLI endpoints.</p>
+            <h2 style="margin:0;font-size:16px">Scrapers</h2>
+            <p class="muted small" style="margin:2px 0 0">Where metadata comes from. Checked scrapers are used, and the menu chooses for what.</p>
           </div>
           <span class="badge">${state.scrapers.filter((s) => s.enabled).length} enabled</span>
         </div>
 
-        <div class="row gap-sm">
-          <input id="scraperTestQueryInput" class="input flex-1" type="text" value="${esc(state.scraperTestQuery || sanitizeQuery(state.summary.sample_title))}" placeholder="Title to test the scrapers with" />
-        </div>
-
-        <div class="stack gap-xs">
-          ${state.scrapers.filter((s) => !isMainstream(s)).map(scraperRow).join("")}
-          ${state.scrapers.some(isMainstream) ? `
-            <details class="advanced" ${state.scrapers.some((s) => isMainstream(s) && s.enabled) ? "open" : ""}>
-              <summary>Mainstream movie scrapers (TMDB, OMDb)</summary>
-              <div class="stack gap-xs">${state.scrapers.filter(isMainstream).map(scraperRow).join("")}</div>
-            </details>` : ""}
-        </div>
+        <label class="row wrap gap-sm small"><span class="muted">Title used by Test</span>
+          <input id="scraperTestQueryInput" class="input flex-1" type="text" value="${esc(state.scraperTestQuery || sanitizeQuery(state.summary.sample_title))}" placeholder="Heat" />
+        </label>
 
         ${state.scraperTestResult ? `
           <div class="list-item" style="border-color:${state.scraperTestResult.ok ? "var(--dvd9-bd)" : "var(--danger-bd)"}">
@@ -1099,8 +1129,19 @@ function renderSettingsView() {
             <button id="clearTestBtn" class="icon-btn">×</button>
           </div>` : ""}
 
-        <form id="addScraperForm" class="stack gap-sm divider-top pt-md">
-          <strong class="small">Add External Scraper</strong>
+        <div class="stack gap-xs">
+          ${state.scrapers.filter((s) => !isMainstream(s)).map(scraperRow).join("")}
+          ${state.scrapers.some(isMainstream) ? `
+            <details class="advanced" ${state.scrapers.some((s) => isMainstream(s) && s.enabled) ? "open" : ""}>
+              <summary>Mainstream movie scrapers (TMDB, OMDb)</summary>
+              <div class="stack gap-xs">${state.scrapers.filter(isMainstream).map(scraperRow).join("")}</div>
+            </details>` : ""}
+        </div>
+
+        <details class="advanced divider-top pt-md">
+        <summary>Add a scraper by address or file</summary>
+        <form id="addScraperForm" class="stack gap-sm">
+          <p class="muted small" style="margin:0">YAML files go into <span class="mono">${esc(state.scrapersDir)}</span>. To install them from GitHub, use the repositories below.</p>
           <div class="grid-2 gap-sm">
             <input id="newScraperName" class="input" required placeholder="Scraper Name" />
             <select id="newScraperType" class="select" style="width:100%">
@@ -1112,14 +1153,14 @@ function renderSettingsView() {
           </div>
           <div class="row wrap gap-sm">
             <input id="newScraperSource" class="input flex-1 mono" required placeholder="/config/scrapers/my.yml or https://..." />
-            <input id="newScraperKey" class="input" style="max-width:160px" placeholder="API Key (opt)" />
+            <input id="newScraperKey" class="input" style="max-width:160px" placeholder="API key" hidden />
             <button type="submit" class="btn btn-primary">+ Add</button>
           </div>
         </form>
+        </details>
       </div>
 
-      <!-- GitHub Scraper Repositories -->
-      <div class="panel stack gap-md" style="grid-column: 1 / -1">
+      <div class="panel stack gap-md">
         <div class="row wrap justify-between gap-sm">
           <div>
             <h2 style="margin:0;font-size:16px">GitHub Scraper Repositories</h2>
@@ -1154,10 +1195,92 @@ function renderSettingsView() {
           <input id="newRepoUrl" class="input flex-1 mono" required placeholder="https://github.com/stashapp/CommunityScrapers/tree/master/scrapers" />
           <button type="submit" class="btn btn-secondary">+ Add Repository</button>
         </form>
+      </div>`,
+    covers: () => `
+      <div class="panel stack gap-md">
+        <div>
+          <h2 style="margin:0;font-size:16px">Cover Sites</h2>
+          <p class="muted small" style="margin:2px 0 0">The preferred one first.</p>
+        </div>
+        <div class="stack gap-xs small">
+          <div class="stack gap-xs">
+            ${(auto.cover_order || []).map((c, i, all) => `
+              <div class="list-item cover-site">
+                <label class="row gap-sm flex-1" style="cursor:pointer"><span class="muted">${i + 1}</span><input type="checkbox" data-cover-source="${c}" ${auto.cover_sources.includes(c) ? "checked" : ""} /> ${c}</label>
+                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="-1" title="Move up" aria-label="Move ${c} up" ${i ? "" : "disabled"}>↑</button>
+                <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="1" title="Move down" aria-label="Move ${c} down" ${i < all.length - 1 ? "" : "disabled"}>↓</button>
+              </div>`).join("")}
+          </div>
+          <span class="muted">The first site that has the cover is used, whatever its size. After you change the order, the next run checks the covers again. TPDB is used only for movies without a cover. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
+        </div>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Replace a cover when a site higher in the list has the same picture, and look for back covers</label>
       </div>
 
-      <!-- Danger Zone: Clear Database -->
-      <div class="panel stack gap-sm" style="grid-column: 1 / -1; border-color: var(--danger-bd)">
+      <form id="proxyForm" class="panel stack gap-md">
+        <div class="row justify-between wrap gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px">Proxy</h2>
+            <p class="muted small" style="margin:2px 0 0">Needed for Adult Empire and AEBN covers. User name and password are optional.</p>
+          </div>
+          <label class="row gap-xs small" style="cursor:pointer"><input type="checkbox" name="enabled" ${proxy.enabled ? "checked" : ""} /> Use proxy</label>
+        </div>
+        <div class="grid-2 gap-sm">
+          <label class="field"><span>Type</span><select name="type" class="select" style="width:100%">
+            <option value="http" ${proxy.type === "http" ? "selected" : ""}>HTTP</option>
+            <option value="socks5" ${proxy.type === "socks5" ? "selected" : ""}>SOCKS5</option></select></label>
+          <label class="field"><span>Use it for</span><select name="scope" class="select" style="width:100%">
+            <option value="restricted" ${proxy.scope === "restricted" ? "selected" : ""}>Adult Empire and AEBN only</option>
+            <option value="all" ${proxy.scope === "all" ? "selected" : ""}>All scraping</option></select></label>
+          <label class="field"><span>Host</span><input name="host" class="input mono" placeholder="proxy.example.com" value="${esc(proxy.host)}" /></label>
+          <label class="field"><span>Port</span><input name="port" type="number" min="1" max="65535" class="input mono" placeholder="1080" value="${proxy.port || ""}" /></label>
+          <label class="field"><span>User name (optional)</span><input name="username" class="input" autocomplete="off" value="${esc(proxy.username)}" /></label>
+          <label class="field"><span>Password (optional)</span><input name="password" type="password" class="input" autocomplete="new-password" placeholder="${proxy.has_password ? "Saved. Type to replace" : ""}" /></label>
+        </div>
+        <div class="row wrap gap-sm">
+          <button type="submit" class="btn btn-primary">Save Proxy</button>
+          <button type="button" id="testProxyBtn" class="btn btn-secondary">Test Sites</button>
+        </div>
+        <div id="proxyTestResult" class="stack gap-xs small"></div>
+      </form>`,
+    backups: () => `
+      <div class="panel stack gap-md">
+          <div>
+            <h2 style="margin:0;font-size:16px">Full Backup</h2>
+            <p class="muted small" style="margin:2px 0 0">One ZIP with the database, covers, performer photos and installed scrapers, about ${fmtSize(state.fullBackup.full_size)}. Restore it here, on this or on a new installation. Restore only files that you downloaded yourself, because scrapers can run programs.</p>
+          </div>
+          <div class="row wrap gap-xs">
+            <a class="btn btn-secondary" href="/api/backups/full" download>Download Full Backup</a>
+            <button type="button" id="uploadBackupBtn" class="btn btn-secondary">Restore from File…</button>
+            <input type="file" id="uploadBackupFile" accept=".zip,.db" hidden />
+            ${state.fullBackup.missing_images ? `<button type="button" id="recoverImagesBtn" class="btn btn-secondary">Download ${state.fullBackup.missing_images} Missing Images</button>` : ""}
+          </div>
+      </div>
+
+      <div class="panel stack gap-md">
+        <div class="row justify-between wrap gap-sm">
+          <div>
+            <h2 style="margin:0;font-size:16px">Automatic Backups</h2>
+            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept. These hold the database, with your API keys and passwords, but no images.</p>
+          </div>
+          <div class="row wrap gap-xs">
+            ${state.backups.length > 1 ? `<button type="button" id="deleteOldBackupsBtn" class="btn btn-danger">Delete Old Backups</button>` : ""}
+            <button type="button" id="backupBtn" class="btn btn-secondary">Back Up Now</button>
+          </div>
+        </div>
+        <div class="stack gap-xs" style="max-height:420px;overflow-y:auto">
+          ${state.backups.length ? state.backups.map((b) => `
+            <div class="list-item wrap gap-xs">
+              <span class="small">${esc(new Date(b.created_at * 1000).toLocaleString("en-GB"))} <span class="muted">· ${(b.size_bytes / 1048576).toFixed(1)} MB</span></span>
+              <div class="row gap-xs">
+                <a class="btn btn-secondary" href="/api/backups/download?name=${encodeURIComponent(b.name)}" download>Download ZIP</a>
+                <button type="button" class="btn btn-secondary" data-restore="${esc(b.name)}">Restore</button>
+                <button type="button" class="btn btn-danger" data-delete-backup="${esc(b.name)}">Delete</button>
+              </div>
+            </div>`).join("") : `<div class="muted small">No backups yet.</div>`}
+        </div>
+      </div>
+
+      <div class="panel stack gap-sm" style="border-color: var(--danger-bd)">
         <div class="row wrap justify-between gap-sm">
           <div>
             <h2 style="margin:0;font-size:16px;color:var(--danger-fg)">Clear Database</h2>
@@ -1165,7 +1288,14 @@ function renderSettingsView() {
           </div>
           <button type="button" id="openClearDbBtn" class="btn btn-danger">Clear Database</button>
         </div>
-      </div>
+      </div>`,
+  };
+  return `
+    <div class="stack gap-md settings">
+      <nav class="subtabs" aria-label="Settings">
+        ${SETTINGS_TABS.map(([k, label]) => `<button data-settings-tab="${k}" class="tab-btn ${state.settingsTab === k ? "active" : ""}">${label}</button>`).join("")}
+      </nav>
+      ${sections[state.settingsTab]()}
     </div>`;
 }
 
@@ -1186,6 +1316,13 @@ function render() {
   mountPlayer(state.selectedMovie ? state.selectedMovie.files[state.selectedFileIdx] : null);
   bindEvents();
   syncAddress();
+  syncSearch();
+  if (state.shownTab !== state.tab) {
+    state.shownTab = state.tab;
+    const nav = document.querySelector(".nav-scroll");
+    const tab = nav.querySelector(".tab-btn.active");
+    if (tab) nav.scrollLeft += tab.getBoundingClientRect().left - nav.getBoundingClientRect().left - (nav.clientWidth - tab.offsetWidth) / 2;
+  }
 }
 
 // ---------- Cover Zoom ----------
@@ -1220,7 +1357,7 @@ function openCoverZoom(m) {
 // ---------- Addresses ----------
 // Every page has an address, so the browser's Back button, reload and bookmarks work
 const TABS = ["movies", "review", "collections", "wishlist", "performers", "tags", "tasks", "settings"];
-const pageAddress = () => (state.selectedMovie ? `#/movie/${state.selectedMovie.id}` : state.selectedPerformer ? `#/performer/${state.selectedPerformer.id}` : `#/${state.tab}`);
+const pageAddress = () => (state.selectedMovie ? `#/movie/${state.selectedMovie.id}` : state.selectedPerformer ? `#/performer/${state.selectedPerformer.id}` : state.tab === "settings" ? `#/settings/${state.settingsTab}` : `#/${state.tab}`);
 
 function leavePage() {
   history.replaceState({ ...history.state, scroll: window.scrollY }, "");
@@ -1237,7 +1374,10 @@ async function openAddress() {
   const [, kind, id] = location.hash.split("/");
   const saved = history.state || {};
   Object.assign(state, { selectedMovie: null, selectedPerformer: null });
+  const previous = state.tab;
   state.tab = TABS.includes(kind) ? kind : TABS.includes(saved.tab) ? saved.tab : kind === "performer" ? "performers" : "movies";
+  if (state.tab !== previous) { state.search = ""; clearFilters(); }
+  if (state.tab === "settings" && SETTINGS_TABS.some(([k]) => k === id)) state.settingsTab = id;
   if (!history.state) history.replaceState({ tab: state.tab, depth: 0 }, "");
   try {
     if (kind === "movie" && id) {
@@ -1301,7 +1441,7 @@ function bindCancel(root) {
 }
 
 function showMoviesBy(filters) {
-  Object.assign(state, { selectedMovie: null, selectedPerformer: null, tab: "movies", page: 1, tagFilter: "", performerFilter: "", studioFilter: "", ...filters });
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null, tab: "movies", search: "", ...NO_FILTERS, tagFilters: [], page: 1, ...filters });
   loadCurrentTab();
 }
 
@@ -1352,13 +1492,33 @@ function bindAutomation() {
     return deleteBackups(old, `Delete ${old.length} old backup(s) and keep only the latest one? This cannot be undone.`);
   });
   each("[data-delete-backup]", (el) => deleteBackups([el.dataset.deleteBackup], "Delete this backup? This cannot be undone."));
+  const restored = (res) => {
+    toast(res.missing_images ? `Backup restored. Downloading ${res.missing_images} missing images` : "Backup restored");
+    refreshSummary();
+    loadCurrentTab();
+  };
+  on("uploadBackupBtn", () => document.getElementById("uploadBackupFile").click());
+  on("uploadBackupFile", async (input) => {
+    const file = input.files[0];
+    input.value = "";
+    if (!file || !confirm(`Replace the current library data with "${file.name}"? The current data is backed up first.`)) return;
+    await refreshSummary();
+    const busy = state.summary.running[0];
+    if (busy) throw new Error(`${busy.name} is running. Wait until it ends, or stop it, and try again`);
+    const btn = document.getElementById("uploadBackupBtn");
+    btn.disabled = true;
+    try {
+      restored(await uploadFile("/api/backups/upload", file, (part) => { btn.textContent = part < 1 ? `Uploading ${Math.floor(part * 100)}%` : "Restoring…"; }));
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Restore from File…";
+    }
+  });
+  on("recoverImagesBtn", async (el) => { await post("/api/images/recover"); el.disabled = true; toast("Download started"); refreshSummary(); });
   on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
   each("[data-restore]", async (el) => {
     if (!confirm("Replace the current library data with this backup? The current data is backed up first.")) return;
-    await post("/api/backups/restore", { name: el.dataset.restore });
-    toast("Backup restored");
-    refreshSummary();
-    loadCurrentTab();
+    restored(await post("/api/backups/restore", { name: el.dataset.restore }));
   });
   on("autoScrapeBtn", async () => {
     const res = await post("/api/auto-scrape");
@@ -1386,17 +1546,20 @@ function bindAutomation() {
   });
   const openFromReview = async (id, detailTab = "details") => {
     leavePage();
+    state.browse = browseFrom(Number(id));
     Object.assign(state, { selectedMovie: await api(`/api/movies/${id}`), selectedFileIdx: 0, detailTab });
     render();
   };
   each("[data-review-manual]", async (el) => { await openFromReview(el.dataset.reviewManual); openScrapeModal("movie", state.selectedMovie); });
-  each("[data-review-cover]", async (el) => { await openFromReview(el.dataset.reviewCover); document.getElementById("openDdgCoverBtn").click(); });
+  each("[data-review-cover]", async (el) => { await openFromReview(el.dataset.reviewCover); openCoverSearch(); });
   each("[data-review-edit]", (el) => openFromReview(el.dataset.reviewEdit, "edit"));
+  each("[data-candidate-covers]", showCandidateCovers);
   each("[data-review-kind]", (el) => { state.reviewKind = el.dataset.reviewKind; render(); });
   each("[data-dismiss-task]", async (el) => { await api(`/api/tasks/${el.dataset.dismissTask}`, { method: "DELETE" }); return loadCurrentTab(); });
   document.querySelectorAll("img[data-fallback]").forEach((img) => (img.onerror = () => { img.onerror = null; img.src = img.dataset.fallback; }));
+  on("onlyIncompleteChk", (el) => { state.onlyIncomplete = el.checked; render(); });
   each("[data-collection]", (el) => { state.collection = el.dataset.collection; return loadCurrentTab(); });
-  each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio, search: "", missing: "" }));
+  each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio }));
   each("[data-wish-series]", async (el) => {
     const s = state.series[Number(el.dataset.wishSeries)];
     if (s.missing.length - s.wanted.length > 20 && !confirm(`Add ${s.missing.length - s.wanted.length} titles to the Wishlist?`)) return;
@@ -1411,11 +1574,7 @@ function bindAutomation() {
 
 function bindTagFilters() {
   document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
-    state.selectedMovie = null;
-    state.selectedPerformer = null;
-    state.tagFilter = b.dataset.filterTag;
-    state.tab = "movies";
-    loadCurrentTab();
+    showMoviesBy({ tagFilters: [b.dataset.filterTag] });
   }));
 }
 
@@ -1430,7 +1589,7 @@ function bindEvents() {
   const extSel = document.getElementById("extSelect");
   if (extSel) extSel.onchange = (e) => { state.ext = e.target.value; state.page = 1; loadCurrentTab(); };
   const sortSel = document.getElementById("sortSelect");
-  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.page = 1; if (state.sort !== "priority") savePrefs(); loadCurrentTab(); };
+  if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.sortReverse = false; state.page = 1; if (state.sort !== "priority") savePrefs(); loadCurrentTab(); };
   const perPageSel = document.getElementById("perPageSelect");
   if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; state.perf.page = 1; savePrefs(); loadCurrentTab(); };
   document.querySelectorAll("[data-page]").forEach((b) => (b.onclick = async () => {
@@ -1480,12 +1639,35 @@ function bindEvents() {
   const vt = document.getElementById("viewTableBtn");
   if (vt) vt.onclick = () => { state.viewMode = "table"; savePrefs(); render(); };
   document.querySelectorAll("[data-clear]").forEach((b) => (b.onclick = () => {
-    if (b.dataset.clear === "tag") state.tagFilter = "";
-    if (b.dataset.clear === "performer") state.performerFilter = "";
-    if (b.dataset.clear === "studio") state.studioFilter = "";
+    const { clear, value } = b.dataset;
+    if (clear === "tag") state.tagFilters = state.tagFilters.filter((t) => t !== value);
+    else state[clear] = NO_FILTERS[clear];
     state.page = 1;
     loadCurrentTab();
   }));
+  const clearAll = document.getElementById("clearFiltersBtn");
+  if (clearAll) clearAll.onclick = () => { const { format } = state; clearFilters(); state.format = format; loadCurrentTab(); };
+  const toggleFilters = document.getElementById("toggleFiltersBtn");
+  if (toggleFilters) toggleFilters.onclick = () => { state.filtersOpen = !state.filtersOpen; render(); };
+  const filterField = (id, chosen, apply, options) => {
+    const box = document.getElementById(id);
+    if (!box) return;
+    const picker = createTagPicker(box, chosen, (names) => { apply(names); state.page = 1; loadCurrentTab(); }, { create: false, ...options });
+    if (state.focusFilter === id) picker.input.focus();
+  };
+  filterField("filterTags", state.tagFilters, (names) => { state.tagFilters = names; state.focusFilter = "filterTags"; }, { placeholder: "Any" });
+  state.focusFilter = "";
+  filterField("filterPerformer", [state.performerFilter].filter(Boolean), ([name]) => { state.performerFilter = name || ""; }, { url: "/api/performers/names", max: 1, noun: "performer", placeholder: "Any" });
+  filterField("filterStudio", [state.studioFilter].filter(Boolean), ([name]) => { state.studioFilter = name || ""; }, { url: "/api/studios", max: 1, noun: "studio", placeholder: "Any" });
+  document.querySelectorAll("[data-sort]").forEach((b) => (b.onclick = () => {
+    state.sortReverse = state.sort === b.dataset.sort && !state.sortReverse;
+    state.sort = b.dataset.sort;
+    state.page = 1;
+    if (state.sort !== "priority") savePrefs();
+    loadCurrentTab();
+  }));
+  const bulkTags = document.getElementById("bulkTagsBtn");
+  if (bulkTags) bulkTags.onclick = openBulkTags;
 
   // Open Movie / Performer (respects multi-select mode in Movies grid)
   document.querySelectorAll("[data-open-movie]").forEach((el) => (el.onclick = async () => {
@@ -1498,6 +1680,7 @@ function bindEvents() {
     }
     try {
       leavePage();
+      state.browse = browseFrom(mid);
       state.selectedPerformer = null;
       state.selectedMovie = await api(`/api/movies/${mid}`);
       state.selectedFileIdx = 0;
@@ -1570,7 +1753,11 @@ function bindEvents() {
     } catch (e) { toast(e.message); }
   };
   const editMovieForm = document.getElementById("editMovieForm");
-  const tagPicker = editMovieForm && createTagPicker(document.getElementById("movieTagPicker"), state.selectedMovie.tags);
+  const tagPicker = editMovieForm && createTagPicker(document.getElementById("movieTagPicker"), state.selectedMovie.tags, () => { state.editing = true; });
+  state.editing = false;
+  if (editMovieForm) editMovieForm.oninput = (e) => { if (e.target.id !== "moviePageLink") state.editing = true; };
+  bindMovieNav();
+  if (state.selectedMovie) loadMovieNav();
   if (editMovieForm) editMovieForm.onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(editMovieForm);
@@ -1596,47 +1783,9 @@ function bindEvents() {
     } catch (err) { toast(err.message); }
   };
 
-  const quickCoverForm = document.getElementById("quickCoverForm");
-  if (quickCoverForm) quickCoverForm.onsubmit = async (e) => {
-    e.preventDefault();
-    const url = document.getElementById("quickCoverUrl").value.trim();
-    if (!url) return;
-    if (quickCoverForm.side.value === "back") {
-      try {
-        state.selectedMovie = await setBackCover(state.selectedMovie.id, url);
-        toast(state.selectedMovie.poster_url ? "Back cover saved" : "Back cover saved. It is shown once there is a front cover");
-        render();
-      } catch (err) { toast(err.message); }
-      return;
-    }
-    try {
-      state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}/cover-from-url`, {
-        method: "POST",
-        body: JSON.stringify({ url }),
-      });
-      toast("Cover image downloaded and updated");
-      render();
-    } catch (dlErr) {
-      try {
-        state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({ poster_url: url }),
-        });
-        toast("Cover URL updated (could not cache locally)");
-        render();
-      } catch (err) { toast(err.message); }
-    }
-  };
-
   const zoomBtn = document.getElementById("zoomCoverBtn");
   if (zoomBtn) zoomBtn.onclick = () => openCoverZoom(state.selectedMovie);
-  const openDdgBtn = document.getElementById("openDdgCoverBtn");
-  if (openDdgBtn) openDdgBtn.onclick = () => {
-    const m = state.selectedMovie;
-    document.getElementById("ddgQueryInput").value = sanitizeQuery(m.title);
-    document.getElementById("ddgModal").classList.remove("hidden");
-    runDdgSearch();
-  };
+  document.querySelectorAll("[data-search-cover]").forEach((b) => (b.onclick = openCoverSearch));
 
   document.querySelectorAll("[data-remove-cast]").forEach((btn) => (btn.onclick = async (e) => {
     e.stopPropagation();
@@ -1721,11 +1870,19 @@ function bindEvents() {
     } catch (err) { toast(err.message); }
   }));
   const mergeTagsForm = document.getElementById("mergeTagsForm");
+  const mergeFrom = mergeTagsForm && createTagPicker(document.getElementById("mergeTagSource"), [], undefined, { max: 1, create: false, placeholder: "Tag to replace…" });
+  const mergeInto = mergeTagsForm && createTagPicker(document.getElementById("mergeTagTarget"), [], undefined, { max: 1, placeholder: "Tag to keep…" });
+  const tagListSearch = document.getElementById("tagListSearch");
+  if (tagListSearch) tagListSearch.oninput = () => {
+    const q = tagListSearch.value.trim().toLowerCase();
+    document.querySelectorAll("[data-tag-name]").forEach((el) => el.classList.toggle("hidden", !el.dataset.tagName.includes(q)));
+  };
   if (mergeTagsForm) mergeTagsForm.onsubmit = async (e) => {
     e.preventDefault();
-    const source = document.getElementById("mergeTagSource").value;
-    const target = document.getElementById("mergeTagTarget").value.trim();
-    if (!source || !target) return;
+    const [source] = mergeFrom.value();
+    const [target] = mergeInto.value();
+    if (!source || !target) return toast("Choose both tags");
+    if (!confirm(`Replace "${source}" with "${target}" in all movies?`)) return;
     try {
       const res = await api("/api/tags/merge", { method: "POST", body: JSON.stringify({ source, target }) });
       toast(`Merged "${source}" → "${target}" across ${res.updated} movie(s)`);
@@ -1792,6 +1949,7 @@ function bindEvents() {
   document.querySelectorAll("[data-save-key]").forEach((btn) => (btn.onclick = async () => {
     const id = btn.dataset.saveKey;
     const val = document.querySelector(`[data-scraper-key="${id}"]`).value.trim();
+    if (!val) return toast("Paste the API key first");
     await api(`/api/scrapers/${id}`, { method: "PATCH", body: JSON.stringify({ api_key: val }) });
     toast("API key saved");
     loadCurrentTab();
@@ -1799,7 +1957,9 @@ function bindEvents() {
   const testQueryInp = document.getElementById("scraperTestQueryInput");
   if (testQueryInp) testQueryInp.oninput = (e) => { state.scraperTestQuery = e.target.value; };
   document.querySelectorAll("[data-test-scraper]").forEach((btn) => (btn.onclick = async () => {
-    const q = (state.scraperTestQuery || "Heat").trim() || "Heat";
+    const q = document.getElementById("scraperTestQueryInput").value.trim() || "Heat";
+    btn.disabled = true;
+    btn.textContent = "Testing…";
     try {
       state.scraperTestResult = await api(`/api/scrapers/${btn.dataset.testScraper}/test`, { method: "POST", body: JSON.stringify({ query: q }) });
     } catch (e) {
@@ -1843,6 +2003,9 @@ function bindEvents() {
     toast("Scraper removed");
     loadCurrentTab();
   }));
+  document.querySelectorAll("[data-settings-tab]").forEach((b) => (b.onclick = () => { state.settingsTab = b.dataset.settingsTab; render(); }));
+  const newType = document.getElementById("newScraperType");
+  if (newType) newType.onchange = () => { document.getElementById("newScraperKey").hidden = !NEEDS_KEY.includes(newType.value); };
   const addScraperForm = document.getElementById("addScraperForm");
   if (addScraperForm) addScraperForm.onsubmit = async (e) => {
     e.preventDefault();
@@ -1876,7 +2039,7 @@ async function runWishlistSearch() {
     const data = await api(`/api/scrapers/search?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}`);
     state.wlResults = data.items || [];
     if (!state.wlResults.length) {
-      box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">No scraper matches (verify API keys in Scraper &amp; Scan, or enter details manually below).</div>`;
+      box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">No scraper matches (verify API keys in Settings → Scrapers, or enter details manually below).</div>`;
       return;
     }
     box.innerHTML = state.wlResults.map((r, i) => `
@@ -1928,29 +2091,98 @@ async function openFolderBrowser(path) {
   list.querySelectorAll("[data-fb-dir]").forEach((b) => (b.onclick = () => openFolderBrowser(b.dataset.fbDir)));
 }
 
+// ---------- Tags of several movies ----------
+function openBulkTags() {
+  const ids = [...state.selectedIds];
+  document.getElementById("bulkTagsTitle").textContent = `Edit Tags of ${ids.length} Movie${ids.length === 1 ? "" : "s"}`;
+  const add = createTagPicker(document.getElementById("bulkTagsAdd"), []);
+  const remove = createTagPicker(document.getElementById("bulkTagsRemove"), [], undefined, { create: false });
+  const modal = document.getElementById("bulkTagsModal");
+  document.getElementById("bulkTagsForm").onsubmit = async (e) => {
+    e.preventDefault();
+    const body = { ids, add: add.value(), remove: remove.value() };
+    if (!body.add.length && !body.remove.length) return toast("Choose the tags to add or remove");
+    try {
+      const res = await api("/api/movies/bulk-tags", { method: "POST", body: JSON.stringify(body) });
+      toast(`Tags changed on ${res.updated} movie(s)`);
+      modal.classList.add("hidden");
+      state.selectedIds.clear();
+      loadCurrentTab();
+    } catch (err) { toast(err.message); }
+  };
+  modal.classList.remove("hidden");
+}
+document.getElementById("closeBulkTagsModal").onclick = () => document.getElementById("bulkTagsModal").classList.add("hidden");
+
+// ---------- Covers of the suggestions in Review ----------
+// IAFD has no covers, so they are looked for by title on the cover sites
+async function showCandidateCovers(btn) {
+  const row = btn.closest("[data-review-row]");
+  const plain = (text) => sanitizeQuery(text).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const boxes = [...row.querySelectorAll("[data-candidate-cover]")].filter((el) => !el.querySelector("img"));
+  btn.disabled = true;
+  btn.textContent = "Searching…";
+  let found = 0;
+  for (const title of new Set(boxes.map((el) => el.dataset.candidateCover))) {
+    let cover = null;
+    try { cover = ((await api(`/api/images/search?q=${encodeURIComponent(sanitizeQuery(title))}`)).items || []).find((it) => plain(it.title) === plain(title)); } catch (e) { /* counted as not found */ }
+    if (cover) found += 1;
+    boxes.filter((el) => el.dataset.candidateCover === title).forEach((el) => {
+      el.innerHTML = cover ? `<img src="${esc(imgSrc(cover.thumbnail_url || cover.image_url))}" alt="" title="Found by title on ${esc(cover.source)}, it can be of another edition" />` : `<span class="muted">No cover</span>`;
+    });
+  }
+  btn.textContent = found ? "Covers found by title" : "No covers found";
+}
+
 // ---------- Global Listeners ----------
-document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; state.tab = "movies"; loadCurrentTab(); };
+// Another page starts without the search and the filters of the previous one
+function changeTab(tab) {
+  if (state.tab === tab) return;
+  Object.assign(state, { tab, search: "", selectMode: false }, state.sort === "priority" ? { sort: "title", sortReverse: false } : {});
+  clearFilters();
+  state.perf.page = 1;
+  state.selectedIds.clear();
+  clearTimeout(searchDebounce);
+}
+
+document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; changeTab("movies"); loadCurrentTab(); };
 document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () => {
   state.selectedMovie = null;
   state.selectedPerformer = null;
-  if (state.tab !== b.dataset.tab) Object.assign(state, { format: "ALL", ext: "ALL", organized: "ALL", missing: "", page: 1, selectMode: false }, state.sort === "priority" ? { sort: "title" } : {});
   state.selectedIds.clear();
-  state.tab = b.dataset.tab;
+  changeTab(b.dataset.tab);
   loadCurrentTab();
 }));
 
+document.querySelectorAll(".search-clear").forEach((b) => (b.onclick = () => { onSearch(""); b.parentElement.querySelector("input").focus(); }));
+
+// Escape closes the window on top
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || e.defaultPrevented) return;
+  const open = [...document.querySelectorAll(".modal-backdrop:not(.hidden)")].pop();
+  if (open) open.querySelector(".modal-head .icon-btn").click();
+});
+
 let searchDebounce = null;
+function syncSearch() {
+  document.querySelectorAll(".search-wrap").forEach((wrap) => {
+    const input = wrap.querySelector("#searchInput, #searchInputMobile");
+    if (!input) return;
+    if (input.value !== state.search) input.value = state.search;
+    wrap.querySelector(".search-clear").classList.toggle("hidden", !state.search);
+  });
+}
+
 function onSearch(val) {
   state.search = val;
   state.page = 1;
   state.perf.page = 1;
-  document.getElementById("searchInput").value = val;
-  document.getElementById("searchInputMobile").value = val;
   if (state.selectedMovie || state.selectedPerformer) {
     state.tab = state.selectedPerformer ? "performers" : "movies";
     state.selectedMovie = null;
     state.selectedPerformer = null;
-  }
+  } else if (["tasks", "settings"].includes(state.tab)) state.tab = "movies"; // nothing to search there
+  syncSearch();
   clearTimeout(searchDebounce);
   searchDebounce = setTimeout(loadCurrentTab, 200);
 }
@@ -2460,6 +2692,12 @@ function bindCoverCards(root) {
 }
 
 // ---------- Online Cover Search Modal (No API Key) ----------
+function openCoverSearch() {
+  document.getElementById("ddgQueryInput").value = sanitizeQuery(state.selectedMovie.title);
+  document.getElementById("ddgModal").classList.remove("hidden");
+  runDdgSearch();
+}
+
 async function runDdgSearch() {
   const q = document.getElementById("ddgQueryInput").value.trim();
   const grid = document.getElementById("ddgResultsGrid");

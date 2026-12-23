@@ -6,10 +6,13 @@ import hashlib
 import json
 import mimetypes
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import urllib.parse
 import zipfile
+import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -57,6 +60,7 @@ IN_REVIEW = (
     f"(match_status != 'dismissed' AND {NO_POSTER} AND COALESCE(cover_searched_at, '') != ''))"
 )
 MAX_BACKUPS = 10
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
 HAS_FILES = "EXISTS (SELECT 1 FROM media_files WHERE media_files.movie_id = movies.id)"
 
 
@@ -242,6 +246,8 @@ class Database:
         self.performers_dir.mkdir(parents=True, exist_ok=True)
         self.scrapers_dir.mkdir(parents=True, exist_ok=True)
         self.backups_dir = config_dir / "backups"
+        for unfinished in self.backups_dir.glob("*.partial"):
+            unfinished.unlink(missing_ok=True)
         self._init_schema()
         self._restore_overwritten_performers()
 
@@ -642,15 +648,16 @@ class Database:
         search: str = "",
         fmt: str = "ALL",
         ext: str = "ALL",
-        tag: str = "",
+        tags: list[str] | None = None,
         performer: str = "",
         organized: str = "ALL",
         sort: str = "title",
         studio: str = "",
         missing: str = "",
         wishlist: bool = False,
+        reverse: bool = False,
     ) -> list[dict[str, Any]]:
-        """Movies with files or, with wishlist=True, the movies that are wanted."""
+        """Movies with files or, with wishlist=True, the movies that are wanted. They need all of the given tags."""
         with self.connect() as conn:
             only = "wanted != ''" if wishlist else HAS_FILES
             if missing == "REVIEW":
@@ -693,7 +700,7 @@ class Database:
                 continue
             if missing == "METADATA" and m["scraper_source"]:
                 continue
-            if tag and tag not in m["tags"]:
+            if tags and not set(tags) <= set(m["tags"]):
                 continue
             if performer and not any(p["name"] == performer for p in m["performers"]):
                 continue
@@ -713,20 +720,23 @@ class Database:
                     continue
             result.append(m)
 
-        if sort == "year":
-            result.sort(key=lambda x: (-(x["year"] or 0), _natural_key(x["title"])))
-        elif sort == "size":
-            result.sort(key=lambda x: x["status"]["total_size_gb"], reverse=True)
-        elif sort == "priority":
-            order = {"High": 0, "Medium": 1, "Low": 2}
-            result.sort(key=lambda x: (order.get(x["wanted_priority"], 1), _natural_key(x["title"])))
-        elif sort == "status":
-            rank = lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1)
-            result.sort(key=lambda x: (-rank(x), _natural_key(x["title"])))
-        elif sort == "added":
-            result.sort(key=lambda x: x["id"], reverse=True)
-        else:
-            result.sort(key=lambda x: (_natural_key(x["title"]), x["year"] or 0))
+        # Sorting is stable, so movies that are equal stay in the order of their titles
+        priority = {"High": 0, "Medium": 1, "Low": 2}
+        result.sort(key=lambda x: (_natural_key(x["title"]), x["year"] or 0))
+        keys: dict[str, tuple[Callable[[dict[str, Any]], Any], bool]] = {  # (key, whether the highest comes first)
+            "year": (lambda x: x["year"] or 0, True),
+            "size": (lambda x: x["status"]["total_size_gb"], True),
+            "priority": (lambda x: priority.get(x["wanted_priority"], 1), False),
+            "status": (lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1), True),
+            "added": (lambda x: x["id"], True),
+            "studio": (lambda x: (x["studio"] or "\uffff").lower(), False),
+            "organized": (lambda x: x["organized"], True),
+        }
+        if sort in keys:
+            key, highest_first = keys[sort]
+            result.sort(key=key, reverse=highest_first != reverse)
+        elif reverse:
+            result.reverse()
         return result
 
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
@@ -857,9 +867,9 @@ class Database:
             "updated_at": row["updated_at"],
         }
 
-    @staticmethod
-    def _asset_url(bucket: str, local_path: str | None, remote_url: str | None) -> str:
-        if local_path:
+    def _asset_url(self, bucket: str, local_path: str | None, remote_url: str | None) -> str:
+        folder = self.posters_dir if bucket == "posters" else self.performers_dir
+        if local_path and (folder / Path(local_path).name).is_file():
             return f"/assets/{bucket}/{Path(local_path).name}"
         return remote_url or ""
 
@@ -1384,6 +1394,15 @@ class Database:
             "countries": sorted(countries, key=lambda c: (-countries[c], c)),
             "genders": sorted({label(r) for r in rows} - {""}),
         }
+
+    def performer_names(self) -> list[dict[str, Any]]:
+        """Names with their number of movies, the most frequent first."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT p.name, COUNT(*) AS count FROM performers p JOIN movie_performers mp ON mp.performer_id = p.id "
+                "GROUP BY p.name ORDER BY count DESC, lower(p.name)"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_performer(self, perf_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -2000,10 +2019,20 @@ class Database:
         """Replace the database with a backup. Returns the name of a new backup of the replaced data."""
         if name not in {b["name"] for b in self.list_backups()}:
             raise ValueError("Backup not found")
-        src = sqlite3.connect(str(self.backups_dir / name))
+        return self._restore_from(self.backups_dir / name)
+
+    def _restore_from(self, path: Path) -> str:
+        src = sqlite3.connect(str(path))
         try:
-            if src.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            try:
+                healthy = src.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+                tables = {r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            except sqlite3.DatabaseError:
+                healthy, tables = False, set()
+            if not healthy:
                 raise ValueError("This backup is damaged and was not restored")
+            if not {"movies", "media_files", "performers", "settings"} <= tables:
+                raise ValueError("This is not a Stash-Movies backup")
             previous = self.backup()
             with _lock:
                 dst = self.connect()
@@ -2016,6 +2045,102 @@ class Database:
         self._init_schema()
         self._restore_overwritten_performers()
         return previous
+
+    # ---------- Full backups ----------
+    def _backup_files(self) -> list[tuple[Path, str]]:
+        """Images and installed scrapers as (file, name in the archive)."""
+        folders = {"posters": self.posters_dir, "performers": self.performers_dir, "scrapers": self.scrapers_dir}
+        return [
+            (f, f"{name}/{f.relative_to(folder).as_posix()}")
+            for name, folder in folders.items()
+            for f in sorted(folder.rglob("*"))
+            if f.is_file() and not f.is_symlink() and f.suffix != ".partial" and "__pycache__" not in f.parts
+        ]
+
+    def full_backup_size(self) -> int:
+        return self.db_path.stat().st_size + sum(f.stat().st_size for f, _ in self._backup_files())
+
+    def write_full_backup(self, out: Any) -> None:
+        """Write the database, the images and the scrapers as one zip file. The output does not have to be seekable."""
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / f"stash_movies_{datetime.now().strftime('%Y%m%d-%H%M%S')}.db"
+            src, dst = self.connect(), sqlite3.connect(str(copy))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            with zipfile.ZipFile(out, "w", strict_timestamps=False) as archive:
+                archive.write(copy, copy.name, zipfile.ZIP_DEFLATED)
+                for path, name in self._backup_files():
+                    try:
+                        archive.write(path, name)  # images are compressed already
+                    except FileNotFoundError:
+                        pass  # replaced in the meantime
+
+    def _archive_target(self, name: str) -> Path | None:
+        """Where a file of a full backup belongs, or None for anything that is not part of one."""
+        parts = name.split("/")
+        if "\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts):
+            return None
+        if len(parts) == 2 and parts[0] in ("posters", "performers"):
+            folder = self.posters_dir if parts[0] == "posters" else self.performers_dir
+            return folder / parts[1] if Path(parts[1]).suffix.lower() in IMAGE_SUFFIXES else None
+        return self.scrapers_dir.joinpath(*parts[1:]) if len(parts) > 1 and parts[0] == "scrapers" else None
+
+    def restore_file(self, path: Path) -> dict[str, Any]:
+        """Restore an uploaded backup: a zip file with or without images, or just the database."""
+        if not zipfile.is_zipfile(path):
+            return {"previous": self._restore_from(path), "files": 0}
+        with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory(dir=self.backups_dir) as folder:
+            databases = [i for i in archive.infolist() if re.fullmatch(r"stash_movies_[\w-]+\.db", i.filename)]
+            if len(databases) != 1:
+                raise ValueError("This is not a Stash-Movies backup")
+            files = [(i, target) for i in archive.infolist() if (target := self._archive_target(i.filename))]
+            if sum(i.file_size for i in (databases[0], *(i for i, _ in files))) > shutil.disk_usage(self.config_dir).free:
+                raise ValueError("There is not enough free space in /config")
+            try:
+                damaged = archive.testzip()
+            except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, NotImplementedError) as exc:
+                raise ValueError("This backup is damaged and was not restored") from exc
+            if damaged:
+                raise ValueError("This backup is damaged and was not restored")
+            previous = self._restore_from(Path(archive.extract(databases[0], folder)))
+            for info, target in files:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                partial = target.with_name(f"{target.name}.partial")
+                with archive.open(info) as src, open(partial, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                partial.replace(target)
+        return {"previous": previous, "files": len(files)}
+
+    # ---------- Missing images ----------
+    def missing_images(self) -> list[dict[str, Any]]:
+        """Images that the database knows but that are not in /config, for example after restoring only the database."""
+        saved = {folder: {f.name for f in folder.iterdir()} for folder in (self.posters_dir, self.performers_dir)}
+        with self.connect() as conn:
+            rows = [
+                (kind, self.performers_dir if kind == "photo" else self.posters_dir, r)
+                for kind, sql in (
+                    ("cover", "SELECT id, title AS name, poster_url AS url, poster_path AS path FROM movies WHERE poster_path != ''"),
+                    ("back", "SELECT id, title AS name, back_url AS url, back_path AS path FROM movies WHERE back_path != ''"),
+                    ("photo", "SELECT id, name, image_url AS url, image_path AS path FROM performers WHERE image_path != ''"),
+                )
+                for r in conn.execute(sql).fetchall()
+            ]
+        return [{**dict(r), "kind": kind, "folder": folder} for kind, folder, r in rows if Path(r["path"]).name not in saved[folder]]
+
+    def forget_image(self, image: dict[str, Any]) -> None:
+        """Drop an image that cannot be downloaded again, so that the next run looks for another one."""
+        sql = {
+            "cover": "UPDATE movies SET poster_url='', poster_path='', poster_width=0, poster_height=0, cover_searched_at='', "
+                     "improve_sources='' WHERE id=? AND poster_path=?",
+            "back": "UPDATE movies SET back_url='', back_path='', back_checked_url='' WHERE id=? AND back_path=?",
+            "photo": "UPDATE performers SET image_url='', image_path='', scraped_at='' WHERE id=? AND image_path=?",
+        }[image["kind"]]
+        with _lock, self.connect() as conn:
+            conn.execute(sql, (image["id"], image["path"]))
+            conn.commit()
 
     # ---------- Automatic scraping ----------
     def movies_to_scrape(self, retry_before: str) -> list[int]:
@@ -2331,14 +2456,17 @@ class Database:
         """Numbered series, with the volumes that are missing up to the highest one owned."""
         groups: dict[tuple[str, ...], dict[str, Any]] = {}
         with self.connect() as conn:
-            rows = conn.execute(f"SELECT id, title, year, studio FROM movies WHERE {HAS_FILES}").fetchall()
+            rows = conn.execute(f"SELECT id, title, year, studio, poster_path, poster_url FROM movies WHERE {HAS_FILES}").fetchall()
             wanted = {parse_title(r["title"]) for r in conn.execute("SELECT title FROM movies WHERE wanted != ''").fetchall()}
         for r in rows:
             parsed = parse_title(r["title"])
             if parsed.number is None or parsed.number > 999:
                 continue
             group = groups.setdefault(parsed.words, {"name": series_name(r["title"]), "studio": "", "volumes": {}})
-            group["volumes"].setdefault(parsed.number, {"id": r["id"], "title": r["title"], "year": r["year"]})
+            group["volumes"].setdefault(parsed.number, {
+                "id": r["id"], "title": r["title"], "year": r["year"],
+                "poster_url": self._asset_url("posters", r["poster_path"], r["poster_url"]),
+            })
             group["studio"] = group["studio"] or r["studio"] or ""
         out = []
         for words, g in groups.items():
@@ -2432,6 +2560,25 @@ class Database:
             )
             conn.commit()
             return cur.rowcount
+
+    def bulk_edit_tags(self, movie_ids: list[int], add: list[Any], remove: list[Any]) -> int:
+        """Add and remove tags on several movies. Returns how many changed."""
+        known = self.known_tags()
+        add = [known.get(t.lower(), t) for t in normalize_tags(add)]
+        unwanted = {t.lower() for t in normalize_tags(remove)}
+        changed = 0
+        with _lock, self.connect() as conn:
+            for movie_id in dict.fromkeys(movie_ids):
+                row = conn.execute("SELECT tags_json FROM movies WHERE id = ?", (movie_id,)).fetchone()
+                if not row:
+                    continue
+                before = json.loads(row["tags_json"] or "[]")
+                after = normalize_tags([*(t for t in before if t.lower() not in unwanted), *add])
+                if after != before:
+                    conn.execute("UPDATE movies SET tags_json=?, updated_at=? WHERE id=?", (json.dumps(after), utc_now(), movie_id))
+                    changed += 1
+            conn.commit()
+        return changed
 
     def delete_scraper(self, scraper_id: int) -> bool:
         with _lock, self.connect() as conn:

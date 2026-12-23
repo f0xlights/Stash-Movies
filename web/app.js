@@ -16,7 +16,6 @@ const state = {
   settings: null,
   settingsTab: "library",
   backups: [],
-  fullBackup: {},
   sort: "title",
   page: 1,
   perPage: 40,
@@ -198,6 +197,7 @@ async function loadCurrentTab() {
       const data = await api(`/api/movies?${movieQuery()}&page=${state.page}&per_page=${state.perPage}`);
       state.movies = data.items || [];
       state.total = data.total;
+      state.movieIds = data.ids;
       const maxPage = Math.max(1, Math.ceil(state.total / state.perPage));
       if (state.page > maxPage) state.page = maxPage;
     } else if (state.tab === "review") {
@@ -231,7 +231,6 @@ async function loadCurrentTab() {
       ]);
       state.settings = settings;
       state.backups = backups.items || [];
-      state.fullBackup = backups;
       state.folders = f.items || [];
       state.mediaDir = f.media_dir || "/media";
       state.scrapers = s.items || [];
@@ -439,8 +438,6 @@ function fmtUtc(text) {
   return isNaN(d) ? text : d.toLocaleString("en-GB");
 }
 
-const fmtSize = (bytes) => (bytes >= 1073741824 ? `${(bytes / 1073741824).toFixed(1)} GB` : `${((bytes || 0) / 1048576).toFixed(1)} MB`);
-
 function fmtTime(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
   const h = Math.floor(s / 3600);
@@ -506,7 +503,7 @@ function browseFrom(id) {
   if (state.selectedPerformer) return { ids: state.selectedPerformer.movies.map((m) => m.id) };
   if (state.tab === "collections") return { ids: (state.series.find((s) => s.owned.some((o) => o.id === id))?.owned || []).map((o) => o.id) };
   if (state.tab === "review") return { ids: state.review.filter((m) => state.reviewKind === "all" || m.reason === state.reviewKind).map((m) => m.id) };
-  return null;
+  return ["movies", "wishlist"].includes(state.tab) && !state.selectedMovie ? { ids: state.movieIds || [] } : null;
 }
 
 function renderMovieDetailView() {
@@ -1246,13 +1243,12 @@ function renderSettingsView() {
       <div class="panel stack gap-md">
           <div>
             <h2 style="margin:0;font-size:16px">Full Backup</h2>
-            <p class="muted small" style="margin:2px 0 0">One ZIP with the database, covers, performer photos and installed scrapers, about ${fmtSize(state.fullBackup.full_size)}. Restore it here, on this or on a new installation. Restore only files that you downloaded yourself, because scrapers can run programs.</p>
+            <p class="muted small" style="margin:2px 0 0">One ZIP with the database, covers, performer photos and installed scrapers. Restore it here, on this or on a new installation. Restore only files that you downloaded yourself, because scrapers can run programs.</p>
           </div>
           <div class="row wrap gap-xs">
             <a class="btn btn-secondary" href="/api/backups/full" download>Download Full Backup</a>
             <button type="button" id="uploadBackupBtn" class="btn btn-secondary">Restore from File…</button>
             <input type="file" id="uploadBackupFile" accept=".zip,.db" hidden />
-            ${state.fullBackup.missing_images ? `<button type="button" id="recoverImagesBtn" class="btn btn-secondary">Download ${state.fullBackup.missing_images} Missing Images</button>` : ""}
           </div>
       </div>
 
@@ -1492,8 +1488,8 @@ function bindAutomation() {
     return deleteBackups(old, `Delete ${old.length} old backup(s) and keep only the latest one? This cannot be undone.`);
   });
   each("[data-delete-backup]", (el) => deleteBackups([el.dataset.deleteBackup], "Delete this backup? This cannot be undone."));
-  const restored = (res) => {
-    toast(res.missing_images ? `Backup restored. Downloading ${res.missing_images} missing images` : "Backup restored");
+  const restored = () => {
+    toast("Backup restored");
     refreshSummary();
     loadCurrentTab();
   };
@@ -1508,17 +1504,18 @@ function bindAutomation() {
     const btn = document.getElementById("uploadBackupBtn");
     btn.disabled = true;
     try {
-      restored(await uploadFile("/api/backups/upload", file, (part) => { btn.textContent = part < 1 ? `Uploading ${Math.floor(part * 100)}%` : "Restoring…"; }));
+      await uploadFile("/api/backups/upload", file, (part) => { btn.textContent = part < 1 ? `Uploading ${Math.floor(part * 100)}%` : "Restoring…"; });
+      restored();
     } finally {
       btn.disabled = false;
       btn.textContent = "Restore from File…";
     }
   });
-  on("recoverImagesBtn", async (el) => { await post("/api/images/recover"); el.disabled = true; toast("Download started"); refreshSummary(); });
   on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
   each("[data-restore]", async (el) => {
     if (!confirm("Replace the current library data with this backup? The current data is backed up first.")) return;
-    restored(await post("/api/backups/restore", { name: el.dataset.restore }));
+    await post("/api/backups/restore", { name: el.dataset.restore });
+    restored();
   });
   on("autoScrapeBtn", async () => {
     const res = await post("/api/auto-scrape");

@@ -504,7 +504,7 @@ class AutoScrapeTests(AutoScrapeCase):
         data = self._full_backup()
         self._wipe()
         status, res = self._upload(data)
-        self.assertEqual((status, res["files"], res["missing_images"]), (200, 4, 0))
+        self.assertEqual((status, res["files"]), (200, 4))
         movie = self.db.get_movie(mid)
         self.assertEqual((movie["tags"], movie["poster_url"], movie["back_url"]), (["Beach"], "/assets/posters/front.png", "/assets/posters/back.png"))
         self.assertEqual(movie["performers"][0]["image_url"], "/assets/performers/photo.png")
@@ -533,19 +533,6 @@ class AutoScrapeTests(AutoScrapeCase):
                 archive.writestr(name, "x")
         self.assertEqual(self._upload(out.getvalue())[1]["files"], 4)
         self.assertEqual([p for p in self.db.config_dir.parent.rglob("evil*")], [])
-
-    def test_missing_images_are_downloaded_again(self) -> None:
-        mid = self._full_library()
-        name = self.db.backup()
-        self.images["http://x/front.png"] = png(400, 600)
-        self._wipe()
-        res = self._request("POST", "/api/backups/restore", {"name": name})[1]
-        self.assertEqual(res["missing_images"], 3)
-        self._wait(get_tasks(1)[0]["id"])
-        self.assertEqual(self.db.get_movie(mid)["poster_url"], "/assets/posters/front.png")
-        self.assertEqual(self.db.get_movie(mid)["back_url"], "")  # had no link
-        self.assertEqual([i["kind"] for i in self.db.missing_images()], ["photo"])  # failed, and is tried again
-        self.assertEqual(self.db.get_movie(mid)["performers"][0]["image_url"], "http://x/photo.png")
 
     def test_backup_and_restore(self) -> None:
         mid = self._add("Shift #2", 2005)

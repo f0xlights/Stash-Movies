@@ -240,14 +240,6 @@ class Handler(BaseHTTPRequestHandler):
         if running:
             raise ValueError(f"{running[0]} is running. Wait until it ends, or stop it, and try again")
 
-    def _after_restore(self) -> int:
-        """Returns the number of images that are missing, and starts their download."""
-        self.server.db.apply_proxy()
-        missing = len(self.server.db.missing_images())
-        if missing:
-            self.server.scraper.recover_images()
-        return missing
-
     def _restore_upload(self) -> None:
         # Other websites cannot send this type without the browser asking first
         if self.headers.get("Content-Type") != "application/octet-stream":
@@ -281,7 +273,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             upload.unlink(missing_ok=True)
         log("INFO", "backup", f"Restored an uploaded backup with {res['files']} image and scraper file(s). The previous data was saved as {res['previous']}")
-        return self._send_json({**res, "missing_images": self._after_restore()})
+        db.apply_proxy()
+        return self._send_json(res)
 
     # ---------- DVD playback ----------
     def _movie_file(self, file_id: int) -> tuple[dict[str, Any], Path] | None:
@@ -516,14 +509,15 @@ class Handler(BaseHTTPRequestHandler):
                 wishlist=q("wishlist") == "1",
                 reverse=q("reverse") == "1",
             )
-            if q("ids") == "1":  # to go from one movie to the next
-                return self._send_json({"ids": [m["id"] for m in movies]})
+            ids = [m["id"] for m in movies]  # to go from one movie to the next
+            if q("ids") == "1":
+                return self._send_json({"ids": ids})
             total, per_page = len(movies), _int(q("per_page"))
             if per_page:
                 pages = max(1, -(-total // per_page))
                 page = min(max(1, _int(q("page"), 1)), pages)
                 movies = movies[(page - 1) * per_page : page * per_page]
-            return self._send_json({"items": movies, "total": total})
+            return self._send_json({"items": movies, "total": total, "ids": ids})
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
         if m:
@@ -585,8 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         if path == "/api/backups":
-            db = self.server.db
-            return self._send_json({"items": db.list_backups(), "full_size": db.full_backup_size(), "missing_images": len(db.missing_images())})
+            return self._send_json({"items": self.server.db.list_backups()})
 
         if path == "/api/backups/full":
             return self._send_full_backup()
@@ -760,9 +753,6 @@ class Handler(BaseHTTPRequestHandler):
             log("INFO", "backup", f"Deleted {deleted} backup(s)")
             return self._send_json({"deleted": deleted})
 
-        if path == "/api/images/recover":
-            return self._send_json({"task_id": self.server.scraper.recover_images()}, 202)
-
         if path == "/api/backups/restore":
             try:
                 self._check_idle()
@@ -770,7 +760,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send_json({"error": str(exc)}, 400)
             log("INFO", "backup", f"Restored {body['name']}. The previous data was saved as {previous}")
-            return self._send_json({"restored": body["name"], "previous": previous, "missing_images": self._after_restore()})
+            self.server.db.apply_proxy()
+            return self._send_json({"restored": body["name"], "previous": previous})
 
         if path == "/api/performers/delete-unused":
             log("INFO", "backup", f"Database saved as {self.server.db.backup()}")

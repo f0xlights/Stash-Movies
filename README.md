@@ -114,7 +114,6 @@ After each scan and at startup, the app looks up movies without metadata, then c
 - Adult Empire and AEBN are searched only through the proxy set in **Settings → Covers & Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
 - The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies are kept. In **Settings → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. **Download Full Backup** makes one ZIP that also has the covers, performer photos and installed scrapers. **Restore from File…** accepts both kinds of ZIP, also on a new installation, which then only needs the same `/media` folders.
-- Covers and photos that are missing in `/config`, for example after restoring a backup without images, are downloaded again from their site. If they are no longer there, the app looks for another cover.
 
 ---
 

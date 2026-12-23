@@ -867,9 +867,9 @@ class Database:
             "updated_at": row["updated_at"],
         }
 
-    def _asset_url(self, bucket: str, local_path: str | None, remote_url: str | None) -> str:
-        folder = self.posters_dir if bucket == "posters" else self.performers_dir
-        if local_path and (folder / Path(local_path).name).is_file():
+    @staticmethod
+    def _asset_url(bucket: str, local_path: str | None, remote_url: str | None) -> str:
+        if local_path:  # not looked for on the disk: lists have thousands of images, and shares are slow
             return f"/assets/{bucket}/{Path(local_path).name}"
         return remote_url or ""
 
@@ -2057,9 +2057,6 @@ class Database:
             if f.is_file() and not f.is_symlink() and f.suffix != ".partial" and "__pycache__" not in f.parts
         ]
 
-    def full_backup_size(self) -> int:
-        return self.db_path.stat().st_size + sum(f.stat().st_size for f, _ in self._backup_files())
-
     def write_full_backup(self, out: Any) -> None:
         """Write the database, the images and the scrapers as one zip file. The output does not have to be seekable."""
         with tempfile.TemporaryDirectory() as folder:
@@ -2113,34 +2110,6 @@ class Database:
                     shutil.copyfileobj(src, dst)
                 partial.replace(target)
         return {"previous": previous, "files": len(files)}
-
-    # ---------- Missing images ----------
-    def missing_images(self) -> list[dict[str, Any]]:
-        """Images that the database knows but that are not in /config, for example after restoring only the database."""
-        saved = {folder: {f.name for f in folder.iterdir()} for folder in (self.posters_dir, self.performers_dir)}
-        with self.connect() as conn:
-            rows = [
-                (kind, self.performers_dir if kind == "photo" else self.posters_dir, r)
-                for kind, sql in (
-                    ("cover", "SELECT id, title AS name, poster_url AS url, poster_path AS path FROM movies WHERE poster_path != ''"),
-                    ("back", "SELECT id, title AS name, back_url AS url, back_path AS path FROM movies WHERE back_path != ''"),
-                    ("photo", "SELECT id, name, image_url AS url, image_path AS path FROM performers WHERE image_path != ''"),
-                )
-                for r in conn.execute(sql).fetchall()
-            ]
-        return [{**dict(r), "kind": kind, "folder": folder} for kind, folder, r in rows if Path(r["path"]).name not in saved[folder]]
-
-    def forget_image(self, image: dict[str, Any]) -> None:
-        """Drop an image that cannot be downloaded again, so that the next run looks for another one."""
-        sql = {
-            "cover": "UPDATE movies SET poster_url='', poster_path='', poster_width=0, poster_height=0, cover_searched_at='', "
-                     "improve_sources='' WHERE id=? AND poster_path=?",
-            "back": "UPDATE movies SET back_url='', back_path='', back_checked_url='' WHERE id=? AND back_path=?",
-            "photo": "UPDATE performers SET image_url='', image_path='', scraped_at='' WHERE id=? AND image_path=?",
-        }[image["kind"]]
-        with _lock, self.connect() as conn:
-            conn.execute(sql, (image["id"], image["path"]))
-            conn.commit()
 
     # ---------- Automatic scraping ----------
     def movies_to_scrape(self, retry_before: str) -> list[int]:

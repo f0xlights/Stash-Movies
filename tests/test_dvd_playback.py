@@ -100,6 +100,63 @@ def numbered(first: int, count: int) -> bytes:
     return b"".join(pad(b"S%06d" % i) for i in range(first, first + count))
 
 
+def field_coded_video(frames: int = 30, width: int = 720, height: int = 480) -> bytes:
+    """MPEG-2 where each frame is two pictures, one per field, as on many interlaced NTSC discs.
+
+    A key frame is an I picture with the even lines and a P picture, copied from it, with the odd ones.
+    """
+    bits: list[str] = []
+    put = lambda value, size: bits.append(format(value, f"0{size}b"))
+
+    def start(code: int) -> None:
+        length = sum(map(len, bits))
+        bits.append("0" * (-length % 8))
+        put(0x100 | code, 32)
+
+    columns, rows = width // 16, height // 32
+    luma_sizes = ("100", "00", "01", "101", "110", "1110", "11110", "111110", "1111110")
+
+    def picture(number: int, intra: bool, bottom: bool) -> None:
+        start(0x00)
+        put(number, 10), put(1 if intra else 2, 3), put(0xFFFF, 16)
+        bits.append("0" if intra else "01110")
+        start(0xB5)
+        put(8, 4), put(0xFFFF if intra else 0x11FF, 16), put(0, 2), put(2 if bottom else 1, 2), put(0, 10)
+        for row in range(rows):
+            start(1 + row)
+            put(2, 5), put(0, 1)
+            previous = 128
+            for column in range(columns):
+                if not intra:  # copy the block from the even lines, without movement
+                    bits.append("1" + "001" + "01" + "0" + "11")
+                    continue
+                bits.append("11")
+                level = 60 + (column * 7 + row * 11) % 130
+                for difference in (level - previous, 0, 0, 0):
+                    size = abs(difference).bit_length()
+                    bits.append(luma_sizes[size])
+                    if size:
+                        put(difference if difference > 0 else difference + (1 << size) - 1, size)
+                    bits.append("10")
+                bits.append("0010" * 2)
+                previous = level
+
+    for frame in range(frames):
+        number = frame % 15
+        if not number:
+            start(0xB3)
+            put(width, 12), put(height, 12), put(2, 4), put(4, 4), put(15000, 18), put(1, 1), put(112, 10), put(0, 3)
+            start(0xB5)
+            put(1, 4), put(0x48, 8), put(0, 1), put(1, 2), put(0, 16), put(1, 1), put(0, 16)
+            start(0xB8)
+            put(1 << 12, 25), put(2, 2)
+        picture(number, not number, False)
+        picture(number, False, True)
+    start(0xB7)
+    text = "".join(bits)
+    return int(text, 2).to_bytes(len(text) // 8, "big")
+
+
 class DvdImageTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -215,6 +272,19 @@ class PlaybackTest(unittest.TestCase):
         status, body = self.get(f"/api/stream/{self.ids['Good']}?start=10")
         self.assertEqual(status, 200)
         self.assertAlmostEqual(self.seconds(body), 10, delta=2)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is not installed")
+    def test_previews_of_field_coded_discs_have_all_lines(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        (folder / "a.m2v").write_bytes(field_coded_video())
+        subprocess.run(["ffmpeg", "-v", "error", "-r", "30000/1001", "-i", str(folder / "a.m2v"), "-c", "copy", "-f", "dvd", str(folder / "a.vob")], check=True)
+        image = mock.Mock()
+        image.read.return_value = [(folder / "a.vob").read_bytes()]
+        jpeg = transcode._dvd_frame(image, 0, 1, "null")
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"], input=jpeg, capture_output=True).stdout
+        even, odd = raw[200 * 720 : 201 * 720], raw[201 * 720 : 202 * 720]
+        self.assertLess(max(abs(a - b) for a, b in zip(even, odd)), 12)
 
     @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is not installed")
     def test_details_of_a_video_file(self):

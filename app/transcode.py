@@ -24,6 +24,7 @@ SPRITE_COLS = 10
 SPRITE_ROWS = 10
 TILE_W = 160
 TILE_H = 90
+PREVIEW_VERSION = 2  # raise it to create saved previews again
 FRAME_BYTES = 1_000_000  # enough for the first complete picture at any DVD bitrate
 
 _SQUARE_PIXELS = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
@@ -199,7 +200,8 @@ def _dvd_frame(image: DvdImage, seconds: float, duration: float, filters: str) -
         data += part
         if len(data) >= FRAME_BYTES:
             break
-    return _jpeg(["-skip_frame", "nokey", "-f", "mpeg", "-i", "pipe:0"], filters, data)
+    # Not "nokey": on interlaced discs the second half of a key frame is a P picture, and its lines would stay green
+    return _jpeg(["-skip_frame", "bidir", "-f", "mpeg", "-i", "pipe:0"], filters, data)
 
 
 def _poster(path: Path, image: DvdImage | None, duration: float) -> bytes:
@@ -228,7 +230,7 @@ def _sprite(image: DvdImage, duration: float) -> bytes:
 def preview_file(folder: Path, file_id: int, kind: str, path: Path, image: DvdImage | None, duration: float) -> Path | None:
     """Cached "poster" or "sprite" JPEG of a media file, created on first use."""
     st = path.stat()
-    version = hashlib.sha1(f"{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+    version = hashlib.sha1(f"{PREVIEW_VERSION}|{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
     target = folder / f"{file_id}-{kind}-{version}.jpg"
     with _preview_locks[f"{file_id}-{kind}"]:
         if target.exists():

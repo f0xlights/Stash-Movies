@@ -76,6 +76,12 @@ def studio_key(studio: str) -> str:
     return " ".join([w for w in words if w not in _STUDIO_NOISE] or words)
 
 
+
+def other_studio(a: str, b: str) -> bool:
+    """Whether both studios are known and differ: movies with the same title are then different."""
+    return bool(a and b) and studio_key(a) != studio_key(b)
+
+
 def score_title(title: str, year: int | None, other: str, other_year: int | None) -> int:
     """Return 0-100: how likely both titles name the same movie."""
     ours, theirs = parse_title(title), parse_title(other)

@@ -442,9 +442,10 @@ class Handler(BaseHTTPRequestHandler):
             if not title:
                 continue
             year = int(item["year"]) if item.get("year") else None
-            same = db.find_same_movie(title, year, str(item.get("scraper_id") or ""))
+            same = db.find_same_movie(title, year, str(item.get("scraper_id") or ""), str(item.get("studio") or ""))
             if same:
-                errors.append(f'"{same["title"]}" is already in your {"library" if same["files"] else "Wishlist"}')
+                studio = f" ({same['studio']})" if same["studio"] else ""
+                errors.append(f'"{same["title"]}"{studio} is already in your {"library" if same["files"] else "Wishlist"}')
                 continue
             try:
                 picks[db.add_wish(title, year, *wish, studio=str(item.get("studio") or "").strip())] = item
@@ -475,7 +476,7 @@ class Handler(BaseHTTPRequestHandler):
                 keep = True  # this page is one of them already
                 own_pick = {movie_id: item}
                 continue
-            same = db.find_same_movie(title, year, external_id, besides=movie_id)
+            same = db.find_same_movie(title, year, external_id, str(item.get("studio") or ""), besides=movie_id)
             if same and same["id"] in movies:
                 continue
             movies.append(same["id"] if same else {"title": title, "year": year, "studio": str(item.get("studio") or "").strip()})

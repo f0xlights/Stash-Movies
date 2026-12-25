@@ -22,7 +22,7 @@ from typing import Any
 
 from . import net
 from .image_search import COVER_ORDER, image_info
-from .matching import ACCEPT_SCORE, parse_title, score_title, series_name, studio_key, without_hash
+from .matching import ACCEPT_SCORE, other_studio, parse_title, score_title, series_name, studio_key, without_hash
 
 _lock = threading.Lock()
 
@@ -1052,12 +1052,13 @@ class Database:
             return False
         source, external = (str(data.get(k, movie[k]) or "") for k in ("scraper_source", "scraper_id"))
         title, year = data.get("title", movie["title"]), data.get("year", movie["year"])
+        studio = str(data.get("studio") or movie["studio"] or "")
         wish = None
         for w in conn.execute(f"SELECT * FROM movies WHERE wanted != '' AND NOT {HAS_FILES}").fetchall():
             if external and source == w["scraper_source"]:
                 same = external == w["scraper_id"]
             else:
-                same = score_title(title, year, w["title"], w["year"]) >= ACCEPT_SCORE
+                same = score_title(title, year, w["title"], w["year"]) >= ACCEPT_SCORE and not other_studio(studio, w["studio"])
             if same or (title.lower(), year or 0) == (w["title"].lower(), w["year"] or 0):
                 wish = w
                 break
@@ -2009,8 +2010,7 @@ class Database:
         for row in rows:
             if external_id and row["scraper_id"] == external_id:
                 return self.get_movie(row["id"])
-        if studio:
-            rows = [r for r in rows if not r["studio"] or studio_key(r["studio"]) == studio_key(studio)]
+        rows = [r for r in rows if not other_studio(studio, r["studio"])]
         scored = [(score_title(title, year, r["title"], r["year"]), r["id"]) for r in rows]
         score, movie_id = max(scored, default=(0, None))
         return self.get_movie(movie_id) if score >= ACCEPT_SCORE else None

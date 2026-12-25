@@ -13,7 +13,7 @@ from typing import Any
 from . import USER_AGENT, net
 from .db import Database
 from .logger import log
-from .matching import clean_quotes, confident, rank, score_title, search_queries
+from .matching import clean_quotes, confident, other_studio, rank, score_title, search_queries
 from .xpath_scraper import (
     fetch_scene_by_url_yaml,
     movie_page_patterns,
@@ -136,15 +136,20 @@ def search_one(s: dict[str, Any], query: str) -> list[dict[str, Any]]:
 
 
 def find_movie(
-    s: dict[str, Any], title: str, year: int | None
+    s: dict[str, Any], title: str, year: int | None, studio: str = ""
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Return (the one movie that surely matches, plausible movies) from one scraper."""
+    """Return (the one movie that surely matches, plausible movies) from one scraper.
+
+    The studio, if known, decides between movies that fit equally well.
+    """
     seen: dict[str, dict[str, Any]] = {}
     for query in search_queries(title):
         for item in rank(title, year, search_one(s, query)):
             seen.setdefault(str(item.get("scraper_id")), item)
         ranked = sorted(seen.values(), key=lambda i: -i["score"])
         best = confident(ranked)
+        if not best and studio:
+            best = confident([i for i in ranked if i.get("studio") and not other_studio(i["studio"], studio)])
         if best:
             return best, ranked
     return None, sorted(seen.values(), key=lambda i: -i["score"])

@@ -289,7 +289,7 @@ class AutoScraper:
             for s in scrapers:
                 self._source_pace.wait(self._stop)
                 try:
-                    best, ranked = find_movie(s, movie["title"], movie["year"])
+                    best, ranked = find_movie(s, movie["title"], movie["year"], movie["studio"])
                     answered = True
                     # Movie pages list the front cover, so the search results double as cover results
                     posters += self._posters(s, ranked)
@@ -362,7 +362,7 @@ class AutoScraper:
             if details:
                 return details, [], False
             log("WARN", "identify", f"The saved {scraper['name']} page of '{movie['title']}' cannot be read, searching by title: {error}")
-        best, ranked = find_movie(scraper, movie["title"], movie["year"])
+        best, ranked = find_movie(scraper, movie["title"], movie["year"], movie["studio"])
         if not best and ranked and ranked[0]["score"] >= ACCEPT_SCORE:
             if skip_multiple:
                 return None, ranked, True

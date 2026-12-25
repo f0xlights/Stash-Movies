@@ -690,6 +690,35 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual(res["added"], 1)  # the 4 of the other studio is another movie
         self._wait(get_tasks(1)[0]["id"])
 
+    def test_the_same_title_of_another_studio_is_another_movie(self) -> None:
+        def item(year: int, studio: str) -> dict:
+            return {"title": "Inside 1", "year": year, "studio": studio, "scraper_db_id": 1, "scraper_id": f"http://iafd/{year}"}
+
+        self.sites["iafd"] = [item(2007, "Diabolic Video"), item(2010, "Devil's Film")]
+        with mock.patch.object(self.scraper, "start"):  # as after "Add missing to Wishlist", before its details arrive
+            self._request("POST", "/api/wishlist/bulk", {"titles": ["Inside #1"], "studio": "Diabolic Video"})
+        first = self.db.list_movies(wishlist=True)[0]["id"]
+        self.assertIsNone(self.db.get_movie(first)["year"])
+
+        status, res = self._request("POST", "/api/wishlist", {"movies": [item(2010, "Devil's Film")]})
+        self.assertEqual((status, len(res["added"]), res["errors"]), (201, 1, []))
+        self._wait(res["task_id"])
+        self.assertEqual(self._request("POST", "/api/wishlist", {"movies": [item(2010, "Devil's Film")]})[0], 409)
+        self.assertEqual(
+            self._request("POST", "/api/wishlist", {"movies": [item(2007, "Diabolic")]})[1]["error"], '"Inside #1" (Diabolic Video) is already in your Wishlist'
+        )
+        self._wait(self.scraper.start([first]))  # the studio decides between the two results
+        movie = self.db.get_movie(first)
+        self.assertEqual((movie["year"], movie["scraper_id"], movie["match_status"]), (2007, "http://iafd/2007", "matched"))
+
+    def test_a_file_does_not_take_the_wish_of_another_studio(self) -> None:
+        wish = self.db.add_wish("Inside #1", None, "Any DVD", "High", "", studio="Diabolic Video")
+        owned = self._add("disc backup 07", None)
+        self.db.update_movie(owned, {"title": "Inside 1", "year": 2010, "studio": "Devil's Film"})
+        self.assertEqual(self.db.get_movie(wish)["wanted"], "Any DVD")
+        self.db.update_movie(self._add("disc backup 08", None), {"title": "Inside 1", "year": 2007, "studio": "Diabolic"})
+        self.assertIsNone(self.db.get_movie(wish))
+
     def test_wishes_are_completed_by_one_task(self) -> None:
         self._add("Shift #9", 2005)
         entered, go = threading.Event(), threading.Event()

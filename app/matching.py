@@ -82,6 +82,22 @@ def other_studio(a: str, b: str) -> bool:
     return bool(a and b) and studio_key(a) != studio_key(b)
 
 
+
+def one_series(a: list[tuple[int, int | None]], b: list[tuple[int, int | None]]) -> bool:
+    """Whether the volumes (number, year) of two studios can be one series.
+
+    Series often change studio, or are listed under the director's own company. They are different when
+    both have the same volume, or when a later volume came out well before an earlier one.
+    """
+    for number, year in a:
+        for other, other_year in b:
+            if number == other:
+                return False
+            if year and other_year and (number - other) * (year - other_year) < 0 and abs(year - other_year) > 1:
+                return False
+    return True
+
+
 def score_title(title: str, year: int | None, other: str, other_year: int | None) -> int:
     """Return 0-100: how likely both titles name the same movie."""
     ours, theirs = parse_title(title), parse_title(other)

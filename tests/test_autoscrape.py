@@ -663,12 +663,12 @@ class AutoScrapeTests(AutoScrapeCase):
         return status, self.db.get_movie(res["added"][0])
 
     def test_collections_of_different_studios_are_separate(self) -> None:
-        def add(title: str, studio: str, wish: bool = False) -> int:
-            mid = self.db.add_wish(title, 2005, "Any DVD", "Medium", "") if wish else self._add(title, 2005)
+        def add(title: str, studio: str, wish: bool = False, year: int = 2005) -> int:
+            mid = self.db.add_wish(title, year, "Any DVD", "Medium", "") if wish else self._add(title, year)
             self.db.update_movie(mid, {"studio": studio})
             return mid
 
-        first, second = add("Inside #2", "Diabolic Video"), add("Inside #4", "Devil's Film")
+        first, second = add("Inside #2", "Diabolic Video"), add("Inside #4", "Devil's Film", year=2011)  # after the 7
         wish = add("Inside #3", "Diabolic", wish=True)
         add("Inside #7", "Diabolic Video")
         unknown = add("Inside #9", "")
@@ -689,6 +689,22 @@ class AutoScrapeTests(AutoScrapeCase):
         res = self._request("POST", "/api/wishlist/bulk", {"titles": ["Inside #3", "Inside #4"], "studio": "Diabolic Video"})[1]
         self.assertEqual(res["added"], 1)  # the 4 of the other studio is another movie
         self._wait(get_tasks(1)[0]["id"])
+
+    def test_a_series_that_changes_studio_stays_together(self) -> None:
+        for number, year, studio in [(1, 2001, "Red Light"), (4, 2002, "Luger Productions"), (9, 2003, "Red Light"), (12, 2002, "Third")]:
+            self.db.update_movie(self._add(f"Eighteen #{number}", year), {"studio": studio})
+        series = self.db.list_series()
+        self.assertEqual([(s["key"], s["studio"], len(s["owned"])) for s in series], [("eighteen", "Red Light", 4)])
+        self.db.update_movie(self._add("Eighteen 4", 2008), {"studio": "Other Films"})  # the same volume twice
+        self.assertEqual([(s["key"], len(s["owned"])) for s in self.db.list_series()], [("eighteen|red light", 4)])
+        labels = {m["studio"]: self.db.get_movie(m["id"])["collection"]["label"] for m in self.db.list_movies()}
+        self.assertEqual((labels["Luger Productions"], labels["Other Films"]), ("Eighteen (Red Light)", "Eighteen (Other Films)"))
+
+    def test_the_same_title_and_year_is_one_movie_whatever_the_studio(self) -> None:
+        owned = self._add("Eighteen #4", 2002)
+        self.db.update_movie(owned, {"studio": "Luger Productions"})
+        self.assertEqual(self.db.find_same_movie("Eighteen 4", 2002, studio="Red Light")["id"], owned)
+        self.assertIsNone(self.db.find_same_movie("Eighteen 4", 2003, studio="Red Light"))
 
     def test_the_same_title_of_another_studio_is_another_movie(self) -> None:
         def item(year: int, studio: str) -> dict:

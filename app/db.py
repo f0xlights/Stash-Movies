@@ -22,7 +22,7 @@ from typing import Any
 
 from . import net
 from .image_search import COVER_ORDER, image_info
-from .matching import ACCEPT_SCORE, other_studio, parse_title, score_title, series_name, studio_key, without_hash
+from .matching import ACCEPT_SCORE, one_series, other_studio, parse_title, score_title, series_name, studio_key, without_hash
 
 _lock = threading.Lock()
 
@@ -1058,7 +1058,9 @@ class Database:
             if external and source == w["scraper_source"]:
                 same = external == w["scraper_id"]
             else:
-                same = score_title(title, year, w["title"], w["year"]) >= ACCEPT_SCORE and not other_studio(studio, w["studio"])
+                same = score_title(title, year, w["title"], w["year"]) >= ACCEPT_SCORE and (
+                    not other_studio(studio, w["studio"]) or bool(year and year == w["year"])
+                )
             if same or (title.lower(), year or 0) == (w["title"].lower(), w["year"] or 0):
                 wish = w
                 break
@@ -2003,14 +2005,15 @@ class Database:
     def find_same_movie(self, title: str, year: int | None, external_id: str = "", studio: str = "", besides: int = 0) -> dict[str, Any] | None:
         """A movie that is already in the library or in the wishlist, whatever the spelling.
 
-        With a studio, movies with the same title that are known to be of another one are not the same.
+        With a studio, movies of another one with the same title but not the same year are different.
         """
         with self.connect() as conn:
             rows = conn.execute("SELECT id, title, year, scraper_id, studio FROM movies WHERE id != ?", (besides,)).fetchall()
         for row in rows:
             if external_id and row["scraper_id"] == external_id:
                 return self.get_movie(row["id"])
-        rows = [r for r in rows if not other_studio(studio, r["studio"])]
+        # Sources can name the studio or the distributor, so with the same year it is the same movie
+        rows = [r for r in rows if not other_studio(studio, r["studio"]) or (year and year == r["year"])]
         scored = [(score_title(title, year, r["title"], r["year"]), r["id"]) for r in rows]
         score, movie_id = max(scored, default=(0, None))
         return self.get_movie(movie_id) if score >= ACCEPT_SCORE else None
@@ -2576,7 +2579,7 @@ class Database:
     # ---------- Collections ----------
     @staticmethod
     def _collections(conn: sqlite3.Connection, words: tuple[str, ...] | None = None) -> dict[str, dict[str, Any]]:
-        """Numbered series by key, with the movies owned or wanted. Series of different studios are separate.
+        """Numbered series by key, with the movies owned or wanted. Two series with the same name are separate.
 
         words limits them to one title.
         """
@@ -2595,13 +2598,21 @@ class Database:
             for r in movies:
                 studios.setdefault(studio_key(r["studio"] or ""), []).append(r)
             unknown = studios.pop("", [])
+            volumes = lambda members: [(parse_title(r["title"]).number or 1, r["year"]) for r in members]
+            series: list[tuple[str, list[sqlite3.Row]]] = []  # (key of the main studio, movies)
+            for key, members in sorted(studios.items(), key=lambda s: -len(s[1])):
+                known = next((s for _, s in series if one_series(volumes(s), volumes(members))), None)
+                if known is None:
+                    series.append((key, list(members)))
+                else:
+                    known.extend(members)
             name = series_name(numbered[0]["title"])
             title_key = " ".join(title_words)
-            if len(studios) <= 1:
-                studio = next((r["studio"] for r in movies if r["studio"]), "")
+            if len(series) <= 1:
+                studio = series[0][1][0]["studio"] if series else ""
                 out[title_key] = {"key": title_key, "name": name, "label": name, "studio": studio, "movies": movies}
                 continue
-            for key, members in studios.items():
+            for key, members in series:
                 studio = members[0]["studio"]
                 out[f"{title_key}|{key}"] = {
                     "key": f"{title_key}|{key}", "name": name, "label": f"{name} ({studio})", "studio": studio, "movies": members,

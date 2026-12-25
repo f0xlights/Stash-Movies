@@ -118,17 +118,21 @@ class AutoScraper:
 
     # ---------- Jobs ----------
     def start(
-        self, ids: list[int] | None = None, config: dict[str, Any] | None = None, picks: dict[int, dict[str, Any]] | None = None
+        self,
+        ids: list[int] | None = None,
+        config: dict[str, Any] | None = None,
+        picks: dict[int, dict[str, Any]] | None = None,
+        name: str = "",
     ) -> int | None:
         """Queue a job for the given movies, or for everything that is missing. Returns the task id.
 
         config has the sources and options of Identify. Without it only empty fields are filled in.
-        picks are the search results that new wishes were added from, by movie id.
+        picks are the search results that new movies were added from, by movie id.
         """
         with self._cond:
             if ids is None and any(job[1] is None for job in self._jobs):
                 return None
-            name = "Auto-Scrape" if ids is None else "Add to Wishlist" if picks is not None else "Identify Movies"
+            name = name or ("Auto-Scrape" if ids is None else "Add to Wishlist" if picks is not None else "Identify Movies")
             tid = start_task(name, "Waiting to start", total=len(ids or []), cancellable=True)
             self._jobs.append((tid, ids, config, picks))
             if not self._worker:

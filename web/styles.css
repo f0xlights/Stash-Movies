@@ -175,6 +175,7 @@ td.right, th.right { text-align: right; }
 .kv-label { color: var(--muted); }
 .kv-link { padding: 0; border: none; background: none; color: #60a5fa; text-align: right; cursor: pointer; }
 .kv-link:hover { text-decoration: underline; }
+.icon-btn.unshare { padding: 0 2px 0 4px; font-size: 15px; }
 .chip { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); font-size: 12px; cursor: pointer; }
 .chip:hover { border-color: var(--primary); }
 .list-item { padding: 11px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border); display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }

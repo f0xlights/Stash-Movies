@@ -23,8 +23,9 @@ from .bluray import BlurayImage
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
-from .image_search import COVER_ORDER, PROXY_ONLY, download_cover_image, fetch_image, search_cover_images, test_sites
+from .image_search import COVER_ORDER, PROXY_ONLY, download_cover_image, fetch_image, save_cover, search_cover_images, test_sites
 from .logger import clear_logs, dismiss_task, finish_task, get_logs, get_tasks, log, start_task, visible_tasks
+from .matching import parse_title
 from .repo_scrapers import (
     check_repo_updates,
     install_repo_scraper,
@@ -454,6 +455,50 @@ class Handler(BaseHTTPRequestHandler):
         task_id = self.server.scraper.start(list(picks), picks=picks)
         return self._send_json({"added": list(picks), "errors": errors, "task_id": task_id}, 201)
 
+    # ---------- Discs with several movies ----------
+    def _share_disc(self, movie_id: int, body: dict[str, Any]) -> None:
+        """Give the files of a movie to other movies too. A task gets the details of the new ones."""
+        db = self.server.db
+        movie = db.get_movie(movie_id)
+        if not movie:
+            return self._send_json({"error": "Movie not found"}, 404)
+        keep = bool(body.get("keep"))
+        movies: list[int | dict[str, Any]] = []
+        picks: list[dict[str, Any]] = []
+        own_pick: dict[int, dict[str, Any]] = {}
+        for item in body.get("movies") or []:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            year, external_id = int(item["year"]) if item.get("year") else None, str(item.get("scraper_id") or "")
+            if (external_id and external_id == movie["scraper_id"]) or parse_title(title) == parse_title(movie["title"]):
+                keep = True  # this page is one of them already
+                own_pick = {movie_id: item}
+                continue
+            same = db.find_same_movie(title, year, external_id, besides=movie_id)
+            if same and same["id"] in movies:
+                continue
+            movies.append(same["id"] if same else {"title": title, "year": year, "studio": str(item.get("studio") or "").strip()})
+            picks.append(item)
+        if len(movies) + keep < 2:
+            return self._send_json({"error": "Select at least two movies"}, 400)
+        cover = db.cover_file(movie_id) if body.get("use_cover") else None
+        cover_url = db.cover_url(movie_id)
+        try:
+            ids = db.share_files(movie_id, movies, keep)
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        added = ids[1:] if keep else ids
+        if cover:
+            for new_id in added:
+                if not db.cover_url(new_id) and not db.cover_file(new_id):
+                    path = save_cover(db.posters_dir, new_id, cover_url, cover, Path(movie["poster_url"]).suffix or ".jpg")
+                    db.update_movie(new_id, {"poster_url": cover_url, "poster_path": path})
+        waiting = {i: pick for i, pick in [*own_pick.items(), *zip(added, picks)] if not db.get_movie(i)["scraper_source"]}
+        task_id = self.server.scraper.start(list(waiting), picks=waiting, name="Add Movies of a Disc") if waiting else None
+        log("INFO", "library", f"The disc of '{movie['title']}' has {len(ids)} movies now")
+        return self._send_json({"ids": ids, "task_id": task_id}, 201)
+
     # ---------- Review ----------
     def _settle_review(self, movie_id: int) -> None:
         """Take a movie off the Review list once the user has completed it by hand."""
@@ -803,6 +848,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/performers/delete-unused":
             log("INFO", "backup", f"Database saved as {self.server.db.backup()}")
             return self._send_json({"deleted": self.server.db.delete_unused_performers()})
+
+        m = re.fullmatch(r"/api/movies/(\d+)/share", path)
+        if m:
+            return self._share_disc(int(m.group(1)), body)
+
+        m = re.fullmatch(r"/api/movies/(\d+)/unshare", path)
+        if m:
+            done = self.server.db.unshare_files(int(m.group(1)), int(body.get("movie_id") or 0))
+            return self._send_json(self.server.db.get_movie(int(m.group(1))) if done else {"error": "This movie is not on the disc"}, 200 if done else 404)
 
         m = re.fullmatch(r"/api/movies/(\d+)/review", path)
         if m:

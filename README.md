@@ -27,6 +27,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
 | **Wishlist** | Movies you do not own yet, organized like the others: search, pick one or more, and they are added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
+| **Discs with several movies** | **This disc has more movies…** on the movie page gives one file to several movies. Each has its own page, cast and collection, and links to the others. |
 | **Collections** | Series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together, and studios. |
 | **Tags** | Clickable tag index populated from scrapers to filter your library instantly. Find, merge and delete tags. |
 | **Settings** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |

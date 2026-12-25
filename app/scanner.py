@@ -196,7 +196,8 @@ def _find_deleted_files(db: Database, root: str, seen: set[str], errors: list[st
 
     deleted: list[int] = []
     for directory, rows in by_dir.items():
-        several_movies = len({r["movie_id"] for r in rows}) > 1
+        # A disc with several movies counts as one
+        several_movies = len({min(r["movie_id"] for r in rows if r["path"] == path) for path in {r["path"] for r in rows}}) > 1
         if (directory == root or several_movies) and _is_empty_or_unreadable(directory):
             errors.append(f"Folder is empty or unreadable, kept {len(rows)} missing file(s): {directory}")
             continue

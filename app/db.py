@@ -314,6 +314,33 @@ class Database:
             finally:
                 conn.close()
 
+    def _allow_shared_files(self) -> None:
+        """Earlier versions allowed each file in one movie only. SQLite can only change that by copying the table."""
+        with self.connect() as conn:
+            table = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'media_files'").fetchone()
+        if not table or not re.search(r"\bpath TEXT NOT NULL UNIQUE", table["sql"]):
+            return
+        self.backup()
+        sql = re.sub(r"\bpath TEXT NOT NULL UNIQUE", "path TEXT NOT NULL", table["sql"])
+        sql = re.sub(r"FOREIGN KEY\s*\(movie_id\)", "UNIQUE (path, movie_id), FOREIGN KEY (movie_id)", sql)
+        sql = re.sub(r"^CREATE TABLE\s+\"?media_files\"?", "CREATE TABLE media_files_new", sql)
+        with _lock:
+            conn = self.connect()
+            try:
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(sql)
+                conn.execute("INSERT INTO media_files_new SELECT * FROM media_files")
+                conn.execute("DROP TABLE media_files")  # with its triggers, which are created again below
+                conn.execute("ALTER TABLE media_files_new RENAME TO media_files")
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            finally:
+                conn.close()
+
     def _restore_overwritten_performers(self) -> None:
         """One version saved IAFD's page for outdated links as a performer. Bring those back from the backups."""
         wrong = "invalid or outdated page"
@@ -340,6 +367,7 @@ class Database:
 
     def _init_schema(self) -> None:
         self._allow_equal_performer_names()
+        self._allow_shared_files()
         with _lock, self.connect() as conn:
             conn.executescript(
                 """
@@ -369,7 +397,7 @@ class Database:
                 CREATE TABLE IF NOT EXISTS media_files (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     movie_id INTEGER NOT NULL,
-                    path TEXT NOT NULL UNIQUE,
+                    path TEXT NOT NULL,  -- more than once when a disc has several movies
                     ext TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
                     disc_type TEXT NOT NULL DEFAULT 'MP4',   -- BD | DVD9 | DVD5 | MP4
@@ -380,8 +408,10 @@ class Database:
                     audio TEXT DEFAULT '',
                     detected_by TEXT DEFAULT '',
                     last_scanned TEXT NOT NULL,
+                    UNIQUE (path, movie_id),
                     FOREIGN KEY (movie_id) REFERENCES movies(id) ON DELETE CASCADE
                 );
+                CREATE INDEX IF NOT EXISTS idx_media_files_movie ON media_files(movie_id);
 
                 CREATE TABLE IF NOT EXISTS performers (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -700,6 +730,9 @@ class Database:
                 only += f" AND {IN_REVIEW}"
             rows = conn.execute(f"SELECT * FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
             movies = [self._hydrate_movie(conn, r) for r in rows]
+            on_disc = dict(conn.execute("SELECT path, COUNT(*) FROM media_files GROUP BY path HAVING COUNT(*) > 1").fetchall())
+        for m in movies:
+            m["movies_on_disc"] = max((on_disc.get(f["path"], 1) for f in m["files"]), default=1) if on_disc else 1
 
         q = search.strip().lower()
         fmt = fmt.upper()
@@ -780,7 +813,7 @@ class Database:
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
-            return {**self._hydrate_movie(conn, row), "collection": self._collection_of(conn, row)} if row else None
+            return {**self._hydrate_movie(conn, row), "collection": self._collection_of(conn, row), "same_disc": self._same_disc(conn, movie_id)} if row else None
 
     def _hydrate_movie(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         files_rows = conn.execute(
@@ -931,7 +964,7 @@ class Database:
                     UPDATE media_files
                     SET size_bytes = ?, disc_type = ?, disc_label = ?, paired_file = ?,
                         detected_by = ?, last_scanned = ?
-                    WHERE id = ?
+                    WHERE path = ?
                     """,
                     (
                         file_info["size_bytes"],
@@ -940,7 +973,7 @@ class Database:
                         file_info.get("paired_file", ""),
                         file_info.get("detected_by", ""),
                         now,
-                        existing_file["id"],
+                        file_info["path"],
                     ),
                 )
                 conn.commit()
@@ -1079,8 +1112,8 @@ class Database:
                 """,
                 (path, old_label),
             ).fetchone()
-            if not row:
-                return True
+            if not row or conn.execute("SELECT COUNT(*) FROM media_files WHERE path = ?", (path,)).fetchone()[0] > 1:
+                return True  # the movies of a shared disc were chosen by the user
             others = conn.execute(
                 "SELECT path FROM media_files WHERE movie_id = ? AND id != ?", (row["movie_id"], row["id"])
             ).fetchall()
@@ -1121,6 +1154,73 @@ class Database:
             (movie_id, movie_id),
         )
 
+    # ---------- Discs with several movies ----------
+    @staticmethod
+    def _share_file(conn: sqlite3.Connection, file_id: int, movie_id: int) -> None:
+        """Add a file of a movie to another movie too."""
+        columns = [r[1] for r in conn.execute("PRAGMA table_info(media_files)") if r[1] not in ("id", "movie_id")]
+        conn.execute(
+            f"INSERT OR IGNORE INTO media_files (movie_id, {', '.join(columns)}) SELECT ?, {', '.join(columns)} FROM media_files WHERE id = ?",
+            (movie_id, file_id),
+        )
+
+    def share_files(self, movie_id: int, movies: list[int | dict[str, Any]], keep: bool) -> list[int]:
+        """Give the files of a movie to other movies too: existing ones by id, or new ones (title, year, studio).
+
+        Without keep, they replace it. Returns the ids of all movies on the disc.
+        """
+        now = utc_now()
+        with _lock, self.connect() as conn:
+            files = [r["id"] for r in conn.execute("SELECT id FROM media_files WHERE movie_id = ? ORDER BY id", (movie_id,))]
+            if not files:
+                raise ValueError("This movie has no files")
+            ids = [movie_id] if keep else []
+            try:
+                for m in movies:
+                    if isinstance(m, dict):
+                        m = conn.execute(
+                            "INSERT INTO movies (title, sort_title, year, studio, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                            (m["title"], m["title"].lower(), m["year"], m["studio"], now, now),
+                        ).lastrowid
+                    if m not in ids:
+                        ids.append(m)
+                        for file_id in files:
+                            self._share_file(conn, file_id, m)
+            except sqlite3.IntegrityError as exc:
+                conn.rollback()
+                raise ValueError("One of these movies exists already with the same title and year") from exc
+            if not keep:
+                conn.execute("DELETE FROM movies WHERE id = ?", (movie_id,))  # and its entries for the files
+            conn.commit()
+        return ids
+
+    def unshare_files(self, movie_id: int, other_id: int) -> bool:
+        """Take another movie off the files it shares with this one. Without other files it is deleted."""
+        with _lock, self.connect() as conn:
+            if movie_id == other_id:
+                return False
+            cur = conn.execute(
+                "DELETE FROM media_files WHERE movie_id = ? AND path IN (SELECT path FROM media_files WHERE movie_id = ?)", (other_id, movie_id)
+            )
+            if cur.rowcount:
+                self._delete_movie_if_empty(conn, other_id)
+            conn.commit()
+            return cur.rowcount > 0
+
+    @staticmethod
+    def _same_disc(conn: sqlite3.Connection, movie_id: int) -> list[dict[str, Any]]:
+        """The other movies on the files of a movie."""
+        rows = conn.execute(
+            """
+            SELECT DISTINCT m.id, m.title, m.year FROM media_files own
+            JOIN media_files other ON other.path = own.path AND other.movie_id != own.movie_id
+            JOIN movies m ON m.id = other.movie_id
+            WHERE own.movie_id = ? ORDER BY m.sort_title
+            """,
+            (movie_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def list_media_file_paths(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
             return [dict(r) for r in conn.execute("SELECT id, movie_id, path FROM media_files").fetchall()]
@@ -1132,6 +1232,7 @@ class Database:
         so it takes over the old entry's movie and its metadata.
         """
         removed = 0
+        taken: set[str] = set()  # new locations that already have the movie of an old entry
         with _lock, self.connect() as conn:
             for file_id in file_ids:
                 old = conn.execute("SELECT * FROM media_files WHERE id = ?", (file_id,)).fetchone()
@@ -1152,7 +1253,10 @@ class Database:
                     ).fetchall()
                     if any(r["id"] not in file_ids for r in remaining):
                         moved = None
-                if moved:
+                if moved and moved["path"] in taken:  # a disc with several movies
+                    self._share_file(conn, moved["id"], old["movie_id"])
+                elif moved:
+                    taken.add(moved["path"])
                     conn.execute("UPDATE media_files SET movie_id = ? WHERE id = ?", (old["movie_id"], moved["id"]))
                     self._delete_movie_if_empty(conn, moved["movie_id"])
                 self._delete_movie_if_empty(conn, old["movie_id"])
@@ -1895,13 +1999,13 @@ class Database:
         return updated
 
     # ---------- Wishlist ----------
-    def find_same_movie(self, title: str, year: int | None, external_id: str = "", studio: str = "") -> dict[str, Any] | None:
+    def find_same_movie(self, title: str, year: int | None, external_id: str = "", studio: str = "", besides: int = 0) -> dict[str, Any] | None:
         """A movie that is already in the library or in the wishlist, whatever the spelling.
 
         With a studio, movies with the same title that are known to be of another one are not the same.
         """
         with self.connect() as conn:
-            rows = conn.execute("SELECT id, title, year, scraper_id, studio FROM movies").fetchall()
+            rows = conn.execute("SELECT id, title, year, scraper_id, studio FROM movies WHERE id != ?", (besides,)).fetchall()
         for row in rows:
             if external_id and row["scraper_id"] == external_id:
                 return self.get_movie(row["id"])

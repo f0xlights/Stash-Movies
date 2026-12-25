@@ -98,6 +98,8 @@ function formatBadge(m) {
   return owned + (owned && wanted ? " " : "") + wanted;
 }
 
+const discMoviesBadge = (n) => (n > 1 ? `<span class="badge" title="The same file has ${n} movies">${n === 2 ? "Double Feature" : `${n} Movies on Disc`}</span>` : "");
+
 // Kept between visits
 const PREFS = ["viewMode", "perPage", "sort", "sortReverse"];
 try { Object.assign(state, JSON.parse(localStorage.getItem("prefs") || "{}")); } catch (e) { /* private window */ }
@@ -429,6 +431,7 @@ function renderMoviesView() {
                 <div class="card-badges">
                   ${formatBadge(m)}
                   ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
+                  ${discMoviesBadge(m.movies_on_disc)}
                   ${st.has_both ? `<span class="badge">+MP4</span>` : ""}
                   ${m.organized ? `<span class="badge badge-dvd9">✓ Organized</span>` : ""}
                 </div>
@@ -454,7 +457,7 @@ function renderMoviesView() {
             <td><strong>${esc(m.title)}</strong>${copyTitleHtml(m.title)}</td>
             <td class="muted">${m.year || "—"}</td>
             <td class="muted">${esc(m.studio || "—")}</td>
-            <td>${formatBadge(m)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
+            <td>${formatBadge(m)} ${discMoviesBadge(m.movies_on_disc)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
             ${wishlist ? `<td><span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span></td><td class="muted small">${esc(m.wanted_notes || "—")}</td>` : `
             <td>${m.organized ? `<span class="badge badge-dvd9">✓ Yes</span>` : `<span class="muted small">No</span>`}</td>
             <td class="right mono small">${m.files.length ? `${m.status.total_size_gb.toFixed(2)} GB` : "—"}</td>`}
@@ -568,6 +571,7 @@ function renderMovieDetailView() {
               ${copyTitleHtml(m.title)}
               <span class="muted">(${m.year || "—"})</span>
               ${formatBadge(m)}
+              ${discMoviesBadge((m.same_disc || []).length + 1)}
               ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
               ${m.files.length === 1 ? `<span class="muted small">.${esc(f.ext)} · ${f.size_gb.toFixed(2)} GB</span>` : m.files.map((file, i) => `
                 <button data-select-file="${i}" class="btn-pill ${i === idx ? "active" : ""}" title="${esc(file.path)}">
@@ -583,6 +587,7 @@ function renderMovieDetailView() {
           ${!m.files.length ? "" : `<button id="toggleOrganizedBtn" class="btn ${m.organized ? "btn-secondary" : "btn-secondary"}" style="${m.organized ? "border-color:var(--dvd9-bd);color:var(--dvd9-fg)" : ""}">
             ${m.organized ? "✓ Organized" : "Mark Organized"}
           </button>`}
+          ${m.files.length ? `<button id="shareDiscBtn" class="btn btn-secondary">This ${m.files[0].disc_type === "MP4" ? "file" : "disc"} has more movies…</button>` : ""}
           <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
           ${m.wanted ? `<button id="removeWishBtn" class="btn btn-secondary">Remove from Wishlist</button>` : ""}
           ${!st.has_bd && !st.has_dvd9 && !m.wanted ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
@@ -690,6 +695,8 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button type="button" class="kv-link" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
               ${m.collection ? `<div class="kv"><span class="kv-label">Collection</span><button type="button" class="kv-link" data-collection-key="${esc(m.collection.key)}" data-label="${esc(m.collection.label)}" title="${m.collection.count} movie(s), owned and in the Wishlist">${esc(m.collection.label)}</button></div>` : ""}
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
+              ${(m.same_disc || []).length ? `<div class="kv"><span class="kv-label">Same disc</span><div class="stack" style="align-items:flex-end;min-width:0">${m.same_disc.map((x) => `
+                <div class="row" style="gap:2px"><button type="button" class="kv-link" data-open-movie="${x.id}">${esc(x.title)}</button><button type="button" class="icon-btn unshare" data-unshare="${x.id}" data-title="${esc(x.title)}" title="Not on this disc" aria-label="${esc(x.title)} is not on this disc">×</button></div>`).join("")}</div></div>` : ""}
               ${m.wanted ? `
               <form id="wishForm" class="stack gap-xs divider-top pt-md">
                 <span class="kv-label small">Wishlist</span>
@@ -1544,7 +1551,7 @@ async function refreshSummary() {
   // Movies just added to the Wishlist show their details as soon as each one is ready
   const wishes = (list) => list.find((t) => t.name === "Add to Wishlist");
   const nextWish = state.tab === "wishlist" && wishes(before.running) && wishes(running) && wishes(before.running).done !== wishes(running).done;
-  if (state.selectedMovie?.wanted && !state.selectedMovie.scraper_source && (ended || nextWish)) refreshOpenMovie();
+  if (state.selectedMovie && !state.selectedMovie.scraper_source && (ended || nextWish)) refreshOpenMovie();
   if ((ended || nextWish) && inList && ["movies", "wishlist", "collections", "tasks"].includes(state.tab)) loadCurrentTab();
   else if (libraryChanged && inList && state.tab === "collections") loadCurrentTab();
   else if (state.tab === "tasks" && !state.selectedMovie && !state.selectedPerformer && (running.length || state.tasks.length)) loadCurrentTab();
@@ -1884,6 +1891,9 @@ function bindEvents() {
   }));
   document.querySelectorAll("[data-detail-tab]").forEach((b) => (b.onclick = () => { state.detailTab = b.dataset.detailTab; render(); }));
   const scrapeMovie = () => openScrapeModal("movie", state.selectedMovie);
+  const shareBtn = document.getElementById("shareDiscBtn");
+  if (shareBtn) shareBtn.onclick = () => openShareModal(state.selectedMovie);
+  document.querySelectorAll("[data-unshare]").forEach((b) => (b.onclick = () => unshareMovie(Number(b.dataset.unshare), b.dataset.title)));
   const smBtn = document.getElementById("scrapeMovieBtn");
   if (smBtn) smBtn.onclick = scrapeMovie;
   const esmBtn = document.getElementById("editScrapeBtn");
@@ -2207,6 +2217,22 @@ function bindEvents() {
 const wlKey = (r) => [r.scraper_source, r.scraper_id, r.title, r.year].join("|");
 const isWlSelected = (r) => state.wlSelected.some((x) => wlKey(x) === wlKey(r));
 
+function sortedResults(items) {
+  const key = (r) => r.title.replace(/[^\p{L}\p{N}]+/gu, " ").trim(); // "Title #2" next to "Title 2"
+  return (items || []).sort((a, b) =>
+    key(a).localeCompare(key(b), "en", { numeric: true, sensitivity: "base" }) || (a.year || 0) - (b.year || 0));
+}
+
+const resultCardHtml = (r, i, selected) => `
+      <button type="button" class="wl-card ${selected ? "selected" : ""}" data-pick-wl="${i}" aria-pressed="${selected}">
+        <div class="wl-thumb">${r.poster_url ? `<img src="${esc(r.poster_url)}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
+        <div style="min-width:0;flex:1">
+          <div class="wl-title">${esc(r.title)}</div>
+          <div class="muted small">${r.year || "—"} ${r.studio ? "· " + esc(r.studio) : ""}</div>
+          <span class="badge" style="margin-top:4px">${esc(r.scraper_source)}</span>
+        </div>
+      </button>`;
+
 async function runWishlistSearch() {
   const q = document.getElementById("wlSearchInput").value.trim();
   const scraper = document.getElementById("wlScraperSelect").value;
@@ -2218,22 +2244,12 @@ async function runWishlistSearch() {
   box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">Searching scrapers...</div>`;
   try {
     const data = await api(`/api/scrapers/search?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}`);
-    const key = (r) => r.title.replace(/[^\p{L}\p{N}]+/gu, " ").trim(); // "Title #2" next to "Title 2"
-    state.wlResults = (data.items || []).sort((a, b) =>
-      key(a).localeCompare(key(b), "en", { numeric: true, sensitivity: "base" }) || (a.year || 0) - (b.year || 0));
+    state.wlResults = sortedResults(data.items);
     if (!state.wlResults.length) {
       box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">No scraper matches (verify API keys in Settings → Scrapers, or enter details manually below).</div>`;
       return;
     }
-    box.innerHTML = state.wlResults.map((r, i) => `
-      <button type="button" class="wl-card ${isWlSelected(r) ? "selected" : ""}" data-pick-wl="${i}" aria-pressed="${isWlSelected(r)}">
-        <div class="wl-thumb">${r.poster_url ? `<img src="${esc(r.poster_url)}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
-        <div style="min-width:0;flex:1">
-          <div class="wl-title">${esc(r.title)}</div>
-          <div class="muted small">${r.year || "—"} ${r.studio ? "· " + esc(r.studio) : ""}</div>
-          <span class="badge" style="margin-top:4px">${esc(r.scraper_source)}</span>
-        </div>
-      </button>`).join("");
+    box.innerHTML = state.wlResults.map((r, i) => resultCardHtml(r, i, isWlSelected(r))).join("");
     box.querySelectorAll("[data-pick-wl]").forEach((b) => (b.onclick = () => {
       const r = state.wlResults[Number(b.dataset.pickWl)];
       state.wlSelected = isWlSelected(r) ? state.wlSelected.filter((x) => wlKey(x) !== wlKey(r)) : [...state.wlSelected, r];

@@ -134,6 +134,40 @@
     </div>
   </div>
 
+  <!-- Several movies on one disc, filled in by sharedisc.js -->
+  <div id="shareModal" class="modal-backdrop hidden">
+    <div class="modal-card wishlist-card" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="shareTitle">Movies on This Disc</h3>
+          <p class="muted small">Search and pick the movies on it, also from several searches. Each one gets its own page with the same file, which is not changed.</p>
+        </div>
+        <button id="closeShareModal" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <form id="shareForm" class="row gap-sm wrap">
+        <div class="search-wrap flex-1">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
+          <input id="shareQuery" type="text" placeholder="Movie title, or a link to its IAFD page" />
+        </div>
+        <button type="submit" class="btn btn-secondary">Search</button>
+      </form>
+      <div id="shareParts" class="row wrap gap-xs"></div>
+      <div id="shareResults" class="wl-results"></div>
+      <div id="sharePicked" class="wl-selected hidden"></div>
+      <div class="stack gap-xs small divider-top pt-md">
+        <label class="row gap-sm" style="cursor:pointer"><input id="shareKeep" type="checkbox" /> <span>Keep “<span id="shareKeepTitle"></span>” as one of the movies</span></label>
+        <label id="shareCoverRow" class="row gap-sm" style="cursor:pointer"><input id="shareCover" type="checkbox" /> <span>Use its cover for the new pages too</span></label>
+      </div>
+      <div class="row justify-end gap-sm">
+        <button type="button" id="cancelShare" class="btn btn-secondary">Cancel</button>
+        <button type="button" id="shareSave" class="btn btn-primary" disabled>Save</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Folder Browser Modal (/media) -->
   <div id="folderBrowserModal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">
@@ -332,5 +366,6 @@
   <script src="/fileinfo.js"></script>
   <script src="/identify.js"></script>
   <script src="/app.js"></script>
+  <script src="/sharedisc.js"></script>
 </body>
 </html>

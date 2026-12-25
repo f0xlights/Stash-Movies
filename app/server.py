@@ -428,40 +428,31 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- Wishlist ----------
     def _add_wish(self, body: dict[str, Any]) -> None:
-        """Add a movie that is not owned yet, complete with metadata, cast and cover."""
+        """Want a movie of the library, or add movies that are not owned yet. A task gets their details and covers."""
         db = self.server.db
         wish = (str(body.get("target_format") or ""), str(body.get("priority") or ""), str(body.get("notes") or ""))
         if body.get("movie_id"):
             movie = db.set_wish(int(body["movie_id"]), *wish)
             return self._send_json(movie, 200 if movie else 404)
-        title = str(body.get("title") or "").strip()
-        if not title:
-            return self._send_json({"error": "Title is required"}, 400)
-        year = int(body["year"]) if body.get("year") else None
-        same = db.find_same_movie(title, year, str(body.get("scraper_id") or ""))
-        if same:
-            place = "library" if same["files"] else "Wishlist"
-            return self._send_json({"error": f'"{same["title"]}" is already in your {place}', "movie_id": same["id"]}, 409)
-        try:
-            movie_id = db.add_wish(title, year, *wish, studio=str(body.get("studio") or "").strip())
-        except DuplicateMovieError as exc:
-            return self._send_json({"error": str(exc)}, 409)
-        posters = []
-        try:
-            if body.get("scraper_db_id") and body.get("scraper_id"):
-                details, _ = fetch_movie_preview(
-                    db, int(body["scraper_db_id"]), str(body["scraper_id"]), title, year, db.known_performer_urls()
-                )
-                if details:
-                    self.server.scraper.fill(movie_id, details)
-                    if details.get("poster_url"):
-                        posters.append({"title": title, "year": year, "image_url": details["poster_url"],
-                                        "thumbnail_url": details["poster_url"], "source": details["scraper_source"]})
-            self.server.scraper.scrape_movie(movie_id, posters)
-        except Exception as exc:
-            # The entry stays, and the next automatic run completes it
-            log("WARN", "wishlist", f"Could not complete '{title}': {exc}")
-        return self._send_json(db.get_movie(movie_id), 201)
+        picks: dict[int, dict[str, Any]] = {}
+        errors: list[str] = []
+        for item in body.get("movies") or []:
+            title = str(item.get("title") or "").strip()
+            if not title:
+                continue
+            year = int(item["year"]) if item.get("year") else None
+            same = db.find_same_movie(title, year, str(item.get("scraper_id") or ""))
+            if same:
+                errors.append(f'"{same["title"]}" is already in your {"library" if same["files"] else "Wishlist"}')
+                continue
+            try:
+                picks[db.add_wish(title, year, *wish, studio=str(item.get("studio") or "").strip())] = item
+            except DuplicateMovieError as exc:
+                errors.append(str(exc))
+        if not picks:
+            return self._send_json({"error": "; ".join(errors)}, 409) if errors else self._send_json({"error": "Title is required"}, 400)
+        task_id = self.server.scraper.start(list(picks), picks=picks)
+        return self._send_json({"added": list(picks), "errors": errors, "task_id": task_id}, 201)
 
     # ---------- Review ----------
     def _settle_review(self, movie_id: int) -> None:
@@ -547,6 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                 missing=q("missing").upper(),
                 wishlist=q("wishlist") == "1",
                 reverse=q("reverse") == "1",
+                collection=q("collection"),
             )
             ids = [m["id"] for m in movies]  # to go from one movie to the next
             if q("ids") == "1":
@@ -957,7 +949,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/wishlist/bulk":
             ids = []
             for title in body.get("titles") or []:
-                if not self.server.db.find_same_movie(str(title), None):
+                if not self.server.db.find_same_movie(str(title), None, studio=str(body.get("studio") or "")):
                     ids.append(self.server.db.add_wish(str(title).strip(), None, "Any DVD", "Medium", "Missing from series", str(body.get("studio") or "")))
             if ids:
                 self.server.scraper.start(ids)

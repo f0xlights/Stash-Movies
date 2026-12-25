@@ -107,7 +107,8 @@ class AutoScraper:
     def __init__(self, db: Database) -> None:
         self.db = db
         self._cond = threading.Condition()
-        self._jobs: deque[tuple[int, list[int] | None, dict[str, Any] | None]] = deque()
+        # (task id, movies or None for an automatic run, options of Identify, pages chosen for new wishes)
+        self._jobs: deque[tuple[int, list[int] | None, dict[str, Any] | None, dict[int, dict[str, Any]] | None]] = deque()
         self._current: int | None = None
         self._worker: threading.Thread | None = None
         self._stop = threading.Event()  # cancels the current job
@@ -116,17 +117,20 @@ class AutoScraper:
         self._image_pace = Pacer(1)
 
     # ---------- Jobs ----------
-    def start(self, ids: list[int] | None = None, config: dict[str, Any] | None = None) -> int | None:
+    def start(
+        self, ids: list[int] | None = None, config: dict[str, Any] | None = None, picks: dict[int, dict[str, Any]] | None = None
+    ) -> int | None:
         """Queue a job for the given movies, or for everything that is missing. Returns the task id.
 
         config has the sources and options of Identify. Without it only empty fields are filled in.
+        picks are the search results that new wishes were added from, by movie id.
         """
         with self._cond:
-            if ids is None and any(job_ids is None for _, job_ids, _ in self._jobs):
+            if ids is None and any(job[1] is None for job in self._jobs):
                 return None
-            name = "Identify Movies" if ids is not None else "Auto-Scrape"
+            name = "Auto-Scrape" if ids is None else "Add to Wishlist" if picks is not None else "Identify Movies"
             tid = start_task(name, "Waiting to start", total=len(ids or []), cancellable=True)
-            self._jobs.append((tid, ids, config))
+            self._jobs.append((tid, ids, config, picks))
             if not self._worker:
                 self._worker = threading.Thread(target=self._work, daemon=True)
                 self._worker.start()
@@ -153,10 +157,10 @@ class AutoScraper:
                 if not self._jobs:
                     self._worker = None
                     return
-                tid, ids, config = self._jobs.popleft()
-                self._current = tid
+                job = self._jobs.popleft()
+                tid = self._current = job[0]
             try:
-                self._run(tid, ids, config)
+                self._run(*job)
             except Exception as exc:
                 log("ERROR", "auto-scrape", f"Stopped: {exc}")
                 finish_task(tid, "error", str(exc))
@@ -182,11 +186,13 @@ class AutoScraper:
     def _retry_before() -> str:
         return (datetime.now(timezone.utc) - RETRY_AFTER).isoformat(timespec="seconds")
 
-    def _run(self, tid: int, ids: list[int] | None, config: dict[str, Any] | None = None) -> None:
+    def _run(
+        self, tid: int, ids: list[int] | None, config: dict[str, Any] | None = None, picks: dict[int, dict[str, Any]] | None = None
+    ) -> None:
         automatic = ids is None
         if automatic:
             ids = self.db.movies_to_scrape(self._retry_before())
-        if ids:
+        if ids and picks is None:  # new wishes change no other movie
             log("INFO", "auto-scrape", f"Database saved as {self.db.backup()}")
         update_task(tid, total=len(ids), detail="Starting")
         rechecked = self._recheck_reviews() if automatic else 0
@@ -203,7 +209,9 @@ class AutoScraper:
             if self._stop.is_set():
                 return finish_task(tid, "cancelled", summary())
             try:
-                if config:
+                if picks is not None:
+                    status, cover = self.complete_wish(movie_id, picks.get(movie_id) or {})
+                elif config:
                     status, cover = self.identify_movie(movie_id, config)
                 else:
                     status, cover = self.scrape_movie(movie_id)
@@ -231,6 +239,32 @@ class AutoScraper:
         finish_task(tid, "done", summary())
 
     # ---------- One movie ----------
+    def complete_wish(self, movie_id: int, pick: dict[str, Any]) -> tuple[str, bool]:
+        """Fill in a new wish from the search result it was added from, or by its title."""
+        movie = self.db.get_movie(movie_id)
+        if not movie:
+            return "", False  # removed in the meantime
+        posters: list[dict[str, Any]] = []
+        filled = False
+        if pick.get("scraper_db_id") and pick.get("scraper_id"):
+            self._source_pace.wait(self._stop)
+            try:
+                details, error = fetch_movie_preview(
+                    self.db, int(pick["scraper_db_id"]), str(pick["scraper_id"]), movie["title"], movie["year"], self.db.known_performer_urls()
+                )
+                if details:
+                    self.fill(movie_id, details)
+                    filled = True
+                    if details.get("poster_url"):
+                        posters.append({"title": movie["title"], "year": movie["year"], "image_url": details["poster_url"],
+                                        "thumbnail_url": details["poster_url"], "source": details["scraper_source"]})
+                elif error:
+                    log("WARN", "wishlist", f"Could not read the page of '{movie['title']}': {error}")
+            except Exception as exc:
+                log("WARN", "wishlist", f"Could not read the page of '{movie['title']}': {exc}")
+        status, cover = self.scrape_movie(movie_id, posters)
+        return status or ("matched" if filled else ""), cover
+
     def scrape_movie(self, movie_id: int, posters: list[dict[str, Any]] | None = None) -> tuple[str, bool]:
         """Find metadata and cover. Returns (match status, whether a cover was added).
 
@@ -693,7 +727,7 @@ class AutoScraper:
 
         def waiting() -> bool:
             with self._cond:  # new movies are more important, the next run continues from here
-                return self._stop.is_set() or any(ids is None for _, ids, _ in self._jobs)
+                return self._stop.is_set() or any(job[1] is None for job in self._jobs)
 
         movies = self.db.movies_without_back()
         for i, movie in enumerate(movies):
@@ -775,6 +809,7 @@ class AutoScraper:
         for i, perf in enumerate(performers):
             if self._stop.is_set():
                 return
+            self._run_requested(tid)
             update_task(tid, detail=f"{summary}. Performer details {i + 1}/{len(performers)}")
             self._source_pace.wait(self._stop)
             self._complete_performer(perf)

@@ -653,8 +653,65 @@ class AutoScrapeTests(AutoScrapeCase):
 
     # ---------- Wishlist ----------
     def _wish(self, **values: object) -> tuple[int, dict]:
-        body = {"title": "Shift 2", "year": 2005, "scraper_db_id": 1, "scraper_id": "http://iafd/2", "target_format": "Any DVD"}
-        return self._request("POST", "/api/wishlist", {**body, **values})
+        """Add one movie and wait for its details. Returns the status, and the movie or the error."""
+        target = values.pop("target_format", "Any DVD")
+        movie = {"title": "Shift 2", "year": 2005, "scraper_db_id": 1, "scraper_id": "http://iafd/2", **values}
+        status, res = self._request("POST", "/api/wishlist", {"movies": [movie], "target_format": target})
+        if status != 201:
+            return status, res
+        self._wait(res["task_id"])
+        return status, self.db.get_movie(res["added"][0])
+
+    def test_collections_of_different_studios_are_separate(self) -> None:
+        def add(title: str, studio: str, wish: bool = False) -> int:
+            mid = self.db.add_wish(title, 2005, "Any DVD", "Medium", "") if wish else self._add(title, 2005)
+            self.db.update_movie(mid, {"studio": studio})
+            return mid
+
+        first, second = add("Inside #2", "Diabolic Video"), add("Inside #4", "Devil's Film")
+        wish = add("Inside #3", "Diabolic", wish=True)
+        add("Inside #7", "Diabolic Video")
+        unknown = add("Inside #9", "")
+        alone, plain = add("Harbor #1", "One"), add("Shift", "One")
+        numbered = add("Shift #2", "One")
+        collection = lambda mid: self.db.get_movie(mid)["collection"]
+        self.assertEqual(collection(first), {"key": "inside|diabolic", "label": "Inside (Diabolic Video)", "count": 3})
+        self.assertEqual(collection(wish), collection(first))
+        self.assertEqual(collection(second)["label"], "Inside (Devil's Film)")
+        self.assertEqual(collection(unknown)["label"], "Inside")
+        self.assertIsNone(collection(alone))
+        self.assertEqual((collection(plain), collection(plain)["label"]), (collection(numbered), "Shift"))
+        items = self._request("GET", "/api/movies?collection=inside%7Cdiabolic")[1]["items"]
+        self.assertEqual([m["title"] for m in items], ["Inside #2", "Inside #3", "Inside #7"])
+        self.assertEqual(self._request("GET", "/api/movies?collection=nothing")[1]["items"], [])
+        series = {(s["name"], s["studio"]): (s["missing"], s["wanted"]) for s in self.db.list_series()}
+        self.assertEqual(series, {("Inside", "Diabolic Video"): ([1, 3, 4, 5, 6], [3])})
+        res = self._request("POST", "/api/wishlist/bulk", {"titles": ["Inside #3", "Inside #4"], "studio": "Diabolic Video"})[1]
+        self.assertEqual(res["added"], 1)  # the 4 of the other studio is another movie
+
+    def test_wishes_are_completed_by_one_task(self) -> None:
+        self._add("Shift #9", 2005)
+        entered, go = threading.Event(), threading.Event()
+
+        def details(*args: object, **kwargs: object) -> tuple:
+            entered.set()
+            go.wait(5)
+            return self._details(*args, **kwargs)
+
+        movies = [{"title": f"Shift {n}", "year": 2005, "scraper_db_id": 1, "scraper_id": f"http://iafd/{n}"} for n in (2, 9, 3)]
+        with mock.patch.object(autoscrape, "fetch_movie_preview", details):
+            status, res = self._request("POST", "/api/wishlist", {"movies": [*movies, {"title": " "}]})
+            entered.wait(5)
+            self.assertEqual((status, len(res["added"])), (201, 2))  # answered while the task was still working
+            self.assertEqual(res["errors"], ['"Shift #9" is already in your library'])
+            self.assertEqual([m["studio"] for m in self.db.list_movies(wishlist=True)], ["", ""])
+            go.set()
+            task = self._wait(res["task_id"])
+        self.assertEqual((task["name"], task["status"], task["done"]), ("Add to Wishlist", "done", 2))
+        self.assertIn("2 matched", task["detail"])
+        self.assertEqual([m["scraper_id"] for m in self.db.list_movies(wishlist=True)], ["http://iafd/2", "http://iafd/3"])
+        self.assertEqual(self.queries, [])  # the chosen pages were read, nothing was searched by title
+        self.assertEqual(self.db.list_backups(), [])
 
     def test_wish_is_a_complete_movie_outside_the_library(self) -> None:
         self.sites["jeedoo.com"] = [self._cover("Shift 2", "http://j/2", 560, 800)]

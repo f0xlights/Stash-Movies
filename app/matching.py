@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any, NamedTuple
 
 ACCEPT_SCORE = 85  # applied without asking
@@ -43,6 +44,7 @@ def _words(text: str) -> tuple[str, ...]:
     return tuple(words)
 
 
+@lru_cache(maxsize=20000)  # collections read all titles of the library
 def parse_title(title: str) -> Title:
     text = clean_quotes(title).strip()
     article = _TRAILING_ARTICLE.match(text)
@@ -63,6 +65,15 @@ def series_name(title: str) -> str:
     """Display name of the series a numbered title belongs to."""
     m = _VOLUME.match(clean_quotes(title).strip())
     return m.group("base").strip(" -:,") if m else title.strip()
+
+
+_STUDIO_NOISE = {"the", "video", "videos", "film", "films", "productions", "production", "entertainment", "pictures", "studio", "studios", "inc", "llc", "com"}
+
+
+def studio_key(studio: str) -> str:
+    """The same text for "Diabolic" and "Diabolic Video"."""
+    words = re.findall(r"[a-z0-9]+", clean_quotes(studio).lower().replace("'", ""))
+    return " ".join([w for w in words if w not in _STUDIO_NOISE] or words)
 
 
 def score_title(title: str, year: int | None, other: str, other_year: int | None) -> int:

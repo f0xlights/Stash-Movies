@@ -8,6 +8,8 @@ const state = {
   organized: "ALL",
   missing: "",
   studioFilter: "",
+  collectionFilter: "", // a series, with the movies owned and those in the Wishlist
+  collectionLabel: "",
   summary: { formats: [], extensions: [], running: [] },
   review: [],
   series: [],
@@ -209,7 +211,7 @@ function portraitHtml(perf, cls = "portrait-box") {
 }
 
 // ---------- Data Loading ----------
-const NO_FILTERS = { format: "ALL", ext: "ALL", organized: "ALL", missing: "", studioFilter: "", performerFilter: "" };
+const NO_FILTERS = { format: "ALL", ext: "ALL", organized: "ALL", missing: "", studioFilter: "", performerFilter: "", collectionFilter: "", collectionLabel: "" };
 const clearFilters = () => Object.assign(state, NO_FILTERS, { tagFilters: [], page: 1 });
 
 // The filters and the order of the movie list, for the server
@@ -223,6 +225,7 @@ function movieQuery() {
     reverse: state.sortReverse ? "1" : "",
     performer: state.performerFilter,
     studio: state.studioFilter,
+    collection: state.collectionFilter,
     missing: state.missing,
     wishlist: state.tab === "wishlist" ? "1" : "",
   });
@@ -309,6 +312,7 @@ function renderMoviesView() {
 
   const missingKinds = [["", "Show all"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]];
   const chips = state.tagFilters.map((t) => ({ k: "tag", v: t, label: `Tag: ${t}` }));
+  if (state.collectionFilter) chips.push({ k: "collectionFilter", label: `Collection: ${state.collectionLabel}` });
   if (state.performerFilter) chips.push({ k: "performerFilter", label: `Performer: ${state.performerFilter}` });
   if (state.studioFilter) chips.push({ k: "studioFilter", label: `Studio: ${state.studioFilter}` });
   if (state.missing) chips.push({ k: "missing", label: missingKinds.find(([k]) => k === state.missing)[1] });
@@ -421,7 +425,7 @@ function renderMoviesView() {
               <div class="title-row"><div class="card-title" title="${esc(m.title)}">${esc(m.title)}</div>${copyTitleHtml(m.title)}</div>
               <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
               <div class="card-foot">
-                ${wishlist ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
+                ${wishlist || !m.files.length ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
                 <div class="card-badges">
                   ${formatBadge(m)}
                   ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
@@ -453,7 +457,7 @@ function renderMoviesView() {
             <td>${formatBadge(m)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
             ${wishlist ? `<td><span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span></td><td class="muted small">${esc(m.wanted_notes || "—")}</td>` : `
             <td>${m.organized ? `<span class="badge badge-dvd9">✓ Yes</span>` : `<span class="muted small">No</span>`}</td>
-            <td class="right mono small">${m.status.total_size_gb.toFixed(2)} GB</td>`}
+            <td class="right mono small">${m.files.length ? `${m.status.total_size_gb.toFixed(2)} GB` : "—"}</td>`}
             <td class="right muted small">${esc(m.scraper_source || "—")}</td>
           </tr>`;
         }).join("")}
@@ -684,6 +688,7 @@ function renderMovieDetailView() {
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
               <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button type="button" class="kv-link" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
+              ${m.collection ? `<div class="kv"><span class="kv-label">Collection</span><button type="button" class="kv-link" data-collection-key="${esc(m.collection.key)}" data-label="${esc(m.collection.label)}" title="${m.collection.count} movie(s), owned and in the Wishlist">${esc(m.collection.label)}</button></div>` : ""}
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
               ${m.wanted ? `
               <form id="wishForm" class="stack gap-xs divider-top pt-md">
@@ -970,7 +975,7 @@ function renderCollectionsView() {
       : isSeries ? items.map((s) => `
         <div class="panel stack gap-sm">
           <div class="row wrap justify-between gap-sm">
-            <div><strong>${esc(s.name)}</strong> <span class="muted small">${esc(s.studio)}</span>
+            <div><button type="button" class="kv-link" data-collection-key="${esc(s.key)}" data-label="${esc(s.key.includes("|") ? `${s.name} (${s.studio})` : s.name)}"><strong>${esc(s.name)}</strong></button> <span class="muted small">${esc(s.studio)}</span>
               <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to ${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
             ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${all.indexOf(s)}">Add missing to Wishlist</button>` : ""}
           </div>
@@ -1031,7 +1036,7 @@ function renderTasksView() {
               <div class="list-item">
                 <div class="stack gap-xs">
                   <div class="row gap-xs">
-                    <strong>#${t.id} ${esc(t.name)}</strong>
+                    <strong>${esc(t.name)}</strong>
                     <span class="${["error", "interrupted", "cancelled"].includes(t.status) ? "badge badge-high" : (t.status === "running" ? "badge badge-mp4" : "badge badge-dvd9")}">${esc(t.status)}</span>
                   </div>
                   <div class="muted small">${t.total && t.status === "running" ? `${t.done} / ${t.total} · ` : ""}${esc(t.detail || "")}</div>
@@ -1514,7 +1519,6 @@ function goBack() {
 let summaryTimer = null;
 async function refreshSummary() {
   clearTimeout(summaryTimer);
-  const wasRunning = state.summary.running.length > 0;
   const before = state.summary;
   try { state.summary = await api("/api/summary"); } catch (e) { /* the server may be restarting */ }
   const { running, review } = state.summary;
@@ -1536,10 +1540,27 @@ async function refreshSummary() {
     bindCancel(bar);
   }
   const inList = !state.selectedMovie && !state.selectedPerformer;
-  if (wasRunning && !running.length && inList && ["movies", "wishlist", "collections", "tasks"].includes(state.tab)) loadCurrentTab();
+  const ended = before.running.some((t) => !running.some((r) => r.id === t.id));
+  // Movies just added to the Wishlist show their details as soon as each one is ready
+  const wishes = (list) => list.find((t) => t.name === "Add to Wishlist");
+  const nextWish = state.tab === "wishlist" && wishes(before.running) && wishes(running) && wishes(before.running).done !== wishes(running).done;
+  if (state.selectedMovie?.wanted && !state.selectedMovie.scraper_source && (ended || nextWish)) refreshOpenMovie();
+  if ((ended || nextWish) && inList && ["movies", "wishlist", "collections", "tasks"].includes(state.tab)) loadCurrentTab();
   else if (libraryChanged && inList && state.tab === "collections") loadCurrentTab();
   else if (state.tab === "tasks" && !state.selectedMovie && !state.selectedPerformer && (running.length || state.tasks.length)) loadCurrentTab();
   summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : state.tab === "tasks" && state.tasks.length ? 15000 : 30000);
+}
+
+// The page of a movie whose details arrived while it was open
+async function refreshOpenMovie() {
+  const { id } = state.selectedMovie;
+  try {
+    const movie = await api(`/api/movies/${id}`);
+    const busy = state.editing || state.detailTab !== "details" || document.activeElement?.matches("input, select, textarea");
+    if (state.selectedMovie?.id !== id || busy || !movie.scraper_source) return;
+    state.selectedMovie = movie;
+    render();
+  } catch (e) { /* removed in the meantime */ }
 }
 
 function bindCancel(root) {
@@ -1700,6 +1721,7 @@ function bindAutomation() {
   document.querySelectorAll("img[data-fallback]").forEach((img) => (img.onerror = () => { img.onerror = null; img.src = img.dataset.fallback; }));
   on("onlyIncompleteChk", (el) => { state.onlyIncomplete = el.checked; render(); });
   each("[data-collection]", (el) => { state.collection = el.dataset.collection; return loadCurrentTab(); });
+  each("[data-collection-key]", (el) => showMoviesBy({ collectionFilter: el.dataset.collectionKey, collectionLabel: el.dataset.label }));
   each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio }));
   each("[data-wish-series]", async (el) => {
     const s = state.series[Number(el.dataset.wishSeries)];
@@ -2391,38 +2413,29 @@ document.getElementById("wishlistForm").onsubmit = async (e) => {
   const wish = { target_format: value("wlTarget"), priority: value("wlPriority"), notes: value("wlNotes").trim() };
   const submit = form.querySelector("[type=submit]");
   submit.disabled = true;
-  const added = [];
-  const errors = [];
-  for (const [i, s] of picked.entries()) {
-    submit.textContent = picked.length > 1 ? `Adding ${i + 1} of ${picked.length}…` : "Getting cast and cover…";
-    try {
-      added.push(await api("/api/wishlist", {
-        method: "POST",
-        body: JSON.stringify({ title: s.title, year: s.year, studio: s.studio, scraper_db_id: s.scraper_db_id || null, scraper_id: s.scraper_id || "", ...wish }),
-      }));
-      state.wlSelected = state.wlSelected.filter((x) => wlKey(x) !== wlKey(s));
-    } catch (err) { errors.push(err.message); }
-  }
-  submit.disabled = false;
-  renderSelectedWl(); // those that could not be added stay selected
-  refreshSummary();
-  const closed = modal.classList.contains("hidden"); // the user went on with something else
-  if (errors.length) {
-    toast(`${added.length ? `Added ${added.length}. ` : ""}${errors.length > 1 ? `${errors.length} not added: ` : ""}${errors.join("; ")}`);
-    if (added.length && state.tab === "wishlist" && !state.selectedMovie) loadCurrentTab();
+  let res;
+  try {
+    res = await api("/api/wishlist", {
+      method: "POST",
+      body: JSON.stringify({
+        ...wish,
+        movies: picked.map((s) => ({ title: s.title, year: s.year, studio: s.studio, scraper_db_id: s.scraper_db_id || null, scraper_id: s.scraper_id || "" })),
+      }),
+    });
+  } catch (err) {
+    toast(err.message);
     return;
-  }
-  toast(added.length > 1 ? `Added ${added.length} movies to Wishlist` : `Added "${added[0].title}" to Wishlist`);
-  if (closed) {
-    if (state.tab === "wishlist" && !state.selectedMovie && !state.selectedPerformer) loadCurrentTab();
-    return;
-  }
+  } finally { submit.disabled = false; }
+  // A task gets the details, so there is nothing to wait for
   modal.classList.add("hidden");
   form.reset();
-  Object.assign(state, { tab: "wishlist", selectedMovie: added.length > 1 ? null : added[0], selectedPerformer: null, selectedFileIdx: 0, detailTab: "details" });
-  if (added.length > 1) await loadCurrentTab();
-  else render();
+  const n = res.added.length;
+  toast(`Added ${n > 1 ? `${n} movies` : "1 movie"} to Wishlist, details and covers will follow${res.errors.length ? `. Not added: ${res.errors.join("; ")}` : ""}`);
+  Object.assign(state, { wlSelected: [], tab: "wishlist", selectedMovie: null, selectedPerformer: null });
+  await loadCurrentTab();
   window.scrollTo({ top: 0 });
+  await refreshSummary();
+  if (!state.summary.running.some((t) => t.id === res.task_id)) loadCurrentTab(); // it was very quick
 };
 
 document.getElementById("closeFolderBrowser").onclick = () => document.getElementById("folderBrowserModal").classList.add("hidden");

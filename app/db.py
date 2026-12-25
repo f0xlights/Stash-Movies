@@ -22,7 +22,7 @@ from typing import Any
 
 from . import net
 from .image_search import COVER_ORDER, image_info
-from .matching import ACCEPT_SCORE, parse_title, score_title, series_name, without_hash
+from .matching import ACCEPT_SCORE, parse_title, score_title, series_name, studio_key, without_hash
 
 _lock = threading.Lock()
 
@@ -685,10 +685,17 @@ class Database:
         missing: str = "",
         wishlist: bool = False,
         reverse: bool = False,
+        collection: str = "",
     ) -> list[dict[str, Any]]:
-        """Movies with files or, with wishlist=True, the movies that are wanted. They need all of the given tags."""
+        """Movies with files or, with wishlist=True, the movies that are wanted. They need all of the given tags.
+
+        A collection has both.
+        """
         with self.connect() as conn:
             only = "wanted != ''" if wishlist else HAS_FILES
+            if collection:
+                members = self._collections(conn).get(collection, {}).get("movies", [])
+                only = f"id IN ({', '.join(str(int(r['id'])) for r in members)})"
             if missing == "REVIEW":
                 only += f" AND {IN_REVIEW}"
             rows = conn.execute(f"SELECT * FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
@@ -711,7 +718,7 @@ class Database:
                 continue
             elif fmt == "DVD5" and not st["has_dvd5"]:
                 continue
-            elif fmt == "MP4_ONLY" and st["has_dvd"]:
+            elif fmt == "MP4_ONLY" and (st["has_dvd"] or not m["files"]):
                 continue
             elif fmt == "BOTH" and not st["has_both"]:
                 continue
@@ -773,7 +780,7 @@ class Database:
     def get_movie(self, movie_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM movies WHERE id = ?", (movie_id,)).fetchone()
-            return self._hydrate_movie(conn, row) if row else None
+            return {**self._hydrate_movie(conn, row), "collection": self._collection_of(conn, row)} if row else None
 
     def _hydrate_movie(self, conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         files_rows = conn.execute(
@@ -1888,13 +1895,18 @@ class Database:
         return updated
 
     # ---------- Wishlist ----------
-    def find_same_movie(self, title: str, year: int | None, external_id: str = "") -> dict[str, Any] | None:
-        """A movie that is already in the library or in the wishlist, whatever the spelling."""
+    def find_same_movie(self, title: str, year: int | None, external_id: str = "", studio: str = "") -> dict[str, Any] | None:
+        """A movie that is already in the library or in the wishlist, whatever the spelling.
+
+        With a studio, movies with the same title that are known to be of another one are not the same.
+        """
         with self.connect() as conn:
-            rows = conn.execute("SELECT id, title, year, scraper_id FROM movies").fetchall()
+            rows = conn.execute("SELECT id, title, year, scraper_id, studio FROM movies").fetchall()
         for row in rows:
             if external_id and row["scraper_id"] == external_id:
                 return self.get_movie(row["id"])
+        if studio:
+            rows = [r for r in rows if not r["studio"] or studio_key(r["studio"]) == studio_key(studio)]
         scored = [(score_title(title, year, r["title"], r["year"]), r["id"]) for r in rows]
         score, movie_id = max(scored, default=(0, None))
         return self.get_movie(movie_id) if score >= ACCEPT_SCORE else None
@@ -2458,40 +2470,85 @@ class Database:
             }
 
     # ---------- Collections ----------
-    def list_series(self) -> list[dict[str, Any]]:
-        """Numbered series, with the volumes that are missing up to the highest one owned."""
-        groups: dict[tuple[str, ...], dict[str, Any]] = {}
-        with self.connect() as conn:
-            rows = conn.execute(f"SELECT id, title, year, studio, poster_path, poster_url FROM movies WHERE {HAS_FILES}").fetchall()
-            wanted = {parse_title(r["title"]) for r in conn.execute("SELECT title FROM movies WHERE wanted != ''").fetchall()}
+    @staticmethod
+    def _collections(conn: sqlite3.Connection, words: tuple[str, ...] | None = None) -> dict[str, dict[str, Any]]:
+        """Numbered series by key, with the movies owned or wanted. Series of different studios are separate.
+
+        words limits them to one title.
+        """
+        titles: dict[tuple[str, ...], list[sqlite3.Row]] = {}
+        rows = conn.execute("SELECT id, title, year, studio, wanted, poster_path, poster_url FROM movies ORDER BY id").fetchall()
         for r in rows:
             parsed = parse_title(r["title"])
-            if parsed.number is None or parsed.number > 999:
+            if (words is None or parsed.words == words) and (parsed.number or 0) <= 999:
+                titles.setdefault(parsed.words, []).append(r)
+        out = {}
+        for title_words, movies in titles.items():
+            numbered = [r for r in movies if parse_title(r["title"]).number is not None]
+            if not numbered or len(movies) < 2:
                 continue
-            group = groups.setdefault(parsed.words, {"name": series_name(r["title"]), "studio": "", "volumes": {}})
-            group["volumes"].setdefault(parsed.number, {
-                "id": r["id"], "title": r["title"], "year": r["year"],
-                "poster_url": self._asset_url("posters", r["poster_path"], r["poster_url"]),
-            })
-            group["studio"] = group["studio"] or r["studio"] or ""
+            studios: dict[str, list[sqlite3.Row]] = {}
+            for r in movies:
+                studios.setdefault(studio_key(r["studio"] or ""), []).append(r)
+            unknown = studios.pop("", [])
+            name = series_name(numbered[0]["title"])
+            title_key = " ".join(title_words)
+            if len(studios) <= 1:
+                studio = next((r["studio"] for r in movies if r["studio"]), "")
+                out[title_key] = {"key": title_key, "name": name, "label": name, "studio": studio, "movies": movies}
+                continue
+            for key, members in studios.items():
+                studio = members[0]["studio"]
+                out[f"{title_key}|{key}"] = {
+                    "key": f"{title_key}|{key}", "name": name, "label": f"{name} ({studio})", "studio": studio, "movies": members,
+                }  # fmt: skip
+            if unknown:  # without a studio it could belong to any of them
+                out[title_key] = {"key": title_key, "name": name, "label": name, "studio": "", "movies": unknown}
+        return out
+
+    def _collection_of(self, conn: sqlite3.Connection, movie: sqlite3.Row) -> dict[str, Any] | None:
+        """The series of a movie, to link to it."""
+        for c in self._collections(conn, parse_title(movie["title"]).words).values():
+            if any(r["id"] == movie["id"] for r in c["movies"]):
+                return {"key": c["key"], "label": c["label"], "count": len(c["movies"])}
+        return None
+
+    def list_series(self) -> list[dict[str, Any]]:
+        """Numbered series, with the volumes that are missing up to the highest one owned."""
+        with self.connect() as conn:
+            collections = self._collections(conn)
+            with_files = {r[0] for r in conn.execute("SELECT DISTINCT movie_id FROM media_files")}
         out = []
-        for words, g in groups.items():
-            owned = g["volumes"]
+        for c in collections.values():
+            owned: dict[int, dict[str, Any]] = {}
+            wanted = set()
+            for r in c["movies"]:
+                number = parse_title(r["title"]).number
+                if number is None:
+                    continue
+                if r["wanted"]:
+                    wanted.add(number)
+                if r["id"] in with_files:
+                    owned.setdefault(number, {
+                        "id": r["id"], "title": r["title"], "year": r["year"],
+                        "poster_url": self._asset_url("posters", r["poster_path"], r["poster_url"]),
+                    })
             if len(owned) < 2:
                 continue
             missing = [n for n in range(1, max(owned)) if n not in owned]
             numbers = [m for v in owned.values() if (m := re.search(r"(\s)(#?)\d+$", v["title"]))]
             out.append(
                 {
-                    "name": g["name"],
-                    "studio": g["studio"],
+                    "key": c["key"],
+                    "name": c["name"],
+                    "studio": c["studio"],
                     "owned": [{"number": n, **owned[n]} for n in sorted(owned)],
                     "prefix": "#" if _uses_hash(numbers) else "",  # how the missing titles are written
                     "missing": missing,
-                    "wanted": [n for n in missing if (words, n) in wanted],
+                    "wanted": [n for n in missing if n in wanted],
                 }
             )
-        out.sort(key=lambda g: _natural_key(g["name"]))
+        out.sort(key=lambda g: (_natural_key(g["name"]), g["studio"].lower()))
         return out
 
     def known_studio(self, name: str) -> str:

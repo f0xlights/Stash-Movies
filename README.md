@@ -117,6 +117,18 @@ After each scan and at startup, the app looks up movies without metadata, then c
 
 ---
 
+## Maintenance
+
+**Settings → Maintenance** works like the maintenance tasks in Stash.
+
+- **Clean Generated Files** finds covers, performer photos and player previews in `/config` that nothing uses any more, for example the old cover after you chose another one. **Check** only counts and lists them. They are deleted after you confirm. Your movie files are never touched, and neither are files with names the app does not use or images less than an hour old.
+- The automatic backups hold no images, so images they still refer to are kept unless you turn that off.
+- **Optimize Database** rebuilds the database file without its empty space.
+
+To remove movies whose files are gone, use **Scan**.
+
+---
+
 ## Identify
 
 Works like **Identify** in Stash. Open it from **Movies → Select → Identify…** for the selected movies, or from **Tasks & Logs → Identify…** for the whole library or some folders.

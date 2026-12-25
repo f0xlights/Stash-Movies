@@ -16,6 +16,7 @@ const state = {
   settings: null,
   settingsTab: "library",
   backups: [],
+  clean: { kinds: ["covers", "photos", "previews"], keep: true, results: null, busy: "" }, // Settings → Maintenance
   sort: "title",
   page: 1,
   perPage: 40,
@@ -104,6 +105,43 @@ function savePrefs() {
 // Some sites open only through the proxy, so the server fetches their images
 const PROXIED = /^https:\/\/[^/]*\b(aebn\.com|aebn\.net|adultempire\.com|adultdvdempire\.com)\//;
 const imgSrc = (url) => (PROXIED.test(url || "") ? `/api/images/remote?url=${encodeURIComponent(url)}` : url || "");
+
+// ---------- Copy the title ----------
+const COPY_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+const CHECK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 12 6 6L20 6"></path></svg>`;
+// Not a <button>, because the cards are buttons and cannot contain another one
+const copyTitleHtml = (title) => `<span role="button" tabindex="0" class="copy-title" data-copy-title="${esc(title)}" title="Copy title" aria-label="Copy title">${COPY_ICON}</span>`;
+
+async function copyText(text) {
+  if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+  // Browsers offer the clipboard only over https, and the app is usually opened over http
+  const box = document.createElement("textarea");
+  const focused = document.activeElement;
+  box.value = text;
+  box.style.cssText = "position:fixed;top:0;opacity:0";
+  document.body.appendChild(box);
+  box.select();
+  const ok = document.execCommand("copy");
+  box.remove();
+  focused?.focus?.({ preventScroll: true });
+  if (!ok) throw new Error("The browser did not allow copying");
+}
+
+async function onCopyTitle(e) {
+  const el = e.target.closest?.("[data-copy-title]");
+  if (!el || (e.type === "keydown" && !["Enter", " "].includes(e.key))) return;
+  e.preventDefault();
+  e.stopPropagation(); // or the movie would open
+  try {
+    await copyText(el.dataset.copyTitle);
+    toast(`Copied "${el.dataset.copyTitle}"`);
+    el.innerHTML = CHECK_ICON;
+    el.classList.add("copied");
+    setTimeout(() => { el.innerHTML = COPY_ICON; el.classList.remove("copied"); }, 1500);
+  } catch (err) { toast(err.message); }
+}
+document.addEventListener("click", onCopyTitle, true);
+document.addEventListener("keydown", onCopyTitle, true);
 
 let toastTimer = null;
 function toast(msg) {
@@ -378,7 +416,7 @@ function renderMoviesView() {
               ${state.selectMode ? `<div class="badges-tl"><span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span></div>` : ""}
             </div>
             <div class="card-body">
-              <div class="card-title">${esc(m.title)}</div>
+              <div class="title-row"><div class="card-title" title="${esc(m.title)}">${esc(m.title)}</div>${copyTitleHtml(m.title)}</div>
               <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
               <div class="card-foot">
                 ${wishlist ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
@@ -407,7 +445,7 @@ function renderMoviesView() {
           return `
           <tr class="clickable" data-open-movie="${m.id}">
             ${state.selectMode ? `<td>${isSel ? "☑" : "☐"}</td>` : ""}
-            <td><strong>${esc(m.title)}</strong></td>
+            <td><strong>${esc(m.title)}</strong>${copyTitleHtml(m.title)}</td>
             <td class="muted">${m.year || "—"}</td>
             <td class="muted">${esc(m.studio || "—")}</td>
             <td>${formatBadge(m)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
@@ -521,6 +559,7 @@ function renderMovieDetailView() {
           <div>
             <div class="row wrap gap-xs">
               <h1 style="margin:0;font-size:20px">${esc(m.title)}</h1>
+              ${copyTitleHtml(m.title)}
               <span class="muted">(${m.year || "—"})</span>
               ${formatBadge(m)}
               ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
@@ -778,7 +817,7 @@ function renderPerformerDetailView() {
                 <button class="movie-card" data-open-movie="${m.id}">
                   ${posterHtml(m)}
                   <div class="card-body">
-                    <div class="card-title">${esc(m.title)}</div>
+                    <div class="title-row"><div class="card-title" title="${esc(m.title)}">${esc(m.title)}</div>${copyTitleHtml(m.title)}</div>
                     <div class="muted small">${m.year || "—"} ${m.role ? "· as " + esc(m.role) : ""}</div>
                     <div class="card-badges" style="justify-content:flex-start">${formatBadge(m)}</div>
                   </div>
@@ -1015,7 +1054,24 @@ function renderTasksView() {
     </div>`;
 }
 
-const SETTINGS_TABS = [["library", "Library"], ["scrapers", "Scrapers"], ["covers", "Covers &amp; Proxy"], ["backups", "Backups"]];
+const SETTINGS_TABS = [["library", "Library"], ["scrapers", "Scrapers"], ["covers", "Covers &amp; Proxy"], ["maintenance", "Maintenance"], ["backups", "Backups"]];
+const CLEAN_KINDS = [["covers", "Covers", "Front and back covers that were replaced, or whose movie is gone"], ["photos", "Performer photos", "Photos that were replaced, or whose performer is gone"], ["previews", "Video previews", "Player previews of files that are no longer in the library"]];
+const fileSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(2)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
+
+function cleanResultHtml(r) {
+  const kept = [
+    r.for_backups && `${r.for_backups} used only by backups`,
+    r.recent && `${r.recent} less than an hour old`,
+    r.unknown && `${r.unknown} not created by the app`,
+  ].filter(Boolean);
+  const folder = r.kind === "covers" ? "posters" : r.kind === "photos" ? "performers" : "";
+  const name = (n) => (folder && !/\.(partial|tmp)$/.test(n) ? `<a href="/assets/${folder}/${encodeURIComponent(n)}" target="_blank" rel="noopener">${esc(n)}</a>` : esc(n));
+  return `
+    <div class="small"><span class="badge ${r.unused ? "badge-mp4" : "badge-dvd9"}">${r.unused ? `${r.unused} unused · ${fileSize(r.unused_bytes)}` : "Nothing to clean"}</span>
+      <span class="muted">of ${r.files} files, ${fileSize(r.bytes)}${kept.length ? `. Kept: ${kept.join(", ")}` : ""}</span></div>
+    ${r.names.length ? `<details class="advanced"><summary>Show the files</summary>
+      <div class="mono small clean-files">${r.names.map(name).join("<br>")}${r.unused > r.names.length ? `<br>… and ${r.unused - r.names.length} more` : ""}</div></details>` : ""}`;
+}
 const NEEDS_KEY = ["Built-in", "Stash-Box", "JSON API"];
 
 function renderSettingsView() {
@@ -1239,6 +1295,45 @@ function renderSettingsView() {
         </div>
         <div id="proxyTestResult" class="stack gap-xs small"></div>
       </form>`,
+    maintenance: () => {
+      const { kinds, keep, results, busy } = state.clean;
+      const unused = (results || []).reduce((n, r) => n + r.unused, 0);
+      const bytes = (results || []).reduce((n, r) => n + r.unused_bytes, 0);
+      return `
+      <div class="panel stack gap-md">
+        <div>
+          <h2 style="margin:0;font-size:16px">Clean Generated Files</h2>
+          <p class="muted small" style="margin:2px 0 0">Delete images and previews in <span class="mono">/config</span> that nothing uses any more. Your movie files are never touched. Check first: nothing is deleted until you confirm.</p>
+        </div>
+        <div class="stack gap-xs">
+          ${CLEAN_KINDS.map(([k, label, about]) => {
+            const r = (results || []).find((x) => x.kind === k);
+            return `
+            <div class="list-item"><div class="stack gap-xs flex-1">
+              <label class="row gap-sm" style="cursor:pointer">
+                <input type="checkbox" data-clean-kind="${k}" ${kinds.includes(k) ? "checked" : ""} ${busy ? "disabled" : ""} />
+                <div><strong>${label}</strong><div class="muted small">${about}</div></div>
+              </label>
+              ${r ? cleanResultHtml(r) : ""}
+            </div></div>`;
+          }).join("")}
+        </div>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="cleanKeepChk" ${keep ? "checked" : ""} ${busy ? "disabled" : ""} />
+          <span>Keep images that the automatic backups still use <span class="muted">· otherwise restoring one of them can leave covers and photos missing</span></span></label>
+        <div class="row wrap gap-sm">
+          <button type="button" id="cleanCheckBtn" class="btn btn-secondary" ${busy || !kinds.length ? "disabled" : ""}>${busy === "check" ? "Checking…" : results ? "Check Again" : "Check"}</button>
+          ${unused ? `<button type="button" id="cleanDeleteBtn" class="btn btn-danger" ${busy ? "disabled" : ""}>${busy === "delete" ? "Deleting…" : `Delete ${unused} Unused File${unused === 1 ? "" : "s"} (${fileSize(bytes)})`}</button>` : ""}
+        </div>
+      </div>
+
+      <div class="panel row wrap justify-between gap-sm">
+        <div class="flex-1" style="min-width:220px">
+          <h2 style="margin:0;font-size:16px">Optimize Database</h2>
+          <p class="muted small" style="margin:2px 0 0">Rebuild the database file to free unused space and keep the lists fast. The app may not answer for a few seconds.</p>
+        </div>
+        <button type="button" id="optimizeDbBtn" class="btn btn-secondary" ${busy ? "disabled" : ""}>${busy === "optimize" ? "Optimizing…" : "Optimize"}</button>
+      </div>`;
+    },
     backups: () => `
       <div class="panel stack gap-md">
           <div>
@@ -1510,6 +1605,37 @@ function bindAutomation() {
       btn.disabled = false;
       btn.textContent = "Restore from File…";
     }
+  });
+  const showClean = (values) => {
+    Object.assign(state.clean, values);
+    if (state.tab === "settings" && state.settingsTab === "maintenance" && !state.selectedMovie && !state.selectedPerformer) render();
+  };
+  const clean = (dryRun) => post("/api/maintenance/clean", { kinds: state.clean.kinds, keep_for_backups: state.clean.keep, dry_run: dryRun });
+  each("[data-clean-kind]", () => showClean({ kinds: [...document.querySelectorAll("[data-clean-kind]")].filter((c) => c.checked).map((c) => c.dataset.cleanKind), results: null }));
+  on("cleanKeepChk", (el) => showClean({ keep: el.checked, results: null }));
+  on("cleanCheckBtn", async () => {
+    showClean({ busy: "check" });
+    let results = null;
+    try { results = (await clean(true)).items; } finally { showClean({ busy: "", results }); }
+  });
+  on("cleanDeleteBtn", async (el) => {
+    if (!confirm(`${el.textContent}? This cannot be undone.`)) return;
+    showClean({ busy: "delete" });
+    let results = state.clean.results;
+    try {
+      const { items } = await clean(false);
+      const sum = (key) => items.reduce((n, r) => n + r[key], 0);
+      toast(`Deleted ${sum("deleted")} file(s)${sum("failed") ? `. ${sum("failed")} could not be deleted, see Tasks & Logs` : ""}`);
+      results = null;
+      results = (await clean(true)).items;
+    } finally { showClean({ busy: "", results }); }
+  });
+  on("optimizeDbBtn", async () => {
+    showClean({ busy: "optimize" });
+    try {
+      const res = await post("/api/maintenance/optimize");
+      toast(`Database optimized: ${fileSize(res.before)} before, ${fileSize(res.after)} now`);
+    } finally { showClean({ busy: "" }); }
   });
   on("backupBtn", async () => { await post("/api/backups"); toast("Backup saved"); loadCurrentTab(); });
   each("[data-restore]", async (el) => {
@@ -2034,7 +2160,9 @@ async function runWishlistSearch() {
   box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">Searching scrapers...</div>`;
   try {
     const data = await api(`/api/scrapers/search?q=${encodeURIComponent(q)}&scraper=${encodeURIComponent(scraper)}`);
-    state.wlResults = data.items || [];
+    const key = (r) => r.title.replace(/[^\p{L}\p{N}]+/gu, " ").trim(); // "Title #2" next to "Title 2"
+    state.wlResults = (data.items || []).sort((a, b) =>
+      key(a).localeCompare(key(b), "en", { numeric: true, sensitivity: "base" }) || (a.year || 0) - (b.year || 0));
     if (!state.wlResults.length) {
       box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">No scraper matches (verify API keys in Settings → Scrapers, or enter details manually below).</div>`;
       return;
@@ -2043,7 +2171,7 @@ async function runWishlistSearch() {
       <button type="button" class="wl-card ${state.wlSelected && state.wlSelected.scraper_id === r.scraper_id && state.wlSelected.scraper_source === r.scraper_source ? "selected" : ""}" data-pick-wl="${i}">
         <div class="wl-thumb">${r.poster_url ? `<img src="${esc(r.poster_url)}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
         <div style="min-width:0;flex:1">
-          <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(r.title)}</div>
+          <div class="wl-title">${esc(r.title)}</div>
           <div class="muted small">${r.year || "—"} ${r.studio ? "· " + esc(r.studio) : ""}</div>
           <span class="badge" style="margin-top:4px">${esc(r.scraper_source)}</span>
         </div>

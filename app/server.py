@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import urllib.parse
 from datetime import datetime
@@ -16,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import APP_NAME, __version__, identify, net
+from . import APP_NAME, __version__, identify, maintenance, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
@@ -274,6 +275,43 @@ class Handler(BaseHTTPRequestHandler):
             upload.unlink(missing_ok=True)
         log("INFO", "backup", f"Restored an uploaded backup with {res['files']} image and scraper file(s). The previous data was saved as {res['previous']}")
         db.apply_proxy()
+        return self._send_json(res)
+
+    # ---------- Maintenance ----------
+    def _clean_generated(self, body: dict[str, Any]) -> None:
+        kinds = [k for k in maintenance.KINDS if k in (body.get("kinds") or [])]
+        if not kinds:
+            return self._send_json({"error": "Choose what to clean"}, 400)
+        db, keep = self.server.db, body.get("keep_for_backups") is not False
+        if body.get("dry_run") is not False:
+            return self._send_json({"items": maintenance.clean_generated(db, kinds, keep)})
+        try:
+            self._check_idle()
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        tid = start_task("Clean Generated Files", ", ".join(kinds))
+        try:
+            items = maintenance.clean_generated(db, kinds, keep, dry_run=False)
+        except Exception as exc:
+            finish_task(tid, "error", str(exc))
+            return self._send_json({"error": str(exc)}, 500)
+        failed = sum(i["failed"] for i in items)
+        detail = ", ".join(f"{i['deleted']} {i['kind']}" for i in items)
+        finish_task(tid, "error" if failed else "done", f"Deleted {detail}" + (f". {failed} could not be deleted, see the logs" if failed else ""))
+        return self._send_json({"items": items})
+
+    def _optimize_database(self) -> None:
+        try:
+            self._check_idle()
+        except ValueError as exc:
+            return self._send_json({"error": str(exc)}, 409)
+        tid = start_task("Optimize Database", "Rebuilding the database file")
+        try:
+            res = maintenance.optimize_database(self.server.db)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            finish_task(tid, "error", str(exc))
+            return self._send_json({"error": str(exc)}, 500)
+        finish_task(tid, "done", f"{res['before'] / 1048576:.1f} MB before, {res['after'] / 1048576:.1f} MB now")
         return self._send_json(res)
 
     # ---------- DVD playback ----------
@@ -762,6 +800,12 @@ class Handler(BaseHTTPRequestHandler):
             log("INFO", "backup", f"Restored {body['name']}. The previous data was saved as {previous}")
             self.server.db.apply_proxy()
             return self._send_json({"restored": body["name"], "previous": previous})
+
+        if path == "/api/maintenance/clean":
+            return self._clean_generated(body)
+
+        if path == "/api/maintenance/optimize":
+            return self._optimize_database()
 
         if path == "/api/performers/delete-unused":
             log("INFO", "backup", f"Database saved as {self.server.db.backup()}")

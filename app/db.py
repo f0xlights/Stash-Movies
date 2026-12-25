@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import shutil
 import sqlite3
@@ -84,6 +85,12 @@ def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
         for ext in (".jpg", ".jpeg", ".png", ".webp"):
             cand = performers_dir / f"perf_{digest}{ext}"
             if cand.exists() and cand.stat().st_size > 0:
+                try:
+                    os.utime(cand)  # in use again: maintenance leaves recent files alone
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    pass
                 return cand.name
         headers = {
             "User-Agent": (

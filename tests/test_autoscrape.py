@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import os
 import random
 import sqlite3
 import struct
@@ -533,6 +534,82 @@ class AutoScrapeTests(AutoScrapeCase):
                 archive.writestr(name, "x")
         self.assertEqual(self._upload(out.getvalue())[1]["files"], 4)
         self.assertEqual([p for p in self.db.config_dir.parent.rglob("evil*")], [])
+
+    def _generated(self, folder: Path, name: str, age: int = 7200) -> Path:
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_bytes(png(400, 600))
+        os.utime(path, (time.time() - age,) * 2)
+        return path
+
+    def _clean(self, **body: object) -> dict:
+        status, res = self._request("POST", "/api/maintenance/clean", {"kinds": ["covers", "photos", "previews"], **body})
+        self.assertEqual(status, 200, res)
+        return {i["kind"]: i for i in res["items"]}
+
+    def test_only_unused_images_are_cleaned(self) -> None:
+        mid = self._add("Plain", 2000)
+        self.db.update_movie(mid, {"performers": [{"name": "Some One"}]})
+        file_id = self.db.list_media_file_paths()[0]["id"]
+        covers, photos, previews = self.db.posters_dir, self.db.performers_dir, self.db.previews_dir
+        kept = [
+            self._generated(covers, f"movie_{mid}_{'a' * 10}.jpg"),
+            self._generated(covers, f"movie_{mid}_{'b' * 10}.jpg"),
+            self._generated(photos, f"perf_{'a' * 12}.jpg"),
+            self._generated(previews, f"{file_id}-poster-{'a' * 12}.jpg"),
+            self._generated(covers, "my own picture.jpg"),
+            self._generated(covers, f"movie_{mid}_{'c' * 10}.jpg", age=0),
+        ]
+        with self.db.connect() as conn:
+            conn.execute("UPDATE movies SET poster_path=?, back_path=?", (kept[0].name, kept[1].name))
+            conn.execute("UPDATE performers SET image_path=?", (kept[2].name,))
+        unused = [
+            self._generated(covers, f"movie_{mid}_{'d' * 10}.jpg"),
+            self._generated(covers, "front.jpg.partial"),
+            self._generated(photos, f"perf_{'d' * 12}.png"),
+            self._generated(previews, f"{file_id + 1}-sprite-{'d' * 12}.jpg"),
+        ]
+        found = self._clean()
+        self.assertEqual({k: v["unused"] for k, v in found.items()}, {"covers": 2, "photos": 1, "previews": 1})
+        self.assertEqual((found["covers"]["unknown"], found["covers"]["recent"], found["covers"]["files"]), (1, 1, 6))
+        self.assertTrue(all(p.exists() for p in unused))  # a check deletes nothing
+        self.assertEqual(self._clean(dry_run=False, kinds=["photos"])["photos"]["deleted"], 1)
+        self.assertEqual([p.exists() for p in unused], [True, True, False, True])
+        self._clean(dry_run=False)
+        self.assertFalse(any(p.exists() for p in unused))
+        self.assertTrue(all(p.exists() for p in kept))
+
+    def test_images_in_backups_are_kept_unless_asked(self) -> None:
+        mid = self._add("Plain", 2000)
+        old = self._generated(self.db.posters_dir, f"movie_{mid}_{'a' * 10}.jpg")
+        self.db.set_match(mid, back_path=old.name)
+        self.db.backup()
+        (self.db.backups_dir / "stash_movies_damaged.db").write_bytes(b"not a database" * 100)
+        self.db.set_match(mid, back_path="")
+        self.assertEqual(self._clean(dry_run=False)["covers"]["for_backups"], 1)
+        self.assertTrue(old.exists())
+        self.assertEqual(self._clean(dry_run=False, keep_for_backups=False)["covers"]["deleted"], 1)
+        self.assertFalse(old.exists())
+        self.assertEqual(list(self.db.backups_dir.glob("*-wal")), [])
+
+    def test_maintenance_waits_for_other_tasks(self) -> None:
+        self.assertEqual(self._request("POST", "/api/maintenance/clean", {"kinds": ["config"]})[0], 400)
+        tid = logger.start_task("Auto-Scrape")
+        try:
+            self.assertEqual(self._request("POST", "/api/maintenance/clean", {"kinds": ["covers"], "dry_run": False})[0], 409)
+            self.assertEqual(self._request("POST", "/api/maintenance/optimize", {})[0], 409)
+            self.assertEqual(self._request("POST", "/api/maintenance/clean", {"kinds": ["covers"]})[0], 200)
+        finally:
+            logger.finish_task(tid)
+
+    def test_optimize_database(self) -> None:
+        mid = self._add("Plain", 2000)
+        self.db.update_movie(mid, {"summary": "x" * 3_000_000})
+        self.db.update_movie(mid, {"summary": "short"})
+        status, res = self._request("POST", "/api/maintenance/optimize", {})
+        self.assertEqual(status, 200, res)
+        self.assertLess(res["after"], res["before"])
+        self.assertEqual(self.db.get_movie(mid)["summary"], "short")
 
     def test_backup_and_restore(self) -> None:
         mid = self._add("Shift #2", 2005)

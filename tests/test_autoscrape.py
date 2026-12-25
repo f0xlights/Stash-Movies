@@ -688,6 +688,7 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual(series, {("Inside", "Diabolic Video"): ([1, 3, 4, 5, 6], [3])})
         res = self._request("POST", "/api/wishlist/bulk", {"titles": ["Inside #3", "Inside #4"], "studio": "Diabolic Video"})[1]
         self.assertEqual(res["added"], 1)  # the 4 of the other studio is another movie
+        self._wait(get_tasks(1)[0]["id"])
 
     def test_wishes_are_completed_by_one_task(self) -> None:
         self._add("Shift #9", 2005)

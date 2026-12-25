@@ -16,7 +16,7 @@ function fileFactsHtml(info) {
     ["Video", v ? [v.standard, v.width && `${v.width} × ${v.height}`, v.aspect, v.codec].filter(Boolean).join(" · ") : ""],
     ["Audio", info.audio.map((a) => [a.language && languageName(a.language), a.codec, channelsName(a.channels)].filter(Boolean).join(" ")).join(", ") || "None"],
     ["Subtitles", info.subtitles.map((s) => (s ? languageName(s) : "Unknown language")).join(", ") || "None"],
-    ["Protection", info.encrypted ? "CSS, cannot be played in the browser" : ""],
+    ["Protection", info.protection ? `${info.protection}, cannot be played in the browser` : ""],
   ];
   return rows.filter(([, value]) => value).map(([label, value]) => `<span class="kv-label">${label}</span><span>${esc(value)}</span>`).join("");
 }

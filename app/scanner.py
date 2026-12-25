@@ -1,4 +1,4 @@
-"""Selective /media scanner with multi-disc grouping and DVD9/DVD5 detection."""
+"""Selective /media scanner with multi-disc grouping and Blu-ray/DVD9/DVD5 detection."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
+from .bluray import is_bluray
 from .db import Database
 
 SUPPORTED_EXTS = {".mp4", ".iso", ".img", ".bin"}
@@ -15,6 +16,7 @@ DVD_EXTS = {".iso", ".img", ".bin"}
 
 # Exact single-layer DVD-5 decimal capacity threshold: 4.70 GB (4,700,000,000 bytes)
 DVD5_MAX_BYTES = 4_700_000_000
+DVD9_MAX_BYTES = 8_600_000_000
 
 _DISC_PATTERN = re.compile(
     r"[\s._\-\(\[]*(?:cd|disc|disk|dvd)[\s._\-]*([0-9]+)(?:[\s._\-]*(extras?|bonus|special))?[\s._\-\)\]]*",
@@ -29,7 +31,7 @@ _LEGACY_DISC_PATTERN = re.compile(_DISC_PATTERN.pattern.replace("|dvd)", "|dvd|p
 _EXTRAS_PATTERN = re.compile(r"[\s._\-\(\[]*(extras?|bonus|special[\s._\-]*features?)[\s._\-\)\]]*", re.IGNORECASE)
 _YEAR_PATTERN = re.compile(r"(?:^|[\s._\-\(\[])((?:19|20)\d{2})(?:[\s._\-\)\]]|$)")
 _NOISE_PATTERN = re.compile(
-    r"\b(1080p|720p|480p|2160p|4k|dvd9|dvd5|dvdrip|dvdscr|dvd|iso|img|pal|ntsc|r1|r2|r0|x264|x265|h264|h265|hevc|ac3|dts|aac|remux|proper|extended|unrated|directors?[\s._-]*cut|final[\s._-]*cut|multi|ita|eng|sub|subbed)\b",
+    r"\b(1080p|720p|480p|2160p|4k|blu-?ray|bd(?:25|50|66|100)?|dvd9|dvd5|dvdrip|dvdscr|dvd|iso|img|pal|ntsc|r1|r2|r0|x264|x265|h264|h265|hevc|ac3|dts|aac|remux|proper|extended|unrated|directors?[\s._-]*cut|final[\s._-]*cut|multi|ita|eng|sub|subbed)\b",
     re.IGNORECASE,
 )
 
@@ -146,6 +148,9 @@ def classify_disc(path: Path, total_bytes: int) -> tuple[str, str]:
 
     gb = total_bytes / 1_000_000_000
     fs_sig = inspect_iso_udf_label(path) if ext in (".iso", ".img") else "Raw BIN"
+    # DVDs have an ISO-9660 index and Blu-rays usually only UDF, so few images have to be opened for this
+    if ext in DVD_EXTS and (total_bytes > DVD9_MAX_BYTES or fs_sig == "UDF") and is_bluray(path):
+        return "BD", f"BDMV folder ({gb:.2f} GB)"
     if total_bytes > DVD5_MAX_BYTES:
         return "DVD9", f"{fs_sig} + size ({gb:.2f} GB > 4.70 GB)"
     return "DVD5", f"{fs_sig} + size ({gb:.2f} GB <= 4.70 GB)"
@@ -262,8 +267,8 @@ def scan_library(db: Database) -> dict[str, Any]:
                     "disc_type": disc_type,
                     "disc_label": disc_label,
                     "paired_file": str(paired) if paired else "",
-                    "codec": "MPEG-2" if disc_type in ("DVD9", "DVD5") else "H.264/MP4",
-                    "resolution": "DVD" if disc_type in ("DVD9", "DVD5") else "",
+                    "codec": {"MP4": "H.264/MP4", "BD": ""}.get(disc_type, "MPEG-2"),
+                    "resolution": {"MP4": "", "BD": "Blu-ray"}.get(disc_type, "DVD"),
                     "audio": "",
                     "detected_by": detected_by,
                 }

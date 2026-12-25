@@ -611,6 +611,21 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertLess(res["after"], res["before"])
         self.assertEqual(self.db.get_movie(mid)["summary"], "short")
 
+    def test_sources_are_edited(self) -> None:
+        mid = self._add("Plain", 2000)
+        iafd, tpdb = "https://www.iafd.com/title.rme/id=1", "https://theporndb.net/movies/1"
+        self.db.update_movie(mid, {"scraper_source": "IAFD", "scraper_id": iafd, "urls": [{"label": "TPDB", "url": tpdb}]})
+        path = f"/api/movies/{mid}"
+        sources = [{"label": "TPDB", "url": tpdb}, {"url": "www.example.com/movie"}, {"url": " "}]
+        status, movie = self._request("PATCH", path, {"sources": sources})
+        self.assertEqual(status, 200)
+        expected = [{"label": "TPDB", "url": tpdb}, {"label": "example.com", "url": "https://www.example.com/movie"}]
+        self.assertEqual(movie["urls"], expected)
+        self.assertEqual(self._request("PATCH", path, {"title": "Plain 2"})[1]["urls"], expected)  # the removed one stays away
+        self.assertEqual(self._request("PATCH", path, {"sources": [{"url": "javascript:alert(1)"}]})[0], 400)
+        self.assertEqual(self._request("PATCH", path, {"sources": [{"url": iafd}]})[1]["urls"], [{"label": "IAFD", "url": iafd}])
+        self.assertEqual(self._request("PATCH", path, {"sources": []})[1]["urls"], [])
+
     def test_backup_and_restore(self) -> None:
         mid = self._add("Shift #2", 2005)
         name = self._request("POST", "/api/backups", {})[1]["name"]

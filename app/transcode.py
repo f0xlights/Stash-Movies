@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .bluray import BlurayImage
 from .dvd import DvdImage
 from .logger import log
 
@@ -26,6 +27,7 @@ TILE_W = 160
 TILE_H = 90
 PREVIEW_VERSION = 2  # raise it to create saved previews again
 FRAME_BYTES = 1_000_000  # enough for the first complete picture at any DVD bitrate
+BLURAY_FRAME_BYTES = 2_500_000
 
 _SQUARE_PIXELS = "scale=trunc(iw*sar/2)*2:ih,setsar=1"
 _TILE_FILTER = (
@@ -92,14 +94,16 @@ def _find_gpu() -> tuple[list[str], list[str]] | None:
     return None
 
 
-def _stream_command(args: tuple[list[str], list[str]]) -> list[str]:
+def _stream_command(args: tuple[list[str], list[str]], bluray: bool = False) -> list[str]:
     before, encoder = args
     filters = "bwdif=mode=send_frame:deint=interlaced"
+    if bluray:  # the CPU alone may be too slow for full HD
+        filters += f",scale=-2:'min({1080 if before else 720},ih)'"
     if before:
         filters += ",format=nv12,hwupload"
     return [
         "ffmpeg", "-hide_banner", "-loglevel", "error", *before,
-        "-fflags", "+genpts", "-f", "mpeg", "-i", "pipe:0",
+        "-fflags", "+genpts", "-f", "mpegts" if bluray else "mpeg", "-i", "pipe:0",
         "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", filters, *encoder,
         # A fragment is sent at each keyframe, so frequent keyframes make playback start sooner
@@ -119,8 +123,10 @@ def client_gone(conn: socket.socket) -> bool:
         return True
 
 
-def _run_stream(args: tuple[list[str], list[str]], source: Iterable[bytes], conn: socket.socket, errors: collections.deque) -> Iterator[bytes]:
-    proc = subprocess.Popen(_stream_command(args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+def _run_stream(
+    args: tuple[list[str], list[str]], source: Iterable[bytes], conn: socket.socket, errors: collections.deque, bluray: bool
+) -> Iterator[bytes]:
+    proc = subprocess.Popen(_stream_command(args, bluray), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin and proc.stdout and proc.stderr
 
     def feed() -> None:
@@ -164,13 +170,13 @@ def _run_stream(args: tuple[list[str], list[str]], source: Iterable[bytes], conn
         proc.stdout.close()
 
 
-def stream_mp4(name: str, open_source: Callable[[], Iterable[bytes]], conn: socket.socket) -> Iterator[bytes]:
+def stream_mp4(name: str, open_source: Callable[[], Iterable[bytes]], conn: socket.socket, bluray: bool = False) -> Iterator[bytes]:
     """Yield a fragmented MP4. Falls back to the CPU when the iGPU produces nothing."""
     gpu = gpu_args()
     for args in ([gpu] if gpu else []) + [_CPU_ARGS]:
         errors: collections.deque[str] = collections.deque(maxlen=5)
         started = False
-        for chunk in _run_stream(args, open_source(), conn, errors):
+        for chunk in _run_stream(args, open_source(), conn, errors, bluray):
             started = True
             yield chunk
         if started or client_gone(conn):
@@ -194,31 +200,32 @@ def _jpeg(input_args: list[str], filters: str, data: bytes | None = None) -> byt
         return b""
 
 
-def _dvd_frame(image: DvdImage, seconds: float, duration: float, filters: str) -> bytes:
+def _disc_frame(image: DvdImage | BlurayImage, seconds: float, duration: float, filters: str) -> bytes:
+    bluray = isinstance(image, BlurayImage)
     data = b""
     for part in image.read(image.ranges_from(seconds, duration)):
         data += part
-        if len(data) >= FRAME_BYTES:
+        if len(data) >= (BLURAY_FRAME_BYTES if bluray else FRAME_BYTES):
             break
     # Not "nokey": on interlaced discs the second half of a key frame is a P picture, and its lines would stay green
-    return _jpeg(["-skip_frame", "bidir", "-f", "mpeg", "-i", "pipe:0"], filters, data)
+    return _jpeg(["-skip_frame", "bidir", "-f", "mpegts" if bluray else "mpeg", "-i", "pipe:0"], filters, data)
 
 
-def _poster(path: Path, image: DvdImage | None, duration: float) -> bytes:
+def _poster(path: Path, image: DvdImage | BlurayImage | None, duration: float) -> bytes:
     filters = f"{_SQUARE_PIXELS},scale='min(960,iw)':-2"
     if image:
-        frames = [_dvd_frame(image, duration * at, duration, filters) for at in (0.08, 0.2, 0.4)]
+        frames = [_disc_frame(image, duration * at, duration, filters) for at in (0.08, 0.2, 0.4)]
     else:
         frames = [_jpeg(["-ss", str(at), "-i", str(path)], filters) for at in (300, 60, 5, 0)]
     # The largest JPEG has the most detail, which avoids black frames and fades
     return max(frames, key=len)
 
 
-def _sprite(image: DvdImage, duration: float) -> bytes:
+def _sprite(image: DvdImage | BlurayImage, duration: float) -> bytes:
     count = SPRITE_COLS * SPRITE_ROWS
     with _sprite_slot, ThreadPoolExecutor(2) as pool:
         times = [duration * (i + 0.5) / count for i in range(count)]
-        tiles = list(pool.map(lambda t: _dvd_frame(image, t, duration, _TILE_FILTER), times))
+        tiles = list(pool.map(lambda t: _disc_frame(image, t, duration, _TILE_FILTER), times))
     if not any(tiles):
         return b""
     filler = next(t for t in tiles if t)
@@ -227,7 +234,7 @@ def _sprite(image: DvdImage, duration: float) -> bytes:
     return _jpeg(["-f", "image2pipe", "-c:v", "mjpeg", "-i", "pipe:0"], f"tile={SPRITE_COLS}x{SPRITE_ROWS}", b"".join(tiles))
 
 
-def preview_file(folder: Path, file_id: int, kind: str, path: Path, image: DvdImage | None, duration: float) -> Path | None:
+def preview_file(folder: Path, file_id: int, kind: str, path: Path, image: DvdImage | BlurayImage | None, duration: float) -> Path | None:
     """Cached "poster" or "sprite" JPEG of a media file, created on first use."""
     st = path.stat()
     version = hashlib.sha1(f"{PREVIEW_VERSION}|{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
@@ -263,7 +270,7 @@ def prune_previews(folder: Path, file_ids: set[int]) -> None:
 # ---------- File details ----------
 def probe_file(path: Path) -> dict[str, Any]:
     """Length, picture, audio and subtitles of a video file, in the form used for discs."""
-    info: dict[str, Any] = {"error": "", "duration": 0, "episodes": 1, "encrypted": False, "video": None, "audio": [], "subtitles": []}
+    info: dict[str, Any] = {"error": "", "duration": 0, "episodes": 1, "protection": "", "video": None, "audio": [], "subtitles": []}
     cmd = ["ffprobe", "-v", "error", "-of", "json", "-show_format", "-show_streams", str(path)]
     try:
         proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)

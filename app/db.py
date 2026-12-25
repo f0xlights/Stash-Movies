@@ -192,6 +192,26 @@ def _merge_source_urls(existing: list[dict[str, str]], new_source: str, new_url:
     return out
 
 
+def _edited_sources(sources: list[Any]) -> list[dict[str, str]]:
+    """Links typed by the user. The label of a new one comes from its address."""
+    out: dict[str, dict[str, str]] = {}
+    for source in sources:
+        url = str(source.get("url") or "").strip() if isinstance(source, dict) else ""
+        if not url:
+            continue
+        if not re.match(r"[a-z][a-z0-9+.-]*:", url, re.IGNORECASE):
+            url = f"https://{url}"
+        try:
+            host = urllib.parse.urlparse(url).hostname or ""
+        except ValueError:
+            host = ""
+        if not url.lower().startswith(("http://", "https://")) or "." not in host or re.search(r"\s", url):
+            raise ValueError(f"This is not the address of a page: {url}")
+        site = host.removeprefix("www.")
+        out.setdefault(url, {"label": str(source.get("label") or "").strip() or _short_source_label(site, url), "url": url})
+    return list(out.values())
+
+
 def person_key(url: str) -> tuple[str, str] | None:
     """Identifies a performer page on IAFD, where each person has exactly one. None for other addresses."""
     m = re.search(r"iafd\.com/person\.rme/(id|perfid)=([^/?#]+)", url or "", re.IGNORECASE)
@@ -352,7 +372,7 @@ class Database:
                     path TEXT NOT NULL UNIQUE,
                     ext TEXT NOT NULL,
                     size_bytes INTEGER NOT NULL DEFAULT 0,
-                    disc_type TEXT NOT NULL DEFAULT 'MP4',   -- DVD9 | DVD5 | MP4
+                    disc_type TEXT NOT NULL DEFAULT 'MP4',   -- BD | DVD9 | DVD5 | MP4
                     disc_label TEXT DEFAULT '',              -- e.g. Disc 1, Disc 2 · Extras
                     paired_file TEXT DEFAULT '',             -- e.g. .cue / .mdf path
                     codec TEXT DEFAULT '',
@@ -479,13 +499,15 @@ class Database:
                     conn.execute(f"ALTER TABLE movies ADD COLUMN {column} {kind}")
             # A wish is fulfilled as soon as a file in the wanted format (or a better one) is added
             for event in ("INSERT", "UPDATE OF movie_id"):
+                name = f"wish_fulfilled_{event.split()[0].lower()}"
+                conn.execute(f"DROP TRIGGER IF EXISTS {name}")  # earlier versions did not know Blu-rays
                 conn.execute(
                     f"""
-                    CREATE TRIGGER IF NOT EXISTS wish_fulfilled_{event.split()[0].lower()} AFTER {event} ON media_files
+                    CREATE TRIGGER {name} AFTER {event} ON media_files
                     BEGIN
                         UPDATE movies SET wanted = '', wanted_priority = '', wanted_notes = ''
                         WHERE id = NEW.movie_id AND wanted != '' AND (
-                            NEW.disc_type = 'DVD9' OR (NEW.disc_type = 'DVD5' AND wanted != 'DVD9')
+                            NEW.disc_type IN ('BD', 'DVD9') OR (NEW.disc_type = 'DVD5' AND wanted != 'DVD9')
                         );
                     END
                     """
@@ -683,6 +705,8 @@ class Database:
             if wishlist:
                 if fmt != "ALL" and m["wanted"].upper() != fmt:
                     continue
+            elif fmt == "BD" and not st["has_bd"]:
+                continue
             elif fmt == "DVD9" and not st["has_dvd9"]:
                 continue
             elif fmt == "DVD5" and not st["has_dvd5"]:
@@ -734,7 +758,7 @@ class Database:
             "year": (lambda x: x["year"] or 0, True),
             "size": (lambda x: x["status"]["total_size_gb"], True),
             "priority": (lambda x: priority.get(x["wanted_priority"], 1), False),
-            "status": (lambda x: 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1), True),
+            "status": (lambda x: 4 if x["status"]["has_bd"] else 3 if x["status"]["has_dvd9"] else (2 if x["status"]["has_dvd5"] else 1), True),
             "added": (lambda x: x["id"], True),
             "studio": (lambda x: (x["studio"] or "\uffff").lower(), False),
             "organized": (lambda x: x["organized"], True),
@@ -813,13 +837,14 @@ class Database:
                 }
             )
 
+        has_bd = any(f["disc_type"] == "BD" for f in files)
         has_dvd9 = any(f["disc_type"] == "DVD9" for f in files)
         has_dvd5 = any(f["disc_type"] == "DVD5" for f in files)
         has_mp4 = any(f["disc_type"] == "MP4" for f in files)
-        has_dvd = has_dvd9 or has_dvd5
-        dvd_count = sum(1 for f in files if f["disc_type"] in ("DVD9", "DVD5"))
+        has_dvd = has_bd or has_dvd9 or has_dvd5  # any full disc
+        dvd_count = sum(1 for f in files if f["disc_type"] in ("BD", "DVD9", "DVD5"))
         total_size_gb = round(sum(f["size_gb"] for f in files), 2)
-        best_format = "DVD9" if has_dvd9 else ("DVD5" if has_dvd5 else ("MP4" if has_mp4 else ""))
+        best_format = "BD" if has_bd else "DVD9" if has_dvd9 else ("DVD5" if has_dvd5 else ("MP4" if has_mp4 else ""))
 
         try:
             tags = json.loads(row["tags_json"] or "[]")
@@ -861,6 +886,7 @@ class Database:
             "files": files,
             "performers": performers,
             "status": {
+                "has_bd": has_bd,
                 "has_dvd9": has_dvd9,
                 "has_dvd5": has_dvd5,
                 "has_mp4": has_mp4,
@@ -1009,7 +1035,7 @@ class Database:
         if movie["tags_json"] in (None, "", "[]"):
             copied["tags_json"] = wish["tags_json"]
         formats = {f["disc_type"] for f in conn.execute("SELECT disc_type FROM media_files WHERE movie_id = ?", (movie["id"],))}
-        fulfilled = "DVD9" in formats or ("DVD5" in formats and wish["wanted"] != "DVD9")
+        fulfilled = bool(formats & {"BD", "DVD9"}) or ("DVD5" in formats and wish["wanted"] != "DVD9")
         if not fulfilled and not movie["wanted"]:
             copied.update({k: wish[k] for k in ("wanted", "wanted_priority", "wanted_notes")})
         if copied:
@@ -1212,6 +1238,10 @@ class Database:
                         merged_urls = _merge_source_urls(merged_urls, u.get("label", ""), u["url"])
                     elif isinstance(u, str) and u.startswith(("http://", "https://")):
                         merged_urls = _merge_source_urls(merged_urls, "", u)
+            if isinstance(data.get("sources"), list):  # the whole list, as edited by the user
+                merged_urls = _edited_sources(data["sources"])
+                if new_url and new_url not in {u["url"] for u in merged_urls}:
+                    scraper_id = ""  # or the page of the last match would come back
             urls_json = json.dumps(merged_urls)
 
             try:

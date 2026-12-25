@@ -19,6 +19,7 @@ from typing import Any
 
 from . import APP_NAME, __version__, identify, maintenance, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
+from .bluray import BlurayImage
 from .db import Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
@@ -322,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json({"error": "File not found"}, 404)
         return None
 
-    def _dvd_duration(self, mf: dict[str, Any], image: DvdImage | None) -> tuple[float, bool]:
+    def _dvd_duration(self, mf: dict[str, Any], image: DvdImage | BlurayImage | None) -> tuple[float, bool]:
         """Return (seconds, exact). Discs with unreadable navigation use the scraped runtime."""
         if image and image.duration > 0:
             return image.duration, True
@@ -355,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
             "error": disc.error if not image else ("" if image.video else "The details of this disc cannot be read"),
             "duration": image.duration if image else 0,
             "episodes": len(image.programs) if image else 0,
-            "encrypted": bool(image and image.encrypted),
+            "protection": ("AACS" if isinstance(image, BlurayImage) else "CSS") if image and image.encrypted else "",
             "video": image.video if image else None,
             "audio": image.audio if image else [],
             "subtitles": image.subtitles if image else [],
@@ -386,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
         duration, _ = self._dvd_duration(mf, disc.image)
         log("INFO", "dvd-stream", f"Streaming {fp.name} from {int(start_sec)}s of {int(duration)}s")
         started = False
-        chunks = stream_mp4(fp.name, lambda: disc.read_from(start_sec, duration), self.connection)
+        chunks = stream_mp4(fp.name, lambda: disc.read_from(start_sec, duration), self.connection, isinstance(disc.image, BlurayImage))
         try:
             for chunk in chunks:
                 if not started:
@@ -1055,6 +1056,8 @@ class Handler(BaseHTTPRequestHandler):
             except DuplicateMovieError as exc:
                 log("WARN", "api", f"PATCH /api/movies/{m.group(1)} rejected: {exc}")
                 return self._send_json({"error": str(exc)}, 409)
+            except ValueError as exc:
+                return self._send_json({"error": str(exc)}, 400)
             except Exception as exc:
                 log("ERROR", "api", f"PATCH /api/movies/{m.group(1)} failed: {exc}")
                 return self._send_json({"error": str(exc)}, 500)

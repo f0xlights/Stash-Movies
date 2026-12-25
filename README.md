@@ -10,10 +10,10 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 1. **Mount `/media` once (read-only)** — Inside **Settings → Library**, use the built-in folder browser to select **only** the subfolders you want indexed. Everything else in `/media` is ignored.
 2. **Fast zero-bloat scanning** — Parses movie title, year, and multi-disc labels (`Disc 1`, `Disc 2`, `Extras`) directly from filenames, grouping multiple discs and paired copies (`DVD + MP4`) under a **single movie entry**. `Part 2` is read as part of the title, so sequels stay separate. Files deleted from disk are removed on the next scan, except when their folder is missing, unreadable, or empty (for example, an unmounted share).
-3. **Automatic `DVD9` / `DVD5` detection** — Reads ISO-9660/UDF headers and payload size (`> 4.70 GB → DVD9`, otherwise `DVD5`) and automatically pairs multi-file disc images (`.mds+.mdf`, `.bin+.cue`).
+3. **Automatic Blu-ray / `DVD9` / `DVD5` detection** — Images with a `BDMV` folder are marked `BD`. For the others it reads ISO-9660/UDF headers and payload size (`> 4.70 GB → DVD9`, otherwise `DVD5`) and automatically pairs multi-file disc images (`.mds+.mdf`, `.bin+.cue`).
 4. **Hybrid playback directly from the browser**:
    - **MP4 files**: instant native HTML5 playback with HTTP `Range` seeking.
-   - **DVD images (`.iso`, `.img`, `.bin`, `.mds`)**: choose between **Play Main Feature in Browser** (live FFmpeg conversion on the CPU or Intel iGPU, exact seeking, seek-bar thumbnails) or **Open Full Disc (VLC / M3U)** (downloads a `.m3u` playlist to launch the full disc with menus in VLC/Kodi/MPV).
+   - **Blu-ray and DVD images (`.iso`, `.img`, `.bin`, `.mds`)**: choose between **Play Main Feature in Browser** (live FFmpeg conversion on the CPU or Intel iGPU, exact seeking, seek-bar thumbnails) or **Open Full Disc (VLC / M3U)** (downloads a `.m3u` playlist to launch the full disc with menus in VLC/Kodi/MPV).
 5. **Flexible Scraping (Built-in & External)** — Configure **TMDB** and **OMDb** API keys **inside the app UI** (no keys in the Unraid template), or drop Stash-compatible **YAML scrapers** into `/config/scrapers`, connect **Stash-Box GraphQL**, **External CLI scripts**, or **HTTP JSON APIs**. Every scraper includes a **Test** button.
 
 ---
@@ -22,10 +22,10 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 
 | Screen | What it includes |
 | --- | --- |
-| **Movies** | Clean poster grid or compact table view, format filters (`All`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), a **Filters** panel (several tags at once, performer, studio, missing data, Organized, file type), `2 Discs` badges, sorting, also by clicking the table columns, and **Select** to identify, tag or mark several movies. |
+| **Movies** | Clean poster grid or compact table view, format filters (`All`, `Blu-ray`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), a **Filters** panel (several tags at once, performer, studio, missing data, Organized, file type), `2 Discs` badges, sorting, also by clicking the table columns, and **Select** to identify, tag or mark several movies. |
 | **Movie Detail** *(full-page Stash-style)* | Source switcher next to the title (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages) with their own tags, clickable tags, a `File Info` tab with length, picture format, audio and subtitle languages read from the disc, and an `Edit & Scrape` tab. **‹ ›** go through the list the movie was opened from. |
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
-| **Wishlist** | Movies you do not own yet, organized like the others: search, pick one, and it is added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
+| **Wishlist** | Movies you do not own yet, organized like the others: search, pick one or more, and they are added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
 | **Collections** | Series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together, and studios. |
 | **Tags** | Clickable tag index populated from scrapers to filter your library instantly. Find, merge and delete tags. |

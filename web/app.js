@@ -57,7 +57,7 @@ const state = {
   selectedPerformer: null,
   perfDetailTab: "movies",
   wlResults: [],
-  wlSelected: null,
+  wlSelected: [], // the search results to add, also from earlier searches
   fbCurrentPath: "/media",
   fbRoot: "/media",
 };
@@ -77,6 +77,7 @@ const sanitizeQuery = (s) =>
     .trim();
 
 function badgeClass(type) {
+  if (type === "BD") return "badge badge-bd";
   if (type === "DVD9") return "badge badge-dvd9";
   if (type === "DVD5") return "badge badge-dvd5";
   if (type === "MP4") return "badge badge-mp4";
@@ -298,11 +299,12 @@ function renderMoviesView() {
   const wishlist = state.tab === "wishlist";
   const pills = wishlist ? [["ALL", "All Wanted"], ["DVD9", "DVD9"], ["DVD5", "DVD5"], ["ANY DVD", "Any DVD"]] : [
     ["ALL", "All Formats"],
+    ["BD", "Blu-ray"],
     ["DVD9", "DVD9"],
     ["DVD5", "DVD5"],
     ["MP4_ONLY", "MP4 Only"],
     ["BOTH", "DVD + MP4"],
-  ].filter(([k]) => wishlist || state.format === k || !["MP4_ONLY", "BOTH"].includes(k) || state.summary.formats.includes("MP4"));
+  ].filter(([k]) => state.format === k || state.summary.formats.includes(k === "BD" ? "BD" : ["MP4_ONLY", "BOTH"].includes(k) ? "MP4" : k) || ["ALL", "DVD9", "DVD5"].includes(k));
   const exts = ["ALL", ...new Set([...state.summary.extensions, ...(state.ext === "ALL" ? [] : [state.ext])])];
 
   const missingKinds = [["", "Show all"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]];
@@ -579,7 +581,7 @@ function renderMovieDetailView() {
           </button>`}
           <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
           ${m.wanted ? `<button id="removeWishBtn" class="btn btn-secondary">Remove from Wishlist</button>` : ""}
-          ${!st.has_dvd9 && !m.wanted ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
+          ${!st.has_bd && !st.has_dvd9 && !m.wanted ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
         </div>
       </div>
 
@@ -653,6 +655,10 @@ function renderMovieDetailView() {
                       <button type="button" id="moviePageBtn" class="btn btn-secondary">Get Data</button>
                     </div>
                   </div>
+                  <div class="field"><span>Sources</span>
+                    <div id="sourceRows" class="stack gap-xs">${(m.urls || []).map(sourceRowHtml).join("")}</div>
+                    <div><button type="button" id="addSourceBtn" class="btn btn-secondary">+ Add Source</button></div>
+                  </div>
                   <label class="field"><span>Front Cover URL</span><input name="poster_url" class="input mono" placeholder="https://..." value="${esc(m.poster_url)}" /></label>
                   <label class="field"><span>Back Cover URL</span><input name="back_url" class="input mono" placeholder="https://..." value="${esc(m.back_url)}" /></label>
                   <div><button type="button" class="btn btn-secondary" data-search-cover>Search Cover Online</button></div>
@@ -677,7 +683,7 @@ function renderMovieDetailView() {
             <div class="stack gap-xs" style="padding:14px">
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
-              <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button class="chip" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
+              <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button type="button" class="kv-link" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
               ${m.wanted ? `
               <form id="wishForm" class="stack gap-xs divider-top pt-md">
@@ -706,6 +712,18 @@ function renderMovieDetailView() {
       </div>
     </div>`;
 }
+
+function sourceRowHtml(u) {
+  return `<div class="row gap-xs source-row" data-label="${esc(u.label)}" data-url="${esc(u.url)}">
+    <input class="input mono flex-1" style="min-width:0" aria-label="Address of the source" placeholder="https://..." value="${esc(u.url)}" />
+    <button type="button" class="icon-btn" data-remove-source title="Remove source" aria-label="Remove source">×</button>
+  </div>`;
+}
+
+// A changed address gets a new label, chosen by the server
+const editedSources = () => [...document.querySelectorAll("#sourceRows .source-row")]
+  .map((row) => ({ row, url: row.querySelector("input").value.trim() })).filter((x) => x.url)
+  .map(({ row, url }) => ({ label: url === row.dataset.url ? row.dataset.label : "", url }));
 
 function renderPerformersView() {
   const f = state.perf;
@@ -1879,12 +1897,26 @@ function bindEvents() {
   const tagPicker = editMovieForm && createTagPicker(document.getElementById("movieTagPicker"), state.selectedMovie.tags, () => { state.editing = true; });
   state.editing = false;
   if (editMovieForm) editMovieForm.oninput = (e) => { if (e.target.id !== "moviePageLink") state.editing = true; };
+  const sourceRows = document.getElementById("sourceRows");
+  if (sourceRows) {
+    sourceRows.onclick = (e) => {
+      if (!e.target.closest("[data-remove-source]")) return;
+      e.target.closest(".source-row").remove();
+      state.editing = true;
+    };
+    document.getElementById("addSourceBtn").onclick = () => {
+      sourceRows.insertAdjacentHTML("beforeend", sourceRowHtml({ label: "", url: "" }));
+      sourceRows.lastElementChild.querySelector("input").focus();
+    };
+  }
   bindMovieNav();
   if (state.selectedMovie) loadMovieNav();
   if (editMovieForm) editMovieForm.onsubmit = async (e) => {
     e.preventDefault();
     const fd = new FormData(editMovieForm);
     const oldBack = state.selectedMovie.back_url || "";
+    const sources = editedSources();
+    const sourcesChanged = JSON.stringify(sources.map((x) => x.url)) !== JSON.stringify((state.selectedMovie.urls || []).map((x) => x.url));
     try {
       state.selectedMovie = await api(`/api/movies/${state.selectedMovie.id}`, {
         method: "PATCH",
@@ -1897,6 +1929,7 @@ function bindEvents() {
           summary: fd.get("summary"),
           poster_url: fd.get("poster_url") || "",
           tags: tagPicker.value(),
+          ...(sourcesChanged ? { sources } : {}),
         }),
       });
       const back = String(fd.get("back_url") || "").trim();
@@ -2149,6 +2182,9 @@ function bindEvents() {
 }
 
 // ---------- Wishlist Live Search Modal ----------
+const wlKey = (r) => [r.scraper_source, r.scraper_id, r.title, r.year].join("|");
+const isWlSelected = (r) => state.wlSelected.some((x) => wlKey(x) === wlKey(r));
+
 async function runWishlistSearch() {
   const q = document.getElementById("wlSearchInput").value.trim();
   const scraper = document.getElementById("wlScraperSelect").value;
@@ -2168,7 +2204,7 @@ async function runWishlistSearch() {
       return;
     }
     box.innerHTML = state.wlResults.map((r, i) => `
-      <button type="button" class="wl-card ${state.wlSelected && state.wlSelected.scraper_id === r.scraper_id && state.wlSelected.scraper_source === r.scraper_source ? "selected" : ""}" data-pick-wl="${i}">
+      <button type="button" class="wl-card ${isWlSelected(r) ? "selected" : ""}" data-pick-wl="${i}" aria-pressed="${isWlSelected(r)}">
         <div class="wl-thumb">${r.poster_url ? `<img src="${esc(r.poster_url)}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
         <div style="min-width:0;flex:1">
           <div class="wl-title">${esc(r.title)}</div>
@@ -2177,9 +2213,9 @@ async function runWishlistSearch() {
         </div>
       </button>`).join("");
     box.querySelectorAll("[data-pick-wl]").forEach((b) => (b.onclick = () => {
-      state.wlSelected = state.wlResults[Number(b.dataset.pickWl)];
+      const r = state.wlResults[Number(b.dataset.pickWl)];
+      state.wlSelected = isWlSelected(r) ? state.wlSelected.filter((x) => wlKey(x) !== wlKey(r)) : [...state.wlSelected, r];
       renderSelectedWl();
-      box.querySelectorAll("[data-pick-wl]").forEach((x) => x.classList.toggle("selected", x === b));
     }));
   } catch (e) {
     box.innerHTML = `<div class="muted small" style="grid-column:1/-1;padding:12px;text-align:center">${esc(e.message)}</div>`;
@@ -2188,17 +2224,21 @@ async function runWishlistSearch() {
 
 function renderSelectedWl() {
   const el = document.getElementById("wlSelectedPreview");
-  const s = state.wlSelected;
-  if (!s) { el.classList.add("hidden"); el.innerHTML = ""; return; }
-  el.classList.remove("hidden");
-  el.innerHTML = `
-    <div class="wl-thumb">${s.poster_url ? `<img src="${esc(s.poster_url)}" alt="" />` : esc((s.title || "?").slice(0, 2).toUpperCase())}</div>
-    <div class="flex-1" style="min-width:0">
-      <strong>${esc(s.title)}</strong> <span class="muted">(${s.year || "—"})</span>
-      <div class="muted small">${esc(s.studio || "")} · ${esc(s.scraper_source)} ${esc(s.scraper_id || "")}</div>
-    </div>
-    <button type="button" id="clearWlSel" class="icon-btn">×</button>`;
-  document.getElementById("clearWlSel").onclick = () => { state.wlSelected = null; renderSelectedWl(); };
+  const list = state.wlSelected;
+  el.classList.toggle("hidden", !list.length);
+  el.innerHTML = `<strong class="small">${list.length} selected</strong>${list.map((s, i) => `
+    <span class="chip">${esc(s.title)} <span class="muted">${s.year || ""}</span><button type="button" data-unpick-wl="${i}" aria-label="Remove ${esc(s.title)}">×</button></span>`).join("")}`;
+  el.querySelectorAll("[data-unpick-wl]").forEach((b) => (b.onclick = () => {
+    state.wlSelected = list.filter((_, i) => i !== Number(b.dataset.unpickWl));
+    renderSelectedWl();
+  }));
+  document.querySelectorAll("#wlSearchResults [data-pick-wl]").forEach((b) => {
+    const on = isWlSelected(state.wlResults[Number(b.dataset.pickWl)]);
+    b.classList.toggle("selected", on);
+    b.setAttribute("aria-pressed", on);
+  });
+  const submit = document.querySelector("#wishlistForm [type=submit]");
+  if (!submit.disabled) submit.textContent = list.length > 1 ? `Add ${list.length} Movies to Wishlist` : "Save to Wishlist";
 }
 
 // ---------- /media Folder Browser Modal ----------
@@ -2325,7 +2365,7 @@ document.getElementById("scanBtn").onclick = async () => {
 };
 
 document.getElementById("addWishlistBtn").onclick = async () => {
-  state.wlSelected = null;
+  state.wlSelected = [];
   renderSelectedWl();
   document.getElementById("wlSearchInput").value = "";
   document.getElementById("wishlistModal").classList.remove("hidden");
@@ -2342,40 +2382,47 @@ document.getElementById("wlSearchInput").onkeydown = (e) => { if (e.key === "Ent
 
 document.getElementById("wishlistForm").onsubmit = async (e) => {
   e.preventDefault();
-  const s = state.wlSelected;
-  const title = s ? s.title : document.getElementById("wlTitle").value.trim();
-  if (!title) { toast("Pick a scraper result or enter a title manually"); return; }
-  const submit = e.target.querySelector("[type=submit]");
-  const label = submit.textContent;
+  const form = e.target;
+  const modal = document.getElementById("wishlistModal");
+  const value = (id) => document.getElementById(id).value;
+  const picked = state.wlSelected.length ? [...state.wlSelected]
+    : value("wlTitle").trim() ? [{ title: value("wlTitle").trim(), year: Number(value("wlYear")) || null, studio: value("wlStudio").trim() }] : [];
+  if (!picked.length) { toast("Pick a movie or enter a title manually"); return; }
+  const wish = { target_format: value("wlTarget"), priority: value("wlPriority"), notes: value("wlNotes").trim() };
+  const submit = form.querySelector("[type=submit]");
   submit.disabled = true;
-  submit.textContent = "Getting cast and cover…";
-  try {
-    const movie = await api("/api/wishlist", {
-      method: "POST",
-      body: JSON.stringify({
-        title,
-        year: s ? s.year : Number(document.getElementById("wlYear").value) || null,
-        studio: s ? s.studio : document.getElementById("wlStudio").value.trim(),
-        scraper_db_id: s ? s.scraper_db_id : null,
-        scraper_id: s ? s.scraper_id : "",
-        target_format: document.getElementById("wlTarget").value,
-        priority: document.getElementById("wlPriority").value,
-        notes: document.getElementById("wlNotes").value.trim(),
-      }),
-    });
-    document.getElementById("wishlistModal").classList.add("hidden");
-    e.target.reset();
-    Object.assign(state, { wlSelected: null, tab: "wishlist", selectedMovie: movie, selectedPerformer: null, selectedFileIdx: 0, detailTab: "details" });
-    toast(`Added "${movie.title}" to Wishlist`);
-    refreshSummary();
-    render();
-    window.scrollTo({ top: 0 });
-  } catch (err) {
-    toast(err.message);
-  } finally {
-    submit.disabled = false;
-    submit.textContent = label;
+  const added = [];
+  const errors = [];
+  for (const [i, s] of picked.entries()) {
+    submit.textContent = picked.length > 1 ? `Adding ${i + 1} of ${picked.length}…` : "Getting cast and cover…";
+    try {
+      added.push(await api("/api/wishlist", {
+        method: "POST",
+        body: JSON.stringify({ title: s.title, year: s.year, studio: s.studio, scraper_db_id: s.scraper_db_id || null, scraper_id: s.scraper_id || "", ...wish }),
+      }));
+      state.wlSelected = state.wlSelected.filter((x) => wlKey(x) !== wlKey(s));
+    } catch (err) { errors.push(err.message); }
   }
+  submit.disabled = false;
+  renderSelectedWl(); // those that could not be added stay selected
+  refreshSummary();
+  const closed = modal.classList.contains("hidden"); // the user went on with something else
+  if (errors.length) {
+    toast(`${added.length ? `Added ${added.length}. ` : ""}${errors.length > 1 ? `${errors.length} not added: ` : ""}${errors.join("; ")}`);
+    if (added.length && state.tab === "wishlist" && !state.selectedMovie) loadCurrentTab();
+    return;
+  }
+  toast(added.length > 1 ? `Added ${added.length} movies to Wishlist` : `Added "${added[0].title}" to Wishlist`);
+  if (closed) {
+    if (state.tab === "wishlist" && !state.selectedMovie && !state.selectedPerformer) loadCurrentTab();
+    return;
+  }
+  modal.classList.add("hidden");
+  form.reset();
+  Object.assign(state, { tab: "wishlist", selectedMovie: added.length > 1 ? null : added[0], selectedPerformer: null, selectedFileIdx: 0, detailTab: "details" });
+  if (added.length > 1) await loadCurrentTab();
+  else render();
+  window.scrollTo({ top: 0 });
 };
 
 document.getElementById("closeFolderBrowser").onclick = () => document.getElementById("folderBrowserModal").classList.add("hidden");

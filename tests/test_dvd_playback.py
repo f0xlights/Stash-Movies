@@ -281,7 +281,7 @@ class PlaybackTest(unittest.TestCase):
         subprocess.run(["ffmpeg", "-v", "error", "-r", "30000/1001", "-i", str(folder / "a.m2v"), "-c", "copy", "-f", "dvd", str(folder / "a.vob")], check=True)
         image = mock.Mock()
         image.read.return_value = [(folder / "a.vob").read_bytes()]
-        jpeg = transcode._dvd_frame(image, 0, 1, "null")
+        jpeg = transcode._disc_frame(image, 0, 1, "null")
         raw = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-pix_fmt", "gray", "-f", "rawvideo", "pipe:1"], input=jpeg, capture_output=True).stdout
         even, odd = raw[200 * 720 : 201 * 720], raw[201 * 720 : 202 * 720]
         self.assertLess(max(abs(a - b) for a, b in zip(even, odd)), 12)

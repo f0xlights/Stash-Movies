@@ -16,12 +16,12 @@ import zipfile
 import zlib
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from . import net
-from .image_search import COVER_ORDER, image_info
+from .image_search import COVER_ORDER, image_info, read_data_image
 from .matching import ACCEPT_SCORE, one_series, other_studio, parse_title, score_title, series_name, studio_key, without_hash
 
 _lock = threading.Lock()
@@ -54,13 +54,26 @@ MANUAL_BACK = "manual"  # in back_checked_url: the user chose the back cover, or
 SMALL_COVER_WIDTH = 300  # narrower covers look blurred on the movie page
 GENDERS = {"woman": "Female", "female": "Female", "f": "Female", "man": "Male", "male": "Male", "m": "Male",
            "transgender_female": "Trans", "transgender_male": "Trans", "trans": "Trans", "transsexual": "Trans"}
+# Sites give the nationality, or only the code of the country
+NATIONALITIES = {
+    "us": "American", "usa": "American", "united states": "American", "cz": "Czech", "hu": "Hungarian", "ca": "Canadian",
+    "de": "German", "gb": "British", "uk": "British", "ro": "Romanian", "romania": "Romanian", "it": "Italian", "ph": "Filipino",
+    "hr": "Croatian", "vn": "Vietnamese", "sk": "Slovak", "sicily": "Sicilian", "ve": "Venezuelan", "china": "Chinese", "cn": "Chinese",
+    "fr": "French", "br": "Brazilian", "co": "Colombian", "in": "Indian", "tw": "Taiwanese", "ru": "Russian", "at": "Austrian",
+    "mx": "Mexican", "es": "Spanish", "nl": "Dutch", "pr": "Puerto Rican", "pl": "Polish", "ua": "Ukrainian", "se": "Swedish",
+    "jp": "Japanese", "th": "Thai", "au": "Australian", "pt": "Portuguese", "be": "Belgian", "ch": "Swiss", "dk": "Danish",
+    "no": "Norwegian", "fi": "Finnish", "gr": "Greek", "ar": "Argentinian", "cu": "Cuban", "lv": "Latvian", "lt": "Lithuanian",
+    "salvadorean": "Salvadoran", "navaho": "Navajo",
+}  # fmt: skip
 NO_POSTER = "COALESCE(poster_url, '') = '' AND COALESCE(poster_path, '') = ''"
 # Movies the user has to look at: a choice to make, not found on any site, or no cover found
 IN_REVIEW = (
     "(match_status IN ('review', 'missing') OR "
     f"(match_status != 'dismissed' AND {NO_POSTER} AND COALESCE(cover_searched_at, '') != ''))"
 )
-MAX_BACKUPS = 10
+MISSING_KINDS = ("COVER", "SMALL", "BACK", "METADATA", "REVIEW")  # the choices of the "Missing data" filter
+KEEP_BACKUPS = 5  # the latest ones
+KEEP_BACKUP_DAYS = 14  # and the last one of each day
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif")
 HAS_FILES = "EXISTS (SELECT 1 FROM media_files WHERE media_files.movie_id = movies.id)"
 
@@ -114,6 +127,24 @@ def _cache_performer_image(performers_dir: Path, image_url: str) -> str:
         return fname
     except Exception:
         return ""
+
+
+def nationalities(text: str | None) -> list[str]:
+    """The nationalities of a performer, one by one: "US, Irish" is American and Irish."""
+    names = [part.strip() for part in (text or "").split(",")]
+    return list(dict.fromkeys(NATIONALITIES.get(n.lower(), n) for n in names if n))
+
+
+def _missing_data(movie: dict[str, Any], in_review: bool) -> list[str]:
+    """What a movie lacks, as MISSING_KINDS."""
+    lacks = {
+        "COVER": not movie["poster_url"],
+        "SMALL": 0 < movie["poster_width"] < SMALL_COVER_WIDTH,
+        "BACK": bool(movie["poster_url"]) and not movie["back_url"],
+        "METADATA": not movie["scraper_source"],
+        "REVIEW": in_review,
+    }
+    return [kind for kind in MISSING_KINDS if lacks[kind]]
 
 
 def _natural_key(text: str) -> list[Any]:
@@ -277,6 +308,7 @@ class Database:
             unfinished.unlink(missing_ok=True)
         self._init_schema()
         self._restore_overwritten_performers()
+        self._save_embedded_images()
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30, check_same_thread=False)
@@ -340,6 +372,42 @@ class Database:
                 raise
             finally:
                 conn.close()
+
+    def _embedded_image(self, prefix: str, url: str, folder: Path) -> str:
+        """Save a picture that was pasted as text. Returns its file name."""
+        found = read_data_image(url)
+        if not found:
+            raise ValueError("This is not a picture")
+        name = f"{prefix}_{hashlib.sha1(found[0]).hexdigest()[: 12 if prefix == 'perf' else 10]}{found[1]}"
+        (folder / name).write_bytes(found[0])
+        return name
+
+    def _save_embedded_images(self) -> None:
+        """Earlier versions kept pasted pictures in the database, and sent them with every list. Move them to files."""
+        columns = [("movies", "poster_url", "poster_path"), ("movies", "back_url", "back_path"), ("performers", "image_url", "image_path")]
+        with _lock, self.connect() as conn:
+            for table, url, path in columns:
+                for r in conn.execute(f"SELECT id, {url} AS url, {path} AS path FROM {table} WHERE {url} LIKE 'data:%'").fetchall():
+                    prefix, folder = ("perf", self.performers_dir) if table == "performers" else (f"movie_{r['id']}", self.posters_dir)
+                    try:
+                        name = r["path"] or self._embedded_image(prefix, r["url"], folder)
+                    except (ValueError, OSError):
+                        continue
+                    conn.execute(f"UPDATE {table} SET {url} = '', {path} = ? WHERE id = ?", (name, r["id"]))
+                    if path == "poster_path":
+                        self._measure_cover(conn, r["id"], name)
+            conn.commit()
+
+    @staticmethod
+    def label_aliases(conn: sqlite3.Connection, kind: str) -> dict[str, str]:
+        """The other names of studios or tags, in lowercase, with the name to use."""
+        rows = conn.execute("SELECT name, aliases_json FROM labels WHERE kind = ? AND aliases_json != '[]'", (kind,)).fetchall()
+        return {alias.lower(): r["name"] for r in rows for alias in json.loads(r["aliases_json"])}
+
+    def _tags(self, conn: sqlite3.Connection, tags: list[Any]) -> str:
+        """Tags as they are saved, under the names chosen by the user."""
+        aliases = self.label_aliases(conn, "tag")
+        return json.dumps(list({(name := aliases.get(t.lower(), t)).lower(): name for t in normalize_tags(tags)}.values()))
 
     def _restore_overwritten_performers(self) -> None:
         """One version saved IAFD's page for outdated links as a performer. Bring those back from the backups."""
@@ -494,6 +562,18 @@ class Database:
                     created_at TEXT NOT NULL
                 );
 
+                -- What the user adds to the studios and tags of the movies
+                CREATE TABLE IF NOT EXISTS labels (
+                    kind TEXT NOT NULL,              -- studio | tag
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    url TEXT DEFAULT '',
+                    details TEXT DEFAULT '',
+                    aliases_json TEXT DEFAULT '[]',  -- other names, replaced by this one when a site returns them
+                    image_path TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT '',
+                    PRIMARY KEY (kind, name)
+                );
+
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -547,6 +627,10 @@ class Database:
                 # Earlier versions preferred the largest cover: look again on the sites that are preferred now
                 conn.execute("UPDATE movies SET improve_sources = ''")
                 conn.execute("INSERT INTO settings (key, value) VALUES ('cover_order', ?)", (json.dumps(COVER_ORDER),))
+            if not conn.execute("SELECT 1 FROM settings WHERE key = 'cover_match_fixed'").fetchone():
+                # Earlier versions did not recognize many covers on the preferred sites: these can be looked at again
+                conn.execute("UPDATE movies SET improve_sources = ''")
+                conn.execute("INSERT INTO settings (key, value) VALUES ('cover_match_fixed', 'true')")
             if not conn.execute("SELECT 1 FROM settings WHERE key = 'iafd_search_fixed'").fetchone():
                 # Earlier versions missed titles on IAFD, common or unique ones: search again for what was not found
                 conn.execute("UPDATE movies SET scraped_at = '' WHERE match_status = 'missing'")
@@ -719,17 +803,17 @@ class Database:
     ) -> list[dict[str, Any]]:
         """Movies with files or, with wishlist=True, the movies that are wanted. They need all of the given tags.
 
-        A collection has both.
+        A collection has both. Each movie comes with the data it lacks, to filter and count them.
         """
         with self.connect() as conn:
             only = "wanted != ''" if wishlist else HAS_FILES
             if collection:
                 members = self._collections(conn).get(collection, {}).get("movies", [])
                 only = f"id IN ({', '.join(str(int(r['id'])) for r in members)})"
-            if missing == "REVIEW":
-                only += f" AND {IN_REVIEW}"
-            rows = conn.execute(f"SELECT * FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
+            rows = conn.execute(f"SELECT *, {IN_REVIEW} AS in_review FROM movies WHERE {only} ORDER BY lower(title) ASC").fetchall()
             movies = [self._hydrate_movie(conn, r) for r in rows]
+            for m, r in zip(movies, rows):
+                m["missing"] = _missing_data(m, bool(r["in_review"]))
             on_disc = dict(conn.execute("SELECT path, COUNT(*) FROM media_files GROUP BY path HAVING COUNT(*) > 1").fetchall())
         for m in movies:
             m["movies_on_disc"] = max((on_disc.get(f["path"], 1) for f in m["files"]), default=1) if on_disc else 1
@@ -763,13 +847,7 @@ class Database:
                 continue
             if studio and m["studio"].lower() != studio.lower():
                 continue
-            if missing == "COVER" and m["poster_url"]:
-                continue
-            if missing == "SMALL" and not 0 < m["poster_width"] < SMALL_COVER_WIDTH:
-                continue
-            if missing == "BACK" and (m["back_url"] or not m["poster_url"]):
-                continue
-            if missing == "METADATA" and m["scraper_source"]:
+            if missing in MISSING_KINDS and missing not in m["missing"]:
                 continue
             if tags and not set(tags) <= set(m["tags"]):
                 continue
@@ -1269,6 +1347,8 @@ class Database:
 
     def update_movie(self, movie_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         now = utc_now()
+        if str(data.get("poster_url") or "").startswith("data:"):  # pasted, not a link
+            data = {**data, "poster_url": "", "poster_path": self._embedded_image(f"movie_{movie_id}", data["poster_url"], self.posters_dir)}
         # Pre-download new performer images in parallel OUTSIDE the DB lock so PATCH never stalls
         cached_images: dict[str, str] = {}
         if isinstance(data.get("performers"), list):
@@ -1295,6 +1375,8 @@ class Database:
             title = data.get("title", row["title"])
             year = data.get("year", row["year"])
             studio = data.get("studio", row["studio"])
+            if studio:
+                studio = self.label_aliases(conn, "studio").get(studio.strip().lower(), studio.strip())
             director = data.get("director", row["director"])
             runtime = data.get("runtime", row["runtime"])
             rating = data.get("rating", row["rating"])
@@ -1332,7 +1414,7 @@ class Database:
             scraper_source = data.get("scraper_source", row["scraper_source"])
             scraper_id = data.get("scraper_id", row["scraper_id"])
             tags = data.get("tags")
-            tags_json = json.dumps(normalize_tags(tags)) if isinstance(tags, list) else row["tags_json"]
+            tags_json = self._tags(conn, tags) if isinstance(tags, list) else row["tags_json"]
             organized = row["organized"] if "organized" not in data else (1 if data["organized"] else 0)
 
             try:
@@ -1416,7 +1498,7 @@ class Database:
                     pgender = str(p.get("gender", "")) if isinstance(p, dict) else ""
                     paliases = str(p.get("aliases", "")) if isinstance(p, dict) else ""
                     ptags = p.get("tags", []) if isinstance(p, dict) else []
-                    ptags_json = json.dumps(normalize_tags(ptags) if isinstance(ptags, list) else [])
+                    ptags_json = self._tags(conn, ptags) if isinstance(ptags, list) else "[]"
                     if isinstance(p, dict) and p.get("performer_id") in cast:
                         # Someone who stays in the cast: nothing to look up or complete
                         conn.execute(
@@ -1504,8 +1586,12 @@ class Database:
         sort: str = "name",
         page: int = 1,
         per_page: int = 0,
+        only: dict[int, int] | None = None,
     ) -> dict[str, Any]:
-        """One page of performers, with the total and the values for the filters. per_page=0 returns everyone."""
+        """One page of performers, with the total and the values for the filters. per_page=0 returns everyone.
+
+        only limits them to some ids, with the number of movies to show for each.
+        """
         with self.connect() as conn:
             rows = conn.execute(
                 """
@@ -1515,18 +1601,20 @@ class Database:
                 GROUP BY p.id
                 """
             ).fetchall()
+        if only is not None:
+            rows = [{**dict(r), "movie_count": only[r["id"]]} for r in rows if r["id"] in only]
         label = lambda r: GENDERS.get((r["gender"] or "").strip().lower(), r["gender"] or "")
         countries: dict[str, int] = {}
         for r in rows:
-            if r["country"]:
-                countries[r["country"]] = countries.get(r["country"], 0) + 1
+            for name in nationalities(r["country"]):
+                countries[name] = countries.get(name, 0) + 1
         q = search.strip().lower()
         found = [
             r
             for r in rows
             if (not q or q in f"{r['name']} {r['aliases'] or ''}".lower())
             and (not gender or label(r) == gender)
-            and (not country or r["country"] == country)
+            and (not country or country in nationalities(r["country"]))
             and (missing != "PHOTO" or not (r["image_url"] or r["image_path"]))
             and (missing != "BORN" or not r["born"])
             and r["movie_count"] >= min_movies
@@ -1751,11 +1839,11 @@ class Database:
             before = {t.lower() for t in json.loads(row["cast_json"] or "[]")}
             added = [t for t in tags if t.lower() not in before]
             conn.execute(
-                "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?", (json.dumps(tags), movie_id, perf_id)
+                "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?", (self._tags(conn, tags), movie_id, perf_id)
             )
             conn.execute(
                 "UPDATE movies SET tags_json=?, updated_at=? WHERE id=?",
-                (json.dumps(normalize_tags([*json.loads(row["tags_json"] or "[]"), *added])), utc_now(), movie_id),
+                (self._tags(conn, [*json.loads(row["tags_json"] or "[]"), *added]), utc_now(), movie_id),
             )
             conn.commit()
         return self.get_movie(movie_id)
@@ -1834,6 +1922,8 @@ class Database:
 
     def update_performer(self, perf_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
         now = utc_now()
+        if str(data.get("image_url") or "").startswith("data:"):  # pasted, not a link
+            data = {**data, "image_url": "", "image_path": self._embedded_image("perf", data["image_url"], self.performers_dir)}
         with _lock, self.connect() as conn:
             r = conn.execute("SELECT * FROM performers WHERE id = ?", (perf_id,)).fetchone()
             if not r:
@@ -1908,96 +1998,33 @@ class Database:
         return self.get_performer(perf_id)
 
     # ---------- Tags ----------
-    def list_tags(self, search: str = "") -> list[dict[str, Any]]:
-        q = search.strip().lower()
-        counts: dict[str, int] = {}
-        with self.connect() as conn:
-            for row in conn.execute(f"SELECT tags_json FROM movies WHERE {HAS_FILES}").fetchall():
-                try:
-                    tags = json.loads(row["tags_json"] or "[]")
-                except json.JSONDecodeError:
-                    tags = []
-                for t in tags:
-                    if not q or q in t.lower():
-                        counts[t] = counts.get(t, 0) + 1
-        return [{"name": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))]
-
     def known_tags(self) -> dict[str, str]:
         """Every tag in use, wishlist included, by its lowercase name."""
         with self.connect() as conn:
             rows = conn.execute("SELECT DISTINCT tags_json FROM movies WHERE COALESCE(tags_json, '') NOT IN ('', '[]')").fetchall()
         return {t.lower(): t for r in rows for t in json.loads(r["tags_json"])}
 
-    def delete_tag(self, name: str) -> int:
-        target = name.strip().lower()
-        if not target:
-            return 0
+    @staticmethod
+    def replace_tag(conn: sqlite3.Connection, source: str, target: str) -> int:
+        """Rename a tag in movies and casts, or remove it without a target. Returns how many movies changed."""
+        old, target = source.strip().lower(), target.strip()
         updated = 0
-        with _lock, self.connect() as conn:
-            for row in conn.execute("SELECT id, tags_json FROM movies").fetchall():
-                try:
-                    tags = json.loads(row["tags_json"] or "[]")
-                except json.JSONDecodeError:
-                    continue
-                new_tags = [t for t in tags if t.strip().lower() != target]
-                if len(new_tags) != len(tags):
-                    conn.execute("UPDATE movies SET tags_json=? WHERE id=?", (json.dumps(new_tags), row["id"]))
-                    updated += 1
-            for row in conn.execute("SELECT movie_id, performer_id, tags_json FROM movie_performers").fetchall():
-                try:
-                    tags = json.loads(row["tags_json"] or "[]")
-                except json.JSONDecodeError:
-                    continue
-                new_tags = [t for t in tags if t.strip().lower() != target]
-                if len(new_tags) != len(tags):
-                    conn.execute(
-                        "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?",
-                        (json.dumps(new_tags), row["movie_id"], row["performer_id"]),
-                    )
-            conn.commit()
+        for table, keys in (("movies", ("id",)), ("movie_performers", ("movie_id", "performer_id"))):
+            for row in conn.execute(f"SELECT {', '.join(keys)}, tags_json FROM {table} WHERE COALESCE(tags_json, '') NOT IN ('', '[]')").fetchall():
+                tags = json.loads(row["tags_json"])
+                renamed = [target if t.strip().lower() == old else t for t in tags]
+                after = list({t.lower(): t for t in reversed(renamed) if t}.values())[::-1]
+                if any(t.strip().lower() == old for t in tags) and after != tags:
+                    where = " AND ".join(f"{k} = ?" for k in keys)
+                    conn.execute(f"UPDATE {table} SET tags_json = ? WHERE {where}", (json.dumps(after), *(row[k] for k in keys)))
+                    updated += table == "movies"
         return updated
 
     def merge_tags(self, source: str, target: str) -> int:
-        src_low = source.strip().lower()
-        tgt_clean = target.strip()
-        if not src_low or not tgt_clean or src_low == tgt_clean.lower():
+        if not source.strip() or not target.strip() or source.strip().lower() == target.strip().lower():
             return 0
-        updated = 0
-
-        def _replace(tags: list[str]) -> tuple[list[str], bool]:
-            changed = False
-            out: list[str] = []
-            seen: set[str] = set()
-            for t in tags:
-                val = tgt_clean if t.strip().lower() == src_low else t
-                if val != t:
-                    changed = True
-                if val.strip().lower() not in seen:
-                    seen.add(val.strip().lower())
-                    out.append(val)
-            return out, changed
-
         with _lock, self.connect() as conn:
-            for row in conn.execute("SELECT id, tags_json FROM movies").fetchall():
-                try:
-                    tags = json.loads(row["tags_json"] or "[]")
-                except json.JSONDecodeError:
-                    continue
-                new_tags, changed = _replace(tags)
-                if changed:
-                    conn.execute("UPDATE movies SET tags_json=? WHERE id=?", (json.dumps(new_tags), row["id"]))
-                    updated += 1
-            for row in conn.execute("SELECT movie_id, performer_id, tags_json FROM movie_performers").fetchall():
-                try:
-                    tags = json.loads(row["tags_json"] or "[]")
-                except json.JSONDecodeError:
-                    continue
-                new_tags, changed = _replace(tags)
-                if changed:
-                    conn.execute(
-                        "UPDATE movie_performers SET tags_json=? WHERE movie_id=? AND performer_id=?",
-                        (json.dumps(new_tags), row["movie_id"], row["performer_id"]),
-                    )
+            updated = self.replace_tag(conn, source, target)
             conn.commit()
         return updated
 
@@ -2145,9 +2172,22 @@ class Database:
             dst.close()
             src.close()
         partial.replace(self.backups_dir / name)
-        for old in self.list_backups()[MAX_BACKUPS:]:
-            (self.backups_dir / old["name"]).unlink(missing_ok=True)
+        for old in self._expired_backups():
+            (self.backups_dir / old).unlink(missing_ok=True)
         return name
+
+    def _expired_backups(self) -> list[str]:
+        """All but the latest backups and the last one of each day. Many can be made in one evening."""
+        oldest = (datetime.now() - timedelta(days=KEEP_BACKUP_DAYS)).strftime("%Y%m%d")
+        expired, days = [], set()
+        for i, backup in enumerate(self.list_backups()):  # the latest first
+            day = re.match(r"stash_movies_(\d{8})-", backup["name"])
+            if not day:
+                continue
+            if i >= KEEP_BACKUPS and (day.group(1) in days or day.group(1) < oldest):
+                expired.append(backup["name"])
+            days.add(day.group(1))
+        return expired
 
     def list_backups(self) -> list[dict[str, Any]]:
         if not self.backups_dir.is_dir():
@@ -2200,6 +2240,7 @@ class Database:
             src.close()
         self._init_schema()
         self._restore_overwritten_performers()
+        self._save_embedded_images()
         return previous
 
     # ---------- Full backups ----------
@@ -2543,8 +2584,10 @@ class Database:
         return sorted(u for u in urls if u.startswith("http"))
 
     def merge_synonym_tags(self) -> int:
-        present = {t["name"].lower() for t in self.list_tags()}
-        return sum(self.merge_tags(old, new) for old, new in TAG_SYNONYMS.items() if old in present)
+        with self.connect() as conn:
+            aliases = self.label_aliases(conn, "tag")
+        present = self.known_tags()
+        return sum(self.merge_tags(old, aliases.get(new.lower(), new)) for old, new in TAG_SYNONYMS.items() if old in present)
 
     def delete_unused_performers(self) -> int:
         with self.connect() as conn:
@@ -2564,11 +2607,6 @@ class Database:
             return {
                 "movies": count(f"movies WHERE {HAS_FILES}"),
                 "wishlist": count("movies WHERE wanted != ''"),
-                "no_cover": count(f"movies WHERE {HAS_FILES} AND {NO_POSTER}"),
-                "small_cover": count(f"movies WHERE {HAS_FILES} AND poster_width > 0 AND poster_width < {SMALL_COVER_WIDTH}"),
-                "no_back": count(f"movies WHERE {HAS_FILES} AND NOT ({NO_POSTER}) AND COALESCE(back_path, '') = ''"),
-                "no_metadata": count(f"movies WHERE {HAS_FILES} AND COALESCE(scraper_source, '') = ''"),
-                "review_owned": count(f"movies WHERE {HAS_FILES} AND {IN_REVIEW}"),
                 "review": count(f"movies WHERE {IN_REVIEW}"),
                 "unused_performers": count("performers WHERE id NOT IN (SELECT performer_id FROM movie_performers)"),
                 "formats": [r[0] for r in conn.execute("SELECT DISTINCT disc_type FROM media_files").fetchall()],
@@ -2657,6 +2695,7 @@ class Database:
                     "key": c["key"],
                     "name": c["name"],
                     "studio": c["studio"],
+                    "studios": sorted({r["studio"] for r in c["movies"] if r["studio"]}),
                     "owned": [{"number": n, **owned[n]} for n in sorted(owned)],
                     "prefix": "#" if _uses_hash(numbers) else "",  # how the missing titles are written
                     "missing": missing,
@@ -2669,16 +2708,9 @@ class Database:
     def known_studio(self, name: str) -> str:
         """The studio as it is written in the library, or an empty text."""
         with self.connect() as conn:
+            name = self.label_aliases(conn, "studio").get(name.strip().lower(), name)
             row = conn.execute("SELECT studio FROM movies WHERE lower(studio) = lower(?) LIMIT 1", (name,)).fetchone()
         return row["studio"] if row else ""
-
-    def list_studios(self) -> list[dict[str, Any]]:
-        with self.connect() as conn:
-            rows = conn.execute(
-                f"SELECT MIN(studio) AS name, COUNT(*) AS count FROM movies WHERE {HAS_FILES} AND COALESCE(studio, '') != '' "
-                "GROUP BY lower(studio) ORDER BY count DESC, lower(studio)"
-            ).fetchall()
-            return [dict(r) for r in rows]
 
     def get_scraper(self, scraper_id: int) -> dict[str, Any] | None:
         with self.connect() as conn:
@@ -2751,7 +2783,7 @@ class Database:
                 if not row:
                     continue
                 before = json.loads(row["tags_json"] or "[]")
-                after = normalize_tags([*(t for t in before if t.lower() not in unwanted), *add])
+                after = json.loads(self._tags(conn, [*(t for t in before if t.lower() not in unwanted), *add]))
                 if after != before:
                     conn.execute("UPDATE movies SET tags_json=?, updated_at=? WHERE id=?", (json.dumps(after), utc_now(), movie_id))
                     changed += 1
@@ -2787,6 +2819,7 @@ class Database:
             conn.execute("DELETE FROM media_files")
             conn.execute("DELETE FROM movies")
             conn.execute("DELETE FROM performers")
+            conn.execute("DELETE FROM labels")
 
             if include_config:
                 conn.execute("DELETE FROM library_folders")

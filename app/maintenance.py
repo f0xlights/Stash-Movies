@@ -16,12 +16,12 @@ KINDS = ("covers", "photos", "previews")
 MIN_AGE_SECONDS = 3600  # a new image is written before the database refers to it
 MAX_LISTED = 200
 IMAGE_COLUMNS = {
-    "covers": ("movies", ("poster_path", "back_path", "poster_url", "back_url")),
-    "photos": ("performers", ("image_path", "image_url")),
+    "covers": (("movies", ("poster_path", "back_path", "poster_url", "back_url")), ("labels", ("image_path",))),
+    "photos": (("performers", ("image_path", "image_url")),),
 }
 # Only files with the names this app gives them are ever deleted
 OWN_NAMES = {
-    "covers": re.compile(r"movie_\d+_[0-9a-f]{10}\.\w+"),
+    "covers": re.compile(r"(?:movie_\d+|label)_[0-9a-f]{10}\.\w+"),
     "photos": re.compile(r"perf_[0-9a-f]{12}\.\w+"),
     "previews": re.compile(r"(\d+)-(?:poster|sprite)-[0-9a-f]+\.jpg"),
 }
@@ -30,13 +30,13 @@ UNFINISHED = (".partial", ".tmp")
 
 def _image_names(conn: sqlite3.Connection, kind: str) -> set[str]:
     """The images the database refers to."""
-    table, wanted = IMAGE_COLUMNS[kind]
-    columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] in wanted]
     names = set()
-    for column in columns:  # backups of earlier versions do not have all of them
-        for (value,) in conn.execute(f"SELECT {column} FROM {table} WHERE COALESCE({column}, '') != ''"):
-            if column.endswith("_path") or value.startswith("/assets/"):
-                names.add(Path(value).name)
+    for table, wanted in IMAGE_COLUMNS[kind]:
+        columns = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] in wanted]
+        for column in columns:  # backups of earlier versions do not have all of them
+            for (value,) in conn.execute(f"SELECT {column} FROM {table} WHERE COALESCE({column}, '') != ''"):
+                if column.endswith("_path") or value.startswith("/assets/"):
+                    names.add(Path(value).name)
     return names
 
 

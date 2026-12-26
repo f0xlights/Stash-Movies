@@ -107,7 +107,8 @@ def score_title(title: str, year: int | None, other: str, other_year: int | None
     same_number = ours.number == theirs.number
     first_volume = {ours.number, theirs.number} == {None, 1}
 
-    if ours.words == theirs.words:
+    # "Bomb Shell" is also written "Bombshell"
+    if ours.words == theirs.words or "".join(ours.words) == "".join(theirs.words):
         if same_number:
             score = 100
         elif first_volume:

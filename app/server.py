@@ -17,10 +17,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import APP_NAME, __version__, identify, maintenance, net
+from . import APP_NAME, __version__, identify, labels, maintenance, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .bluray import BlurayImage
-from .db import Database, DuplicateMovieError
+from .db import MISSING_KINDS, Database, DuplicateMovieError
 from .disc import open_disc
 from .dvd import DvdImage
 from .image_search import COVER_ORDER, PROXY_ONLY, download_cover_image, fetch_image, save_cover, search_cover_images, test_sites
@@ -158,11 +158,19 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
-    def _serve_file(self, path: Path, content_type: str | None = None, as_attachment: bool = False) -> None:
+    def _serve_file(self, path: Path, content_type: str | None = None, as_attachment: bool = False, cache: str = "no-cache") -> None:
         if not path.exists() or not path.is_file():
             self._send_json({"error": "File not found"}, 404)
             return
-        size = path.stat().st_size
+        st = path.stat()
+        size = st.st_size
+        etag = f'"{st.st_mtime_ns:x}-{size:x}"'
+        if self.headers.get("If-None-Match") == etag and not as_attachment:
+            self.send_response(HTTPStatus.NOT_MODIFIED)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
         ctype = content_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
         range_header = self.headers.get("Range")
 
@@ -199,7 +207,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache)
+        self.send_header("ETag", etag)
         if as_attachment:
             self.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
         self.end_headers()
@@ -581,11 +590,15 @@ class Handler(BaseHTTPRequestHandler):
                 organized=q("organized", "ALL"),
                 sort=q("sort", "title"),
                 studio=q("studio"),
-                missing=q("missing").upper(),
                 wishlist=q("wishlist") == "1",
                 reverse=q("reverse") == "1",
                 collection=q("collection"),
             )
+            # Counted before this filter is applied, to show what each of its choices would find among these movies
+            missing_counts = {kind: sum(kind in m["missing"] for m in movies) for kind in MISSING_KINDS}
+            missing = q("missing").upper()
+            if missing in MISSING_KINDS:
+                movies = [m for m in movies if missing in m["missing"]]
             ids = [m["id"] for m in movies]  # to go from one movie to the next
             if q("ids") == "1":
                 return self._send_json({"ids": ids})
@@ -594,7 +607,7 @@ class Handler(BaseHTTPRequestHandler):
                 pages = max(1, -(-total // per_page))
                 page = min(max(1, _int(q("page"), 1)), pages)
                 movies = movies[(page - 1) * per_page : page * per_page]
-            return self._send_json({"items": movies, "total": total, "ids": ids})
+            return self._send_json({"items": movies, "total": total, "ids": ids, "missing_counts": missing_counts})
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
         if m:
@@ -605,6 +618,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": self.server.db.performer_names()})
 
         if path == "/api/performers":
+            kind = "studio" if q("studio") else "tag"
+            only = labels.performers_of(self.server.db, kind, q(kind)) if q(kind) else None
             return self._send_json(
                 self.server.db.list_performers(
                     search=q("search"),
@@ -615,6 +630,7 @@ class Handler(BaseHTTPRequestHandler):
                     sort=q("sort", "name"),
                     page=_int(q("page"), 1),
                     per_page=_int(q("per_page")),
+                    only=only,
                 )
             )
 
@@ -624,7 +640,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(perf, 200 if perf else 404)
 
         if path == "/api/tags":
-            return self._send_json({"items": self.server.db.list_tags(search=q("search"))})
+            return self._send_json({"items": labels.list_labels(self.server.db, "tag", q("search"))})
+
+        m = re.fullmatch(r"/api/labels/(studio|tag)", path)
+        if m:
+            label = labels.get_label(self.server.db, m.group(1), q("name"))
+            return self._send_json(label or {"error": f"This {m.group(1)} has no movies any more"}, 200 if label else 404)
 
         if path == "/api/summary":
             running = [t for t in get_tasks() if t["status"] == "running"]
@@ -637,7 +658,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json({"items": self.server.db.list_series()})
 
         if path == "/api/studios":
-            return self._send_json({"items": self.server.db.list_studios()})
+            return self._send_json({"items": labels.list_labels(self.server.db, "studio", q("search"))})
 
         if path == "/api/settings":
             return self._send_json(_public_settings(self.server.db.get_settings()))
@@ -777,8 +798,8 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             bucket = self.server.db.posters_dir if m.group(1) == "posters" else self.server.db.performers_dir
             fp = _safe_child(bucket, str(bucket / m.group(2)))
-            if fp and fp.exists():
-                return self._serve_file(fp)
+            if fp and fp.exists():  # another picture gets another name, so the browser can keep them
+                return self._serve_file(fp, cache="max-age=2592000")
             return self._send_json({"error": "Not found"}, 404)
 
         # Static SPA assets
@@ -949,12 +970,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(updated)
 
         if path == "/api/tags/delete":
-            count = self.server.db.delete_tag(str(body.get("name") or ""))
-            return self._send_json({"updated": count})
+            return self._send_json({"updated": labels.delete_tag(self.server.db, str(body.get("name") or ""))})
 
-        if path == "/api/tags/merge":
-            count = self.server.db.merge_tags(str(body.get("source") or ""), str(body.get("target") or ""))
-            return self._send_json({"updated": count})
+        m = re.fullmatch(r"/api/labels/(studio|tag)/merge", path)
+        if m:
+            try:
+                merged = labels.merge_labels(self.server.db, m.group(1), str(body.get("source") or ""), str(body.get("target") or ""))
+            except labels.LabelError as exc:
+                return self._send_json({"error": str(exc)}, 409)
+            if merged:
+                log("INFO", "library", f"Merged the {m.group(1)} '{body['source']}' into '{merged['name']}'")
+            return self._send_json(merged or {"error": "Not found"}, 200 if merged else 404)
 
         if path == "/api/performers/merge":
             try:
@@ -1108,6 +1134,16 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 log("ERROR", "api", f"PATCH /api/movies/{m.group(1)} failed: {exc}")
                 return self._send_json({"error": str(exc)}, 500)
+
+        m = re.fullmatch(r"/api/labels/(studio|tag)", path)
+        if m:
+            try:
+                label = labels.update_label(self.server.db, m.group(1), str(body.get("current") or ""), body)
+            except labels.LabelError as exc:
+                return self._send_json({"error": str(exc)}, 409)
+            except Exception as exc:
+                return self._send_json({"error": f"The image could not be saved: {exc}"}, 502)
+            return self._send_json(label or {"error": "Not found"}, 200 if label else 404)
 
         if path == "/api/settings":
             db = self.server.db

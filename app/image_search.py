@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import html as htmllib
@@ -32,7 +33,9 @@ HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 MAX_IMAGE_BYTES = 15_000_000
-SAME_PICTURE_BITS = 24  # of 256. Different covers differ by about 100
+# Of 256. The same cover differs by up to 50 between two sites, because of borders, colors and watermarks.
+# The most similar covers of different movies, two volumes of a series, differ by 67
+SAME_PICTURE_BITS = 56
 ADMP = "AdultDVDMarketplace"
 EMPIRE = "Adult Empire"
 AEBN = "AEBN"
@@ -306,6 +309,21 @@ def picture_hash(data: bytes) -> int | None:
 
 def same_picture(a: int | None, b: int | None) -> bool:
     return a is not None and b is not None and (a ^ b).bit_count() <= SAME_PICTURE_BITS
+
+
+def read_data_image(url: str) -> tuple[bytes, str, int, int] | None:
+    """Read a picture that was pasted as text (data:image/...). Returns None for any other address."""
+    if not url.lower().startswith("data:"):
+        return None
+    head, _, body = url.partition(",")
+    try:
+        data = base64.b64decode(body, validate=False) if head.lower().endswith(";base64") else b""
+    except ValueError:
+        data = b""
+    info = image_info(data)
+    if not info:
+        raise ValueError("This is not a picture the app can read")
+    return data, *info
 
 
 def fetch_image(url: str) -> tuple[bytes, str, int, int]:

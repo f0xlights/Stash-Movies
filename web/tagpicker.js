@@ -105,7 +105,7 @@ const castTagsHtml = (p) => `
   ${(p.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("")}
   <button type="button" class="badge cast-tag-btn" data-edit-cast-tags="${p.id}" aria-label="Edit the tags of ${esc(p.name)}">${(p.tags || []).length ? "Edit" : "+ Tag"}</button>`;
 
-const movieTagsHtml = (tags) => (tags.length ? tags.map((t) => `<button class="chip" data-filter-tag="${esc(t)}"># ${esc(t)}</button>`).join("") : `<span class="muted small">No tags</span>`);
+const movieTagsHtml = (tags) => (tags.length ? tags.map((t) => `<button class="chip" data-open-tag="${esc(t)}"># ${esc(t)}</button>`).join("") : `<span class="muted small">No tags</span>`);
 
 function editCastTags(movieId, performer) {
   const box = document.querySelector(`[data-cast-tags="${performer.id}"]`);

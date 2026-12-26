@@ -39,6 +39,7 @@ from .transcode import prune_previews
 
 RETRY_AFTER = timedelta(days=30)
 MIN_COVER_WIDTH = 150
+SAME_TITLE_SCORE = 80  # the same title without a number, on a site that does not say the year
 MAX_FAILURES = 5  # movies in a row that no source answered for
 PAGE_GONE = "no longer exists"  # from the IAFD script
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
@@ -442,6 +443,8 @@ class AutoScraper:
                     now = "matched" if movie["match_status"] == "review" else movie["match_status"]
                 saved_status, cover_added = self._add_cover(movie, posters, now)
                 status = status if status == "missing" else saved_status
+            if strategy == "overwrite":
+                self.db.set_match(movie_id, improve_sources="")  # asked by the user, so sites that were searched before count again
             self.improve_cover(movie_id, keep_front=strategy != "overwrite" or not details)
         if details and options["set_organized"] and movie["files"]:
             self.db.update_movie(movie_id, {"organized": True})
@@ -513,6 +516,58 @@ class AutoScraper:
             score = max(score, 86)
         return score
 
+    def _picture(self, cover: dict[str, Any]) -> int | None:
+        """The fingerprint of a cover found on a site."""
+        self._image_pace.wait(self._stop)
+        try:
+            return picture_hash(fetch_image(cover["thumbnail_url"])[0])
+        except Exception as exc:
+            log("WARN", "cover", f"Could not compare a cover from {cover['source']}: {exc}")
+            return None
+
+    def _front_cover(self, movie: dict[str, Any], cover: dict[str, Any]) -> tuple[int, str, bytes, str] | None:
+        """Download a cover as (width, url, data, extension). None for a scene still or a placeholder."""
+        try:
+            data, ext, width, height = fetch_image(cover["image_url"])
+        except Exception as exc:
+            log("WARN", "cover", f"Could not download a cover for '{movie['title']}' from {cover['source']}: {exc}")
+            return None
+        return (width, cover["image_url"], data, ext) if width < height and width >= MIN_COVER_WIDTH else None
+
+    def _pick_cover(
+        self, movie: dict[str, Any], scored: list[dict[str, Any]], known: list[int], unsure: list[tuple[dict[str, Any], int]]
+    ) -> dict[str, Any] | None:
+        """The cover of this movie among those of one site, best title first, or None if it is not certain.
+
+        Titles alone are often not enough: the first volume is listed without its number, and a year is rarely given.
+        A cover is certain too when it shows a known picture, or the one that another site has for the same title.
+        Covers that are not certain are added to unsure, for the sites that follow.
+        """
+        if not scored:
+            return None
+        ours = parse_title(movie["title"])
+        top = [c for c in scored if c["score"] == scored[0]["score"]][:4]
+        # Several scans of the same numbered movie are fine, the first one is used
+        sure = scored[0] if ours.number else confident(scored)
+        sure = sure if sure and sure["score"] >= ACCEPT_SCORE else None
+        if sure and (len(top) == 1 or not known):
+            return sure
+        for c in top if sure else scored[:3]:
+            if self._stop.is_set():
+                return None
+            picture = self._picture(c)
+            if picture is None:
+                continue
+            if any(same_picture(picture, other) for other in known):
+                return c
+            same_title = c["score"] >= SAME_TITLE_SCORE and len(ours.words) > 1
+            for other, seen in unsure:  # the site of the other one is preferred
+                if same_title and other["score"] >= SAME_TITLE_SCORE and other["site"] != c["site"] and same_picture(picture, seen):
+                    return other
+            if not sure:
+                unsure.append((c, picture))
+        return sure
+
     def _find_cover(
         self, movie: dict[str, Any], posters: list[dict[str, Any]]
     ) -> tuple[bool, list[dict[str, Any]], bool]:
@@ -520,6 +575,9 @@ class AutoScraper:
         complete = True
         candidates: list[dict[str, Any]] = []
         best: tuple[int, str, bytes, str] | None = None  # (width, url, data, extension)
+        current = picture_hash(self.db.cover_file(movie["id"]) or b"")
+        known = [current] if current is not None else []
+        unsure: list[tuple[dict[str, Any], int]] = []
         for source in self.cover_order():
             if self._stop.is_set():
                 complete = False
@@ -530,29 +588,32 @@ class AutoScraper:
                 complete = False
                 log("WARN", "cover", f"{source} failed for '{movie['title']}': {exc}")
                 continue
-            scored = [{**c, "score": self._cover_score(movie, c)} for c in found]
-            scored = sorted((c for c in scored if c["score"] >= 60), key=lambda c: -c["score"])
+            scored = [{**c, "site": source, "score": self._cover_score(movie, c)} for c in found]
+            if self._lists_series(movie, found):
+                scored = [{**c, "score": max(c["score"], ACCEPT_SCORE)} if parse_title(c["title"]).number is None and c["score"] >= 60 else c for c in scored]
+            # Of equal titles the shortest first: "Title 7" before "Title 7: Part 2"
+            scored = sorted((c for c in scored if c["score"] >= 60), key=lambda c: (-c["score"], len(c["title"].split())))
             candidates += scored[:6]
-            # Several scans of the same numbered movie are fine, the first one is used
-            sure = scored[0] if scored and parse_title(movie["title"]).number else confident(scored)
-            if not sure or sure["score"] < 85:
+            picked = self._pick_cover(movie, scored, known, unsure)
+            cover = self._front_cover(movie, picked) if picked else None
+            if not cover:
                 continue
-            try:
-                data, ext, width, height = fetch_image(sure["image_url"])
-            except Exception as exc:
-                log("WARN", "cover", f"Could not download a cover for '{movie['title']}' from {source}: {exc}")
-                continue
-            if width >= height or width < MIN_COVER_WIDTH:
-                continue  # a scene still or a placeholder, not a front cover
-            if not best or width > best[0]:
-                best = (width, sure["image_url"], data, ext)
-            if width >= SMALL_COVER_WIDTH:
+            picture = picture_hash(cover[2])
+            # A preferred site may have the same cover, under a title that was not certain
+            for c, seen in unsure:
+                if picked is not c and same_picture(picture, seen) and (preferred := self._front_cover(movie, c)):
+                    cover = preferred
+                    break
+            if not best or cover[0] > best[0]:
+                best = cover
+            if cover[0] >= SMALL_COVER_WIDTH:
+                best = cover
                 break  # the sites that follow are less preferred
         if best:
             width, url, data, ext = best
             path = save_cover(self.db.posters_dir, movie["id"], url, data, ext)
             self.db.update_movie(movie["id"], {"poster_url": url, "poster_path": path})
-            log("INFO", "cover", f"Added a {width} px cover to '{movie['title']}'")
+            log("INFO", "cover", f"Added a {width} px cover from {cover_site(url) or 'the match'} to '{movie['title']}'")
             return True, [], True
         if self._stop.is_set():
             return False, candidates, False
@@ -560,6 +621,15 @@ class AutoScraper:
         if self._use_only_cover(movie, candidates):
             return True, [], True
         return False, candidates, complete
+
+    @staticmethod
+    def _lists_series(movie: dict[str, Any], found: list[dict[str, Any]]) -> bool:
+        """Whether a site has the series of a first volume, with the first one listed once and without its number."""
+        ours = parse_title(movie["title"])
+        if ours.number != 1:
+            return False
+        numbers = [t.number for t in (parse_title(c["title"]) for c in found) if t.words == ours.words]
+        return numbers.count(None) == 1 and 1 not in numbers and any(n and n > 1 for n in numbers)
 
     def _distinct_covers(self, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Shops list the same disc several times. Keep each picture once, so there is a real choice."""

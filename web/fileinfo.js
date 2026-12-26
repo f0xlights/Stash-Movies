@@ -32,7 +32,6 @@ function renderFileInfo(files) {
             ${f.disc_label ? `<span class="badge">${esc(f.disc_label)}</span>` : ""}
             <span class="${badgeClass(f.disc_type)}">${f.disc_type}</span>
           </div>
-          ${f.disc_type === "MP4" ? "" : `<a class="btn btn-secondary" href="/api/files/${f.id}/playlist.m3u">Open in VLC</a>`}
         </div>
         <div class="file-facts">
           <span class="kv-label">Folder</span><span class="mono" style="overflow-wrap:anywhere">${esc(f.path.slice(0, cut - 1) || "/")}</span>

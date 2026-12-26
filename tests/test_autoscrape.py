@@ -690,6 +690,82 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual(res["added"], 1)  # the 4 of the other studio is another movie
         self._wait(get_tasks(1)[0]["id"])
 
+    def _covers_of(self, title: str, preferred: list[dict], other: list[dict], year: int = 2003, current: dict | None = None) -> str:
+        """Look for a cover with jeedoo.com before AdultDVDMarketplace. Returns the address that is used."""
+        self.sites.update({"jeedoo.com": preferred, "AdultDVDMarketplace": other})
+        mid = self._add(title, year)
+        if current:
+            path = image_search.save_cover(self.db.posters_dir, mid, current["image_url"], self.images[current["image_url"]], ".jpg")
+            self.db.update_movie(mid, {"poster_url": current["image_url"], "poster_path": path})
+        self.scraper._add_cover(self.db.get_movie(mid), [], "matched")
+        return self.db.cover_url(mid)
+
+    def test_preferred_site_is_used_when_it_writes_the_title_differently(self) -> None:
+        cover = self._drawn_cover
+        for title, on_site in (("Bombshell Nights 4", "Bomb Shell Nights 4"), ("Bring 'um Home 5", "Bring'um Home 5")):
+            with self.subTest(title):
+                url = self._covers_of(title, [cover(on_site, f"http://j/{on_site}", 1)], [cover(title, f"http://a/{title}", 1)])
+                self.assertEqual(url, f"http://j/{on_site}")
+
+    def test_preferred_site_lists_the_first_volume_without_its_number(self) -> None:
+        cover = self._drawn_cover
+        numbered = [cover("Shift 1", "http://a/1", 1)]
+        # With the rest of the series, the one without a number is the first
+        self.assertEqual(self._covers_of("Shift #1", [cover("Shift 3", "http://j/3", 3), cover("Shift", "http://j/1", 1)], numbered), "http://j/1")
+        # Without it, the picture of the other site tells
+        self.assertEqual(self._covers_of("Drift #1", [cover("Drift", "http://j/d", 2, quality=50)], [cover("Drift 1", "http://a/d", 2)]), "http://j/d")
+        self.assertEqual(self._covers_of("Swift #1", [cover("Swift", "http://j/s", 4)], [cover("Swift 1", "http://a/s", 5)]), "http://a/s")
+
+    def test_titles_without_a_number_need_the_same_picture_on_two_sites(self) -> None:
+        cover = self._drawn_cover
+        same = self._covers_of("Night Shift Stories", [cover("Night Shift Stories", "http://j/1", 1)], [cover("Night Shift Stories", "http://a/1", 1, 300)])
+        self.assertEqual(same, "http://j/1")
+        different = self._covers_of("Day Shift Stories", [cover("Day Shift Stories", "http://j/2", 2)], [cover("Day Shift Stories", "http://a/2", 3)])
+        self.assertEqual(different, "")
+
+    def test_overwriting_keeps_to_the_picture_of_the_movie(self) -> None:
+        cover = self._drawn_cover
+        # Two series with the same name, as on AEBN: the current cover tells which one it is
+        current = cover("Inside 2", "http://a/2", 7)
+        listed = [cover("Inside 2", "http://j/other", 8), cover("Inside 2", "http://j/this", 7, quality=60)]
+        self.assertEqual(self._covers_of("Inside #2", listed, [current], current=current), "http://j/this")
+        # A cover that is not certain is accepted when it shows the current one
+        current = cover("Alone", "http://a/alone", 9)
+        self.assertEqual(self._covers_of("Alone At Home", [cover("Alone At Home", "http://j/alone", 9, quality=60)], [], current=current), "http://j/alone")
+
+    def test_a_second_part_is_not_the_movie(self) -> None:
+        cover = self._drawn_cover
+        listed = [cover("Shift 7: Part 2", "http://j/part2", 1), cover("Shift 7", "http://j/7", 2)]
+        self.assertEqual(self._covers_of("Shift #7", listed, []), "http://j/7")
+
+    def test_missing_data_is_counted_among_the_filtered_movies(self) -> None:
+        def add(title: str, studio: str, wish: bool = False, **values: object) -> int:
+            mid = self.db.add_wish(title, 2005, "Any DVD", "Medium", "") if wish else self._add(title, 2005)
+            self.db.update_movie(mid, {"studio": studio})
+            with self.db.connect() as conn:
+                conn.execute(f"UPDATE movies SET {', '.join(f'{k}=?' for k in values)} WHERE id=?", (*values.values(), mid))
+            return mid
+
+        complete = {"poster_path": "a.jpg", "back_path": "b.jpg", "poster_width": 500, "scraper_source": "IAFD"}
+        add("Inside #1", "One", **complete)
+        add("Inside #2", "One", **{**complete, "back_path": ""})
+        add("Inside #3", "One", wish=True, **complete)
+        add("Other", "Two", **{**complete, "poster_path": "", "back_path": ""}, match_status="review")
+        small = add("Small", "Two", **{**complete, "poster_width": 200, "scraper_source": ""})
+
+        def counts(query: str) -> tuple[list[int], int]:
+            res = self._request("GET", f"/api/movies?{query}")[1]
+            return [res["missing_counts"][k] for k in ("COVER", "SMALL", "BACK", "METADATA", "REVIEW")], res["total"]
+
+        self.assertEqual(counts(""), ([1, 1, 1, 1, 1], 4))
+        self.assertEqual(counts("collection=inside"), ([0, 0, 1, 0, 0], 3))
+        self.assertEqual(counts("collection=inside&missing=COVER"), ([0, 0, 1, 0, 0], 0))  # the other choices stay counted
+        self.assertEqual(counts("studio=Two"), ([1, 1, 0, 1, 1], 2))
+        self.assertEqual(counts("wishlist=1"), ([0, 0, 0, 0, 0], 1))
+        for kind, n in zip(("COVER", "SMALL", "BACK", "METADATA", "REVIEW"), counts("")[0]):
+            self.assertEqual(counts(f"missing={kind}")[1], n)
+        self.assertEqual([m["id"] for m in self.db.list_movies(missing="SMALL")], [small])
+
     def test_a_series_that_changes_studio_stays_together(self) -> None:
         for number, year, studio in [(1, 2001, "Red Light"), (4, 2002, "Luger Productions"), (9, 2003, "Red Light"), (12, 2002, "Third")]:
             self.db.update_movie(self._add(f"Eighteen #{number}", year), {"studio": studio})

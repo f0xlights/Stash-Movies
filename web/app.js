@@ -13,8 +13,10 @@ const state = {
   summary: { formats: [], extensions: [], running: [] },
   review: [],
   series: [],
-  studios: [],
-  collection: "series",
+  missingCounts: {}, // among the movies that match the other filters
+  labels: [], // all studios, or all tags
+  labelSort: "movies",
+  entity: null, // the open studio or tag, see labels.js
   settings: null,
   settingsTab: "library",
   backups: [],
@@ -40,7 +42,6 @@ const state = {
   performerFilter: "",
   movies: [],
   performers: [],
-  tags: [],
   folders: [],
   mediaDir: "/media",
   scrapers: [],
@@ -100,8 +101,17 @@ function formatBadge(m) {
 
 const discMoviesBadge = (n) => (n > 1 ? `<span class="badge" title="The same file has ${n} movies">${n === 2 ? "Double Feature" : `${n} Movies on Disc`}</span>` : "");
 
+// Notes with their links, which can be clicked
+const notesHtml = (text) => String(text || "").split(/(https?:\/\/[^\s<>"]+)/i).map((part, i) => {
+  if (i % 2 === 0) return esc(part);
+  const url = part.replace(/[.,;:!?)]+$/, "");
+  return `<a data-note-link href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(url.replace(/^https?:\/\/(www\.)?/i, ""))} ↗</a>${esc(part.slice(url.length))}`;
+}).join("");
+// The link opens, not the movie whose row it is in
+document.addEventListener("click", (e) => { if (e.target.closest?.("[data-note-link]")) e.stopPropagation(); }, true);
+
 // Kept between visits
-const PREFS = ["viewMode", "perPage", "sort", "sortReverse"];
+const PREFS = ["viewMode", "perPage", "sort", "sortReverse", "labelSort"];
 try { Object.assign(state, JSON.parse(localStorage.getItem("prefs") || "{}")); } catch (e) { /* private window */ }
 function savePrefs() {
   try { localStorage.setItem("prefs", JSON.stringify(Object.fromEntries(PREFS.map((k) => [k, state[k]])))); } catch (e) { /* private window */ }
@@ -237,11 +247,13 @@ function movieQuery() {
 
 async function loadCurrentTab() {
   try {
+    if (state.entity && !state.selectedMovie && !state.selectedPerformer) return await loadLabel();
     if (state.tab === "movies" || state.tab === "wishlist") {
       const data = await api(`/api/movies?${movieQuery()}&page=${state.page}&per_page=${state.perPage}`);
       state.movies = data.items || [];
       state.total = data.total;
       state.movieIds = data.ids;
+      state.missingCounts = data.missing_counts;
       const maxPage = Math.max(1, Math.ceil(state.total / state.perPage));
       if (state.page > maxPage) state.page = maxPage;
     } else if (state.tab === "review") {
@@ -249,8 +261,8 @@ async function loadCurrentTab() {
       state.review = ((await api("/api/review")).items || []).filter((m) => !q || m.title.toLowerCase().includes(q));
     } else if (state.tab === "collections") {
       const q = state.search.trim().toLowerCase();
-      const data = await api(`/api/${state.collection}`);
-      state[state.collection] = (data.items || []).filter((x) => !q || `${x.name} ${x.studio || ""}`.toLowerCase().includes(q));
+      const data = await api("/api/series");
+      state.series = (data.items || []).filter((x) => !q || `${x.name} ${x.studio || ""}`.toLowerCase().includes(q));
     } else if (state.tab === "performers") {
       const data = await api(`/api/performers?${new URLSearchParams({ ...state.perf, search: state.search, per_page: state.perPage })}`);
       const maxPage = Math.max(1, Math.ceil(data.total / state.perPage));
@@ -259,9 +271,8 @@ async function loadCurrentTab() {
         return loadCurrentTab();
       }
       Object.assign(state, { performers: data.items || [], perfTotal: data.total, countries: data.countries, genders: data.genders });
-    } else if (state.tab === "tags") {
-      const data = await api(`/api/tags?search=${encodeURIComponent(state.search)}`);
-      state.tags = data.items || [];
+    } else if (state.tab === "studios" || state.tab === "tags") {
+      state.labels = (await api(`/api/${state.tab}?search=${encodeURIComponent(state.search)}`)).items || [];
     } else if (state.tab === "tasks") {
       const [t, l] = await Promise.all([
         api("/api/tasks"),
@@ -300,6 +311,32 @@ function pagerHtml(page, pages) {
         </div>`;
 }
 
+function movieCardHtml(m, { wishlist = false, selecting = false } = {}) {
+  const st = m.status;
+  const isSel = selecting && state.selectedIds.has(m.id);
+  return `
+    <button class="movie-card" style="${isSel ? "border-color:var(--primary);box-shadow:0 0 0 2px var(--primary)" : ""}" data-open-movie="${m.id}">
+      <div style="position:relative">
+        ${posterHtml(m)}
+        ${selecting ? `<div class="badges-tl"><span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span></div>` : ""}
+      </div>
+      <div class="card-body">
+        <div class="title-row"><div class="card-title" title="${esc(m.title)}">${esc(m.title)}</div>${copyTitleHtml(m.title)}</div>
+        <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
+        <div class="card-foot">
+          ${wishlist || !m.files.length ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
+          <div class="card-badges">
+            ${formatBadge(m)}
+            ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
+            ${discMoviesBadge(m.movies_on_disc)}
+            ${st.has_both ? `<span class="badge">+MP4</span>` : ""}
+            ${m.organized ? `<span class="badge badge-dvd9">✓ Organized</span>` : ""}
+          </div>
+        </div>
+      </div>
+    </button>`;
+}
+
 function renderMoviesView() {
   const wishlist = state.tab === "wishlist";
   const pills = wishlist ? [["ALL", "All Wanted"], ["DVD9", "DVD9"], ["DVD5", "DVD5"], ["ANY DVD", "Any DVD"]] : [
@@ -312,7 +349,7 @@ function renderMoviesView() {
   ].filter(([k]) => state.format === k || state.summary.formats.includes(k === "BD" ? "BD" : ["MP4_ONLY", "BOTH"].includes(k) ? "MP4" : k) || ["ALL", "DVD9", "DVD5"].includes(k));
   const exts = ["ALL", ...new Set([...state.summary.extensions, ...(state.ext === "ALL" ? [] : [state.ext])])];
 
-  const missingKinds = [["", "Show all"], ["COVER", "No cover", "no_cover"], ["SMALL", "Small cover", "small_cover"], ["BACK", "No back cover", "no_back"], ["METADATA", "No metadata", "no_metadata"], ["REVIEW", "In review", "review_owned"]];
+  const missingKinds = [["", "Show all"], ["COVER", "No cover"], ["SMALL", "Small cover"], ["BACK", "No back cover"], ["METADATA", "No metadata"], ["REVIEW", "In review"]];
   const chips = state.tagFilters.map((t) => ({ k: "tag", v: t, label: `Tag: ${t}` }));
   if (state.collectionFilter) chips.push({ k: "collectionFilter", label: `Collection: ${state.collectionLabel}` });
   if (state.performerFilter) chips.push({ k: "performerFilter", label: `Performer: ${state.performerFilter}` });
@@ -342,7 +379,7 @@ function renderMoviesView() {
             <option value="added" ${state.sort === "added" ? "selected" : ""}>Sort: Recently Added</option>
             ${wishlist ? `<option value="priority" ${state.sort === "priority" ? "selected" : ""}>Sort: Priority</option>` : `
             <option value="size" ${state.sort === "size" ? "selected" : ""}>Sort: File Size</option>
-            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: DVD Tier</option>
+            <option value="status" ${state.sort === "status" ? "selected" : ""}>Sort: Format</option>
             <option value="organized" ${state.sort === "organized" ? "selected" : ""}>Sort: Organized</option>`}
             <option value="studio" ${state.sort === "studio" ? "selected" : ""}>Sort: Studio</option>
           </select>
@@ -361,7 +398,7 @@ function renderMoviesView() {
           <div class="field"><span>Performer</span><div id="filterPerformer"></div></div>
           <div class="field"><span>Studio</span><div id="filterStudio"></div></div>
           <label class="field"><span>Missing data</span><select id="missingSelect" class="select">
-            ${missingKinds.map(([k, lbl, count]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${count && !wishlist ? ` (${state.summary[count] ?? 0})` : ""}</option>`).join("")}
+            ${missingKinds.map(([k, lbl]) => `<option value="${k}" ${state.missing === k ? "selected" : ""}>${esc(lbl)}${k ? ` (${state.missingCounts[k] ?? 0})` : ""}</option>`).join("")}
           </select></label>
           ${wishlist ? "" : `<label class="field"><span>Organized</span><select id="orgSelect" class="select">
             <option value="ALL" ${state.organized === "ALL" ? "selected" : ""}>Show all</option>
@@ -414,31 +451,7 @@ function renderMoviesView() {
 
   if (state.viewMode === "grid") {
     html += `<div class="poster-grid">
-      ${pageMovies.map((m) => {
-        const st = m.status;
-        const isSel = state.selectedIds.has(m.id);
-        return `
-          <button class="movie-card" style="${isSel ? "border-color:var(--primary);box-shadow:0 0 0 2px var(--primary)" : ""}" data-open-movie="${m.id}">
-            <div style="position:relative">
-              ${posterHtml(m)}
-              ${state.selectMode ? `<div class="badges-tl"><span class="badge ${isSel ? "badge-dvd9" : "badge-dark"}">${isSel ? "✓" : "○"}</span></div>` : ""}
-            </div>
-            <div class="card-body">
-              <div class="title-row"><div class="card-title" title="${esc(m.title)}">${esc(m.title)}</div>${copyTitleHtml(m.title)}</div>
-              <div class="muted small">${m.year || "—"} ${m.studio ? "· " + esc(m.studio) : ""}</div>
-              <div class="card-foot">
-                ${wishlist || !m.files.length ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
-                <div class="card-badges">
-                  ${formatBadge(m)}
-                  ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
-                  ${discMoviesBadge(m.movies_on_disc)}
-                  ${st.has_both ? `<span class="badge">+MP4</span>` : ""}
-                  ${m.organized ? `<span class="badge badge-dvd9">✓ Organized</span>` : ""}
-                </div>
-              </div>
-            </div>
-          </button>`;
-      }).join("")}
+      ${pageMovies.map((m) => movieCardHtml(m, { wishlist, selecting: state.selectMode })).join("")}
     </div>`;
   } else {
     const th = (sort, label, cls = "") => {
@@ -458,7 +471,7 @@ function renderMoviesView() {
             <td class="muted">${m.year || "—"}</td>
             <td class="muted">${esc(m.studio || "—")}</td>
             <td>${formatBadge(m)} ${discMoviesBadge(m.movies_on_disc)}${m.status.dvd_count > 1 ? ` <span class="badge">${m.status.dvd_count} Discs</span>` : ""}</td>
-            ${wishlist ? `<td><span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span></td><td class="muted small">${esc(m.wanted_notes || "—")}</td>` : `
+            ${wishlist ? `<td><span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span></td><td class="muted small">${notesHtml(m.wanted_notes) || "—"}</td>` : `
             <td>${m.organized ? `<span class="badge badge-dvd9">✓ Yes</span>` : `<span class="muted small">No</span>`}</td>
             <td class="right mono small">${m.files.length ? `${m.status.total_size_gb.toFixed(2)} GB` : "—"}</td>`}
             <td class="right muted small">${esc(m.scraper_source || "—")}</td>
@@ -547,8 +560,9 @@ async function loadMovieNav() {
 
 // Which movies come before and after the one that is opened. null: the movie list with its filters
 function browseFrom(id) {
+  if (state.entity && !state.selectedPerformer && !state.selectedMovie && state.entity.tab !== "series") return { ids: state.entity.ids };
   if (state.selectedPerformer) return { ids: state.selectedPerformer.movies.map((m) => m.id) };
-  if (state.tab === "collections") return { ids: (state.series.find((s) => s.owned.some((o) => o.id === id))?.owned || []).map((o) => o.id) };
+  if (state.tab === "collections" || state.entity) return { ids: (state.series.find((s) => s.owned.some((o) => o.id === id))?.owned || []).map((o) => o.id) };
   if (state.tab === "review") return { ids: state.review.filter((m) => state.reviewKind === "all" || m.reason === state.reviewKind).map((m) => m.id) };
   return ["movies", "wishlist"].includes(state.tab) && !state.selectedMovie ? { ids: state.movieIds || [] } : null;
 }
@@ -611,7 +625,7 @@ function renderMovieDetailView() {
                 <div class="stack gap-md">
                   <div>
                     <div class="muted small" style="font-weight:700;text-transform:uppercase;margin-bottom:6px">Description</div>
-                    <p style="margin:0">${esc(m.summary || "No description yet. Click Re-Scrape or edit metadata manually.")}</p>
+                    <p style="margin:0">${esc(m.summary || "No description yet. Use Scrape with…, or write one in Edit & Scrape.")}</p>
                   </div>
 
                   <div>
@@ -674,7 +688,6 @@ function renderMovieDetailView() {
                   <label class="field"><span>Description</span><textarea name="summary" rows="3" class="textarea">${esc(m.summary)}</textarea></label>
                   <div class="row gap-sm">
                     <button type="submit" class="btn btn-primary">Save Changes</button>
-                    <button type="button" id="editScrapeBtn" class="btn btn-secondary">Scrape Now</button>
                   </div>
                 </form>
               `}
@@ -692,7 +705,7 @@ function renderMovieDetailView() {
             <div class="stack gap-xs" style="padding:14px">
               <div class="kv"><span class="kv-label">Year</span><span>${m.year || "—"}</span></div>
               <div class="kv"><span class="kv-label">Runtime</span><span>${m.runtime ? m.runtime + " min" : "—"}</span></div>
-              <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button type="button" class="kv-link" data-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
+              <div class="kv"><span class="kv-label">Studio</span>${m.studio ? `<button type="button" class="kv-link" data-open-studio="${esc(m.studio)}">${esc(m.studio)}</button>` : "<span>—</span>"}</div>
               ${m.collection ? `<div class="kv"><span class="kv-label">Collection</span><button type="button" class="kv-link" data-collection-key="${esc(m.collection.key)}" data-label="${esc(m.collection.label)}" title="${m.collection.count} movie(s), owned and in the Wishlist">${esc(m.collection.label)}</button></div>` : ""}
               <div class="kv"><span class="kv-label">Director</span><span>${esc(m.director || "—")}</span></div>
               ${(m.same_disc || []).length ? `<div class="kv"><span class="kv-label">Same disc</span><div class="stack" style="align-items:flex-end;min-width:0">${m.same_disc.map((x) => `
@@ -708,6 +721,7 @@ function renderMovieDetailView() {
                   <input name="notes" class="input flex-1" placeholder="Notes" value="${esc(m.wanted_notes)}" />
                   <button type="submit" class="btn btn-secondary">Save</button>
                 </div>
+                ${/https?:\/\//i.test(m.wanted_notes) ? `<div class="small" style="overflow-wrap:anywhere">${notesHtml(m.wanted_notes)}</div>` : ""}
               </form>` : ""}
               <div class="kv divider-top pt-md" style="align-items:flex-start">
                 <span class="kv-label">Sources</span>
@@ -736,6 +750,18 @@ function sourceRowHtml(u) {
 const editedSources = () => [...document.querySelectorAll("#sourceRows .source-row")]
   .map((row) => ({ row, url: row.querySelector("input").value.trim() })).filter((x) => x.url)
   .map(({ row, url }) => ({ label: url === row.dataset.url ? row.dataset.label : "", url }));
+
+const performerCardHtml = (p) => `
+          <button class="movie-card" data-open-performer="${p.id}">
+            ${portraitHtml(p)}
+            <div class="card-body">
+              <div class="card-title">${esc(p.name)}</div>
+              <div class="muted small">${esc(p.country || "—")} ${p.born ? "· " + esc(p.born.slice(0, 4)) : ""}</div>
+              <div class="card-foot">
+                <span>${p.movie_count} ${p.movie_count === 1 ? "movie" : "movies"}</span>
+              </div>
+            </div>
+          </button>`;
 
 function renderPerformersView() {
   const f = state.perf;
@@ -774,17 +800,7 @@ function renderPerformersView() {
       </div>
       ${state.perfTotal ? "" : `<div class="empty"><h3>No performers match these filters</h3></div>`}
       <div class="poster-grid">
-        ${state.performers.map((p) => `
-          <button class="movie-card" data-open-performer="${p.id}">
-            ${portraitHtml(p)}
-            <div class="card-body">
-              <div class="card-title">${esc(p.name)}</div>
-              <div class="muted small">${esc(p.country || "—")} ${p.born ? "· " + esc(p.born.slice(0, 4)) : ""}</div>
-              <div class="card-foot">
-                <span>${p.movie_count} ${p.movie_count === 1 ? "movie" : "movies"}</span>
-              </div>
-            </div>
-          </button>`).join("")}
+        ${state.performers.map(performerCardHtml).join("")}
       </div>
       ${pages > 1 ? `<div class="row justify-between small muted"><span></span>
         <div class="row gap-xs">
@@ -961,65 +977,32 @@ function volumesHtml(s) {
   return [...owned, ...missing].sort((a, b) => a.n - b.n).map((v) => v.html).join("");
 }
 
-function renderCollectionsView() {
-  const isSeries = state.collection === "series";
-  const all = state[state.collection];
-  const items = isSeries && state.onlyIncomplete ? all.filter((s) => s.missing.length) : all;
+function seriesHtml(s) {
   return `
-    <div class="stack gap-md">
-      <div class="toolbar">
-        <div class="row gap-xs">
-          <button data-collection="series" class="btn-pill ${isSeries ? "active" : ""}">Series</button>
-          <button data-collection="studios" class="btn-pill ${isSeries ? "" : "active"}">Studios</button>
-        </div>
-        <div class="row wrap gap-sm small">
-          ${isSeries ? `<label class="row gap-xs" style="cursor:pointer"><input type="checkbox" id="onlyIncompleteChk" ${state.onlyIncomplete ? "checked" : ""} /> Only incomplete series</label>` : ""}
-          <span class="muted">${items.length} ${isSeries ? "series" : "studios"}</span>
-        </div>
-      </div>
-      ${!items.length && state.search ? nothingFound(isSeries ? "series" : "studios") : !items.length && all.length ? `<div class="empty"><h3>Every series is complete</h3></div>`
-      : !items.length ? `<div class="empty"><h3>Nothing here yet</h3><p>${isSeries ? "Numbered titles are grouped here." : "Studios appear once movies have metadata."}</p></div>`
-      : isSeries ? items.map((s) => `
         <div class="panel stack gap-sm">
           <div class="row wrap justify-between gap-sm">
-            <div><button type="button" class="kv-link" data-collection-key="${esc(s.key)}" data-label="${esc(s.key.includes("|") ? `${s.name} (${s.studio})` : s.name)}"><strong>${esc(s.name)}</strong></button> <span class="muted small">${esc(s.studio)}</span>
+            <div><button type="button" class="kv-link" data-collection-key="${esc(s.key)}" data-label="${esc(s.key.includes("|") ? `${s.name} (${s.studio})` : s.name)}"><strong>${esc(s.name)}</strong></button>
+              ${s.studio ? `<button type="button" class="kv-link muted small" data-open-studio="${esc(s.studio)}">${esc(s.studio)}</button>` : ""}
               <div class="muted small">${s.owned.length} owned${s.missing.length ? ` · ${s.missing.length} missing up to ${s.owned[s.owned.length - 1].number}` : " · no gaps"}</div></div>
-            ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${all.indexOf(s)}">Add missing to Wishlist</button>` : ""}
+            ${s.missing.length > s.wanted.length ? `<button class="btn btn-secondary" data-wish-series="${state.series.indexOf(s)}">Add missing to Wishlist</button>` : ""}
           </div>
           <div class="volumes">${volumesHtml(s)}</div>
           ${s.missing.length > MAX_MISSING ? `<div class="muted small">and ${s.missing.length - MAX_MISSING} more missing volumes</div>` : ""}
-        </div>`).join("")
-      : `<div class="panel row wrap gap-sm">${items.map((s) => `<button class="chip" data-studio="${esc(s.name)}">${esc(s.name)} <span class="badge">${s.count}</span></button>`).join("")}</div>`}
-    </div>`;
+        </div>`;
 }
 
-function renderTagsView() {
-  if (!state.tags.length && state.search) return nothingFound("tags");
-  if (!state.tags.length) {
-    return `<div class="empty"><h3>No tags yet</h3><p>Tags are automatically imported when you scrape movies.</p></div>`;
-  }
+function renderCollectionsView() {
+  const all = state.series;
+  const items = state.onlyIncomplete ? all.filter((s) => s.missing.length) : all;
   return `
     <div class="stack gap-md">
-      <form id="mergeTagsForm" class="toolbar">
-        <div class="row wrap gap-sm flex-1">
-          <strong class="small">Merge Tags</strong>
-          <div id="mergeTagSource" class="merge-tag"></div>
-          <span class="muted small">into</span>
-          <div id="mergeTagTarget" class="merge-tag"></div>
-          <button type="submit" class="btn btn-primary">Merge</button>
-        </div>
-      </form>
-      <div class="panel stack gap-md">
-        <input id="tagListSearch" class="input" style="max-width:300px" placeholder="Find a tag…" aria-label="Find a tag" />
-        <div class="row wrap gap-sm">
-          ${state.tags.map((t) => `
-            <span class="chip" data-tag-name="${esc(t.name.toLowerCase())}" style="padding-right:6px">
-              <button type="button" data-filter-tag="${esc(t.name)}" style="background:none;border:none;padding:0;cursor:pointer;color:inherit"># ${esc(t.name)}</button>
-              <span class="badge">${t.count}</span>
-              <button type="button" data-del-tag="${esc(t.name)}" title="Delete tag" style="background:none;border:none;padding:0 3px;cursor:pointer;color:var(--muted);font-size:14px">×</button>
-            </span>`).join("")}
-        </div>
+      <div class="toolbar">
+        <span class="small muted">${items.length} series</span>
+        <label class="row gap-xs small" style="cursor:pointer"><input type="checkbox" id="onlyIncompleteChk" ${state.onlyIncomplete ? "checked" : ""} /> Only incomplete series</label>
       </div>
+      ${!items.length && state.search ? nothingFound("series") : !items.length && all.length ? `<div class="empty"><h3>Every series is complete</h3></div>`
+      : !items.length ? `<div class="empty"><h3>Nothing here yet</h3><p>Numbered titles are grouped here.</p></div>`
+      : items.map(seriesHtml).join("")}
     </div>`;
 }
 
@@ -1031,10 +1014,8 @@ function renderTasksView() {
         <div class="row wrap justify-between gap-sm">
           <h2 style="margin:0;font-size:16px">Tasks</h2>
           <div class="row wrap gap-sm">
-            <button id="tasksRefreshBtn" class="btn btn-secondary">Refresh</button>
             <button id="identifyAllBtn" class="btn btn-secondary">Identify…</button>
             <button id="autoScrapeBtn" class="btn btn-primary">Auto-Scrape Now</button>
-            <button id="tasksScanBtn" class="btn btn-secondary">Scan Library</button>
           </div>
         </div>
         ${state.tasks.length ? `
@@ -1294,7 +1275,7 @@ function renderSettingsView() {
                 <button type="button" class="icon-btn" data-move-cover-site="${c}" data-step="1" title="Move down" aria-label="Move ${c} down" ${i < all.length - 1 ? "" : "disabled"}>↓</button>
               </div>`).join("")}
           </div>
-          <span class="muted">The first site that has the cover is used, whatever its size. After you change the order, the next run checks the covers again. TPDB is used only for movies without a cover. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
+          <span class="muted">The first site that has the cover is used, whatever its size. A new order counts for new covers. The ones you have are checked again only with the option below, at the next automatic scrape. TPDB is used only for movies without a cover. Adult Empire and AEBN are used only through the proxy${proxy.enabled ? "" : ", which is off"}.</span>
         </div>
         <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="improveCoversChk" ${auto.improve_covers ? "checked" : ""} /> Replace a cover when a site higher in the list has the same picture, and look for back covers</label>
       </div>
@@ -1381,7 +1362,7 @@ function renderSettingsView() {
         <div class="row justify-between wrap gap-sm">
           <div>
             <h2 style="margin:0;font-size:16px">Automatic Backups</h2>
-            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each automatic run. The latest 10 are kept. These hold the database, with your API keys and passwords, but no images.</p>
+            <p class="muted small" style="margin:2px 0 0">Saved in <span class="mono">/config/backups</span> before each scrape, Identify or other large change. The latest 5 are kept, and the last one of each day for two weeks. These hold the database, with your API keys and passwords, but no images.</p>
           </div>
           <div class="row wrap gap-xs">
             ${state.backups.length > 1 ? `<button type="button" id="deleteOldBackupsBtn" class="btn btn-danger">Delete Old Backups</button>` : ""}
@@ -1426,16 +1407,19 @@ function render() {
   const out = document.getElementById("tabContent");
   if (state.selectedMovie) out.innerHTML = renderMovieDetailView();
   else if (state.selectedPerformer) out.innerHTML = renderPerformerDetailView();
+  else if (state.entity) out.innerHTML = renderLabelView();
   else if (state.tab === "movies") out.innerHTML = renderMoviesView();
   else if (state.tab === "review") out.innerHTML = renderReviewView();
   else if (state.tab === "collections") out.innerHTML = renderCollectionsView();
   else if (state.tab === "wishlist") out.innerHTML = renderMoviesView();
   else if (state.tab === "performers") out.innerHTML = renderPerformersView();
-  else if (state.tab === "tags") out.innerHTML = renderTagsView();
+  else if (state.tab === "studios") out.innerHTML = renderLabelsView("studio");
+  else if (state.tab === "tags") out.innerHTML = renderLabelsView("tag");
   else if (state.tab === "tasks") out.innerHTML = renderTasksView();
   else if (state.tab === "settings") out.innerHTML = renderSettingsView();
   mountPlayer(state.selectedMovie ? state.selectedMovie.files[state.selectedFileIdx] : null);
   bindEvents();
+  bindLabels();
   syncAddress();
   syncSearch();
   if (state.shownTab !== state.tab) {
@@ -1455,6 +1439,7 @@ function openCoverZoom(m) {
   const draw = () => {
     box.innerHTML = `
       <img src="${esc(images[current][1])}" alt="${images[current][0]} cover of ${esc(m.title)}" />
+      ${images.length > 1 ? ["‹", "›"].map((arrow, i) => `<button type="button" class="zoom-arrow ${i ? "right" : "left"}" data-zoom="${1 - current}" title="${images[1 - current][0]} cover" aria-label="${images[1 - current][0]} cover">${arrow}</button>`).join("") : ""}
       <div class="zoom-bar">
         ${images.length > 1 ? images.map(([label], i) => `<button type="button" class="btn-pill ${i === current ? "active" : ""}" data-zoom="${i}">${label}</button>`).join("") : ""}
         <button type="button" class="btn-pill" data-zoom-close>Close</button>
@@ -1477,11 +1462,11 @@ function openCoverZoom(m) {
 
 // ---------- Addresses ----------
 // Every page has an address, so the browser's Back button, reload and bookmarks work
-const TABS = ["movies", "review", "collections", "wishlist", "performers", "tags", "tasks", "settings"];
-const pageAddress = () => (state.selectedMovie ? `#/movie/${state.selectedMovie.id}` : state.selectedPerformer ? `#/performer/${state.selectedPerformer.id}` : state.tab === "settings" ? `#/settings/${state.settingsTab}` : `#/${state.tab}`);
+const TABS = ["movies", "review", "collections", "wishlist", "studios", "performers", "tags", "tasks", "settings"];
+const pageAddress = () => (state.selectedMovie ? `#/movie/${state.selectedMovie.id}` : state.selectedPerformer ? `#/performer/${state.selectedPerformer.id}` : state.entity ? `#/${state.entity.kind}/${encodeURIComponent(state.entity.data.name)}` : state.tab === "settings" ? `#/settings/${state.settingsTab}` : `#/${state.tab}`);
 
 function leavePage() {
-  history.replaceState({ ...history.state, scroll: window.scrollY }, "");
+  history.replaceState({ ...history.state, scroll: window.scrollY, labelTab: state.entity?.tab, labelPage: state.entity?.page }, "");
 }
 
 function syncAddress() {
@@ -1494,9 +1479,9 @@ function syncAddress() {
 async function openAddress() {
   const [, kind, id] = location.hash.split("/");
   const saved = history.state || {};
-  Object.assign(state, { selectedMovie: null, selectedPerformer: null });
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null, entity: null });
   const previous = state.tab;
-  state.tab = TABS.includes(kind) ? kind : TABS.includes(saved.tab) ? saved.tab : kind === "performer" ? "performers" : "movies";
+  state.tab = TABS.includes(kind) ? kind : TABS.includes(saved.tab) ? saved.tab : kind === "performer" ? "performers" : LABELS[kind] ? LABELS[kind].tab : "movies";
   if (state.tab !== previous) { state.search = ""; clearFilters(); }
   if (state.tab === "settings" && SETTINGS_TABS.some(([k]) => k === id)) state.settingsTab = id;
   if (!history.state) history.replaceState({ tab: state.tab, depth: 0 }, "");
@@ -1507,6 +1492,8 @@ async function openAddress() {
     } else if (kind === "performer" && id) {
       Object.assign(state, { selectedPerformer: await api(`/api/performers/${Number(id)}`), perfDetailTab: "movies" });
       render();
+    } else if (LABELS[kind] && id) {
+      await openLabel(kind, decodeURIComponent(id), saved);
     } else await loadCurrentTab();
   } catch (e) {
     await loadCurrentTab(); // deleted in the meantime
@@ -1518,7 +1505,7 @@ window.addEventListener("popstate", openAddress);
 
 function goBack() {
   if (history.state?.depth) return history.back();
-  Object.assign(state, { selectedMovie: null, selectedPerformer: null });
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null, entity: null });
   return loadCurrentTab();
 }
 
@@ -1546,7 +1533,7 @@ async function refreshSummary() {
       </div>`;
     bindCancel(bar);
   }
-  const inList = !state.selectedMovie && !state.selectedPerformer;
+  const inList = !state.selectedMovie && !state.selectedPerformer && !state.entity;
   const ended = before.running.some((t) => !running.some((r) => r.id === t.id));
   // Movies just added to the Wishlist show their details as soon as each one is ready
   const wishes = (list) => list.find((t) => t.name === "Add to Wishlist");
@@ -1554,8 +1541,8 @@ async function refreshSummary() {
   if (state.selectedMovie && !state.selectedMovie.scraper_source && (ended || nextWish)) refreshOpenMovie();
   if ((ended || nextWish) && inList && ["movies", "wishlist", "collections", "tasks"].includes(state.tab)) loadCurrentTab();
   else if (libraryChanged && inList && state.tab === "collections") loadCurrentTab();
-  else if (state.tab === "tasks" && !state.selectedMovie && !state.selectedPerformer && (running.length || state.tasks.length)) loadCurrentTab();
-  summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : state.tab === "tasks" && state.tasks.length ? 15000 : 30000);
+  else if (state.tab === "tasks" && inList && getSelection().isCollapsed) loadCurrentTab(); // not while text of the logs is selected
+  summaryTimer = setTimeout(refreshSummary, running.length ? 4000 : state.tab === "tasks" ? 10000 : 30000);
 }
 
 // The page of a movie whose details arrived while it was open
@@ -1578,7 +1565,7 @@ function bindCancel(root) {
 }
 
 function showMoviesBy(filters) {
-  Object.assign(state, { selectedMovie: null, selectedPerformer: null, tab: "movies", search: "", ...NO_FILTERS, tagFilters: [], page: 1, ...filters });
+  Object.assign(state, { selectedMovie: null, selectedPerformer: null, entity: null, tab: "movies", search: "", ...NO_FILTERS, tagFilters: [], page: 1, ...filters });
   loadCurrentTab();
 }
 
@@ -1727,9 +1714,7 @@ function bindAutomation() {
   each("[data-dismiss-task]", async (el) => { await api(`/api/tasks/${el.dataset.dismissTask}`, { method: "DELETE" }); return loadCurrentTab(); });
   document.querySelectorAll("img[data-fallback]").forEach((img) => (img.onerror = () => { img.onerror = null; img.src = img.dataset.fallback; }));
   on("onlyIncompleteChk", (el) => { state.onlyIncomplete = el.checked; render(); });
-  each("[data-collection]", (el) => { state.collection = el.dataset.collection; return loadCurrentTab(); });
   each("[data-collection-key]", (el) => showMoviesBy({ collectionFilter: el.dataset.collectionKey, collectionLabel: el.dataset.label }));
-  each("[data-studio]", (el) => showMoviesBy({ studioFilter: el.dataset.studio }));
   each("[data-wish-series]", async (el) => {
     const s = state.series[Number(el.dataset.wishSeries)];
     if (s.missing.length - s.wanted.length > 20 && !confirm(`Add ${s.missing.length - s.wanted.length} titles to the Wishlist?`)) return;
@@ -1743,9 +1728,6 @@ function bindAutomation() {
 }
 
 function bindTagFilters() {
-  document.querySelectorAll("[data-filter-tag]").forEach((b) => (b.onclick = () => {
-    showMoviesBy({ tagFilters: [b.dataset.filterTag] });
-  }));
 }
 
 function bindEvents() {
@@ -1761,9 +1743,9 @@ function bindEvents() {
   const sortSel = document.getElementById("sortSelect");
   if (sortSel) sortSel.onchange = (e) => { state.sort = e.target.value; state.sortReverse = false; state.page = 1; if (state.sort !== "priority") savePrefs(); loadCurrentTab(); };
   const perPageSel = document.getElementById("perPageSelect");
-  if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; state.perf.page = 1; savePrefs(); loadCurrentTab(); };
+  if (perPageSel) perPageSel.onchange = (e) => { state.perPage = Number(e.target.value); state.page = 1; if (state.entity) state.entity.page = 1; state.perf.page = 1; savePrefs(); loadCurrentTab(); };
   document.querySelectorAll("[data-page]").forEach((b) => (b.onclick = async () => {
-    (state.tab === "performers" ? state.perf : state).page = Number(b.dataset.page);
+    (state.entity || (state.tab === "performers" ? state.perf : state)).page = Number(b.dataset.page);
     await loadCurrentTab();
     window.scrollTo({ top: 0 });
   }));
@@ -1896,8 +1878,6 @@ function bindEvents() {
   document.querySelectorAll("[data-unshare]").forEach((b) => (b.onclick = () => unshareMovie(Number(b.dataset.unshare), b.dataset.title)));
   const smBtn = document.getElementById("scrapeMovieBtn");
   if (smBtn) smBtn.onclick = scrapeMovie;
-  const esmBtn = document.getElementById("editScrapeBtn");
-  if (esmBtn) esmBtn.onclick = scrapeMovie;
   const pageLink = document.getElementById("moviePageLink");
   if (pageLink) {
     const getData = () => {
@@ -2036,10 +2016,6 @@ function bindEvents() {
 
   // Tasks & Logs controls
   document.querySelectorAll("[data-log-level]").forEach((b) => (b.onclick = () => { state.logLevel = b.dataset.logLevel; loadCurrentTab(); }));
-  const trBtn = document.getElementById("tasksRefreshBtn");
-  if (trBtn) trBtn.onclick = loadCurrentTab;
-  const tsBtn = document.getElementById("tasksScanBtn");
-  if (tsBtn) tsBtn.onclick = () => document.getElementById("scanBtn").click();
   const clBtn = document.getElementById("clearLogsBtn");
   if (clBtn) clBtn.onclick = async () => { await api("/api/logs", { method: "DELETE" }); toast("Logs cleared"); loadCurrentTab(); };
 
@@ -2047,36 +2023,6 @@ function bindEvents() {
   bindTagFilters();
   bindCastTags();
   bindFileInfo();
-  document.querySelectorAll("[data-del-tag]").forEach((b) => (b.onclick = async (e) => {
-    e.stopPropagation();
-    const name = b.dataset.delTag;
-    if (!confirm(`Delete tag "${name}" from all movies?`)) return;
-    try {
-      const res = await api("/api/tags/delete", { method: "POST", body: JSON.stringify({ name }) });
-      toast(`Deleted tag "${name}" from ${res.updated} movie(s)`);
-      loadCurrentTab();
-    } catch (err) { toast(err.message); }
-  }));
-  const mergeTagsForm = document.getElementById("mergeTagsForm");
-  const mergeFrom = mergeTagsForm && createTagPicker(document.getElementById("mergeTagSource"), [], undefined, { max: 1, create: false, placeholder: "Tag to replace…" });
-  const mergeInto = mergeTagsForm && createTagPicker(document.getElementById("mergeTagTarget"), [], undefined, { max: 1, placeholder: "Tag to keep…" });
-  const tagListSearch = document.getElementById("tagListSearch");
-  if (tagListSearch) tagListSearch.oninput = () => {
-    const q = tagListSearch.value.trim().toLowerCase();
-    document.querySelectorAll("[data-tag-name]").forEach((el) => el.classList.toggle("hidden", !el.dataset.tagName.includes(q)));
-  };
-  if (mergeTagsForm) mergeTagsForm.onsubmit = async (e) => {
-    e.preventDefault();
-    const [source] = mergeFrom.value();
-    const [target] = mergeInto.value();
-    if (!source || !target) return toast("Choose both tags");
-    if (!confirm(`Replace "${source}" with "${target}" in all movies?`)) return;
-    try {
-      const res = await api("/api/tags/merge", { method: "POST", body: JSON.stringify({ source, target }) });
-      toast(`Merged "${source}" → "${target}" across ${res.updated} movie(s)`);
-      loadCurrentTab();
-    } catch (err) { toast(err.message); }
-  };
 
   const removeWishBtn = document.getElementById("removeWishBtn");
   if (removeWishBtn) removeWishBtn.onclick = async () => {
@@ -2348,10 +2294,11 @@ function changeTab(tab) {
   clearTimeout(searchDebounce);
 }
 
-document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; changeTab("movies"); loadCurrentTab(); };
+document.getElementById("brandHome").onclick = () => { state.selectedMovie = null; state.selectedPerformer = null; state.entity = null; changeTab("movies"); loadCurrentTab(); };
 document.querySelectorAll(".tab-btn[data-tab]").forEach((b) => (b.onclick = () => {
   state.selectedMovie = null;
   state.selectedPerformer = null;
+  state.entity = null;
   state.selectedIds.clear();
   changeTab(b.dataset.tab);
   loadCurrentTab();
@@ -2380,7 +2327,9 @@ function onSearch(val) {
   state.search = val;
   state.page = 1;
   state.perf.page = 1;
-  if (state.selectedMovie || state.selectedPerformer) {
+  if (state.entity && !state.selectedMovie && !state.selectedPerformer) state.entity = null; // back to the list, with the search
+  else if (state.selectedMovie || state.selectedPerformer) {
+    state.entity = null;
     state.tab = state.selectedPerformer ? "performers" : "movies";
     state.selectedMovie = null;
     state.selectedPerformer = null;
@@ -2447,7 +2396,7 @@ document.getElementById("wishlistForm").onsubmit = async (e) => {
   form.reset();
   const n = res.added.length;
   toast(`Added ${n > 1 ? `${n} movies` : "1 movie"} to Wishlist, details and covers will follow${res.errors.length ? `. Not added: ${res.errors.join("; ")}` : ""}`);
-  Object.assign(state, { wlSelected: [], tab: "wishlist", selectedMovie: null, selectedPerformer: null });
+  Object.assign(state, { wlSelected: [], tab: "wishlist", selectedMovie: null, selectedPerformer: null, entity: null });
   await loadCurrentTab();
   window.scrollTo({ top: 0 });
   await refreshSummary();

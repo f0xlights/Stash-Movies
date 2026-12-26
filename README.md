@@ -28,8 +28,8 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | **Wishlist** | Movies you do not own yet, organized like the others: search, pick one or more, and they are added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
 | **Discs with several movies** | **This disc has more movies…** on the movie page gives one file to several movies. Each has its own page, cast and collection, and links to the others. |
-| **Collections** | Series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together, and studios. |
-| **Tags** | Clickable tag index populated from scrapers to filter your library instantly. Find, merge and delete tags. |
+| **Collections** | Numbered series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together. |
+| **Studios** / **Tags** | A page with all of them, and one page for each with its movies, wishes, series and performers. Rename or merge them, and add other names, a website, a picture and a description. When a site returns one of the other names, yours is used. |
 | **Settings** | Selective `/media` subfolder manager + live folder browser, built-in API key management, external scraper manager (`/config/scrapers` YAML, Stash-Box, CLI, JSON API), and **Test** button. |
 
 ---
@@ -114,7 +114,7 @@ After each scan and at startup, the app looks up movies without metadata, then c
 - A cover is replaced by the one from a site higher in the list only if it shows the same picture. Covers you uploaded are kept, and so is a back cover you set by URL. Back covers are added when a site has them: on the movie page, hover the cover to see the back and click to enlarge it.
 - Adult Empire and AEBN are searched only through the proxy set in **Settings → Covers & Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
-- The database is saved to `/config/backups` before each automatic run and before **Clear Database**. The last 10 copies are kept. In **Settings → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. **Download Full Backup** makes one ZIP that also has the covers, performer photos and installed scrapers. **Restore from File…** accepts both kinds of ZIP, also on a new installation, which then only needs the same `/media` folders.
+- The database is saved to `/config/backups` before each scrape or Identify and before other large changes, such as **Clear Database**. The latest 5 copies are kept, and the last one of each day for two weeks. In **Settings → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. **Download Full Backup** makes one ZIP that also has the covers, performer photos and installed scrapers. **Restore from File…** accepts both kinds of ZIP, also on a new installation, which then only needs the same `/media` folders.
 
 ---
 

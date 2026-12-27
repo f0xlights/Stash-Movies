@@ -237,7 +237,7 @@ def fetch_movie(url: str, skip_performers: tuple[str, ...] = (), with_cast_detai
         return p
 
     if performers and with_cast_details:
-        with ThreadPoolExecutor(max_workers=3) as ex:
+        with ThreadPoolExecutor(max_workers=10) as ex:
             performers = list(ex.map(_enrich, performers[:18])) + performers[18:]
 
     return {

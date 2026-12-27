@@ -1,0 +1,12 @@
+name: Adult Empire
+movieByURL:
+  - action: script
+    url:
+      - adultempire.com/
+      - adultdvdempire.com/
+    script:
+      - python3
+      - adultempire.py
+exec:
+  - python3
+  - adultempire.py

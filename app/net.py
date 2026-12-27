@@ -71,10 +71,13 @@ def get(url: str, **kwargs: Any) -> requests.Response:
     return request("GET", url, **kwargs)
 
 
-def script_env() -> dict[str, str]:
-    """Environment for scraper scripts. Python and most tools read the proxy from these variables."""
+def script_env(url: str = "") -> dict[str, str]:
+    """Environment for scraper scripts. Python and most tools read the proxy from these variables.
+
+    url is a page of the script's site, if that site is used only through the proxy.
+    """
     env = dict(os.environ)
-    if proxy_enabled() and _proxy["scope"] == "all":
+    if (url and proxies_for(url)) or (proxy_enabled() and _proxy["scope"] == "all"):
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             env[name] = env[name.lower()] = _proxy_url()
     return env

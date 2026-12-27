@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import io
 import json
@@ -18,13 +19,14 @@ import unittest
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import autoscrape, image_search, logger, net, scrapers, server as server_mod  # noqa: E402
+from app import autoscrape, identify, image_search, logger, net, scrapers, server as server_mod  # noqa: E402
 import requests  # noqa: E402
 from PIL import Image  # noqa: E402
 
@@ -231,6 +233,137 @@ class CoverSearchTests(unittest.TestCase):
         self.assertIsNone(image_search.image_info(b"<html>"))
 
 
+EMPIRE_PAGE = """<html><head><meta property="og:image" content="https://imgs4cdn.adultempire.com/movie/1520452?w=500"></head><body>
+<h1 class="movie-page__heading__title"> Shift #13 <span> - On Sale! <a href="/s1/sale.html">Winter Sale</a></span></h1>
+<a data-href="https://imgs4cdn.adultempire.com/movie/1520452?w=500&amp;h=700&amp;fit=cover" id="front-cover"></a>
+<div class="movie-page__content-tags">
+<div class="movie-page__content-tags__performers m-b-1"><strong>Starring:</strong>
+<a href="/porn-videos/22/person-one-pornstars.html"><div> Person One <div><img src="https://imgs4cdn.adultempire.com/performer/22?v=body"></div></div></a>,
+<a href="/porn-videos/33/person-two-pornstars.html"> Person Two </a></div>
+<div class="movie-page__content-tags__directors m-b-1">Director: <a href="/44/some-director-directors.html">Some Director</a></div>
+<div class="movie-page__content-tags__categories m-b-1">Categories: <a href="/1/c.html">Compilation</a>, <a href="/2/c.html">Swallowing</a></div>
+<div class="movie-page__content-tags__sales m-b-1">Sale: <a href="/s1/sale.html">Winter Sale</a></div></div>
+<div class="synopsis-content"><p>**</p><p>**First  part.</p><p>Second part.</p></div>
+<ul><li><small>Length: </small> 2 hrs. 30 mins. </li><li><small>Released:</small> Feb 23 2011 </li>
+<li><small>Production Year:</small> 2010 </li><li><small>Studio: </small><a href="/170/studio/one.html">Studio One </a></li></ul>
+<ul><li><a href="/22/person-one-pornstars.html">Person One</a><small> - <a href="/interview/22/x.html">Interview</a></small></li>
+<li><a href="/44/some-director-directors.html">Some Director</a> <small>Director</small></li></ul></body></html>"""
+
+
+class EmpireTests(unittest.TestCase):
+    LINK = "https://www.adultempire.com/1521955/shift-13-porn-videos.html"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Database(Path(tmp.name))
+        spec = importlib.util.spec_from_file_location("adultempire", ROOT / "scrapers" / "AdultEmpire" / "adultempire.py")
+        self.script = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.script)
+        self.addCleanup(net.configure, {})
+
+    def _proxy_on(self) -> None:
+        net.configure({"enabled": True, "host": "10.0.0.1", "port": 1080})
+
+    @contextlib.contextmanager
+    def _page(self, text: str, url: str = LINK) -> Iterator[mock.Mock]:
+        """A fake site. The script runs in this process, with what the app sends to it."""
+        def run(cmd: list[str], input: str, env: dict, cwd: str, **_: object) -> mock.Mock:  # noqa: A002
+            self.assertEqual((cmd[1], Path(cwd).name), ("adultempire.py", "AdultEmpire"))
+            self.assertEqual(env["HTTPS_PROXY"], "http://10.0.0.1:1080")
+            out = io.StringIO()
+            try:
+                with mock.patch("sys.stdin", io.StringIO(input)), contextlib.redirect_stdout(out):
+                    self.script.main()
+            except SystemExit as exc:
+                return mock.Mock(returncode=1, stdout="", stderr=f"{exc}\n")
+            return mock.Mock(returncode=0, stdout=out.getvalue(), stderr="")
+
+        self._proxy_on()
+        with mock.patch.object(scrapers.subprocess, "run", run), mock.patch.object(
+            self.script.requests, "get", return_value=mock.Mock(ok=True, text=text, url=url)
+        ) as get:
+            yield get
+
+    def test_a_link_gives_all_the_data(self) -> None:
+        with self._page(EMPIRE_PAGE) as get:
+            found = scrapers.search_movies(self.db, "adultempire.com/1521955/shift-13-porn-videos.html?partner=1")
+            movie, _ = scrapers.fetch_movie_preview(self.db, found[0]["scraper_db_id"], found[0]["scraper_id"], "")
+        self.assertEqual(get.call_args.kwargs["cookies"], {"ageConfirmed": "true"})
+        people = movie.pop("performers")
+        self.assertEqual(movie, {
+            "title": "Shift #13", "year": 2010, "studio": "Studio One", "director": "Some Director", "runtime": 150, "rating": 0.0,
+            "summary": "First part.\n\nSecond part.", "tags": ["Compilation", "Swallowing"],
+            "poster_url": "https://imgs1cdn.adultempire.com/products/52/1520452h.jpg",
+            "scraper_source": "Adult Empire", "scraper_id": self.LINK,
+        })
+        self.assertTrue(image_search.back_cover_url(movie["poster_url"]).endswith("/1520452bh.jpg"))
+        self.assertEqual([p["name"] for p in people], ["Person One", "Person Two"])
+        self.assertEqual([bool(p["image_url"]) for p in people], [True, False])
+        # The same person has one address on the pages of DVDs and videos
+        self.assertEqual(people[0]["scraper_id"], "https://www.adultempire.com/22/person-one-pornstars.html")
+
+    def test_pages_without_a_movie_are_explained(self) -> None:
+        with self._page("<h1>Porn Videos and DVDs</h1>", "https://www.adultempire.com/?aspxerrorpath=/9/none.html"):
+            with self.assertRaisesRegex(RuntimeError, "^No movie found on this Adult Empire page$"):
+                scrapers.search_movies(self.db, "https://www.adultempire.com/9/none.html")
+
+    def test_the_site_is_read_only_through_the_proxy(self) -> None:
+        with self.assertRaises(net.ProxyRequired):
+            scrapers.search_movies(self.db, self.LINK)
+
+    def test_other_addresses_are_not_read(self) -> None:
+        with self._page("") as get:
+            for link in ("https://evil.test/www.adultempire.com/1/a.html", "https://www.adultempire.com.evil.test/1/a.html", "https://www.adultempire.com/dvd/search?q=1"):
+                with self.subTest(link=link), self.assertRaises((ValueError, RuntimeError)):
+                    scrapers.search_movies(self.db, link)
+            get.assert_not_called()
+
+    def test_the_tags_of_each_performer_are_kept(self) -> None:
+        mid = self.db.upsert_movie_with_file("Shift #13", 2010, {"path": "/m/a.iso", "ext": "ISO", "size_bytes": 1, "disc_type": "DVD9"})[0]
+        page = "https://www.iafd.com/person.rme/id=1"
+        self.db.update_movie(mid, {"performers": [{"name": "Person One", "tags": ["Facial"], "scraper_source": "IAFD", "scraper_id": page}]})
+        with self._page(EMPIRE_PAGE), mock.patch("app.db._cache_performer_image", return_value=""):
+            self.db.update_movie(mid, self.script.fetch_movie(self.LINK))
+        movie = self.db.get_movie(mid)
+        self.assertEqual([(p["name"], p["tags"]) for p in movie["performers"]], [("Person One", ["Facial"]), ("Person Two", [])])
+        one = self.db.performer_record(movie["performers"][0]["id"])
+        self.assertEqual(list(one["pages"].values()), [page])  # still recognized on IAFD
+        self.db.update_movie(mid, {"performers": [{"name": "Person One", "tags": []}]})  # removed on purpose
+        self.assertEqual(self.db.get_movie(mid)["performers"][0]["tags"], [])
+
+    def test_a_wish_can_be_added_from_a_link(self) -> None:
+        wish = self.db.add_wish("Shift #13", 2010, "Any DVD", "Medium", "")
+        scraper = autoscrape.AutoScraper(self.db)
+        with self._page(EMPIRE_PAGE), mock.patch("app.db._cache_performer_image", return_value=""), mock.patch.object(scraper, "scrape_movie", return_value=("", False)):
+            status, _ = scraper.complete_wish(wish, scrapers.search_movies(self.db, self.LINK)[0])
+        self.assertEqual((status, self.db.get_movie(wish)["studio"]), ("matched", "Studio One"))
+
+    def test_it_is_never_searched_by_title(self) -> None:
+        row = next(s for s in self.db.list_scrapers() if s["name"] == "Adult Empire")
+        self.assertNotIn(row["id"], [s["id"] for s in identify.available_sources(self.db)])
+        self.assertEqual(self.db.update_scraper(row["id"], {"enabled": True, "scope": "both"})["scope"], "links")
+        with mock.patch.object(scrapers, "search_one", return_value=[]) as search:
+            scrapers.search_movies(self.db, "Shift #13")
+        self.assertNotIn("Adult Empire", [call.args[0]["name"] for call in search.call_args_list])
+
+
+class PacerTests(unittest.TestCase):
+    def test_threads_take_turns(self) -> None:
+        pace, stop, times = image_search.Pacer(0.05), threading.Event(), []
+
+        def work() -> None:
+            pace.wait(stop)
+            times.append(time.monotonic())
+
+        threads = [threading.Thread(target=work) for _ in range(5)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertGreaterEqual(max(times) - min(times), 0.18)
+
+
 class AutoScrapeCase(unittest.TestCase):
     """A server with fake sites."""
 
@@ -242,7 +375,7 @@ class AutoScrapeCase(unittest.TestCase):
             conn.execute("UPDATE scrapers SET enabled = 0 WHERE name != 'IAFD'")
         self.server = server_mod.AppServer(("127.0.0.1", 0), self.db, Path(tmp.name))
         self.scraper = self.server.scraper
-        for pace in (self.scraper._source_pace, self.scraper._image_pace, *self.scraper._search_pace.values()):
+        for pace in (self.scraper._source_pace, self.scraper._image_pace):
             pace.seconds = 0
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
@@ -422,13 +555,71 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertTrue(movie["poster_url"])
 
     def test_run_stops_when_no_source_answers(self) -> None:
-        for n in range(1, 9):
+        for n in range(1, 31):
             self._add(f"Shift #{n}", 2000)
         self.sites["iafd"] = None
         task = self._wait(self.scraper.start())
         self.assertEqual(task["status"], "error")
-        self.assertIn("5 failed", task["detail"])
-        self.assertEqual(len(self.db.movies_to_scrape("2000-01-01")), 8)
+        # Those in progress are finished
+        self.assertIn(task["done"], range(autoscrape.MAX_MOVIE_FAILURES, autoscrape.MAX_MOVIE_FAILURES + autoscrape.PARALLEL_MOVIES))
+        self.assertIn(f"{task['done']} failed", task["detail"])
+        self.assertEqual(len(self.db.movies_to_scrape("2000-01-01")), 30)
+
+    def test_five_movies_are_looked_up_at_once(self) -> None:
+        ids = [self._add(f"Shift #{n}", 2000) for n in range(1, 11)]
+        together = threading.Barrier(5)
+        lock = threading.Lock()
+        running, most = 0, 0
+
+        def work(_movie_id: int, _config: dict | None = None) -> tuple[str, bool]:
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+            together.wait(10)  # fails unless five of them get here
+            time.sleep(0.02)
+            with lock:
+                running -= 1
+            return "matched", False
+
+        with mock.patch.object(self.scraper, "scrape_movie", work), mock.patch.object(self.scraper, "identify_movie", work):
+            for job in ({"ids": [*ids, ids[0]], "config": {"sources": []}}, {}):  # Identify, and an automatic run
+                task = self._wait(self.scraper.start(**job))
+                self.assertEqual((task["status"], task["done"]), ("done", 10))
+                self.assertIn("10 matched", task["detail"])
+        self.assertEqual(most, 5)
+
+    def test_movies_saved_at_once_share_their_performers(self) -> None:
+        ids = [self._add(f"Shift #{n}", 2000 + n) for n in range(1, 6)]
+        self.sites["iafd"] = [{"title": f"Shift {n}", "year": 2000 + n, "scraper_id": f"http://iafd/{n}"} for n in range(1, 6)]
+        together = threading.Barrier(5)
+        names = [f"Person {n}" for n in range(12)]
+
+        def details(*args: object) -> tuple[dict, str]:
+            found, error = self._details(*args)
+            cast = [{"name": n, "scraper_source": "IAFD", "scraper_id": f"https://www.iafd.com/person.rme/id={n[7:]}"} for n in names]
+            together.wait(10)
+            return {**found, "performers": cast}, error
+
+        with mock.patch.object(autoscrape, "fetch_movie_preview", details):
+            task = self._wait(self.scraper.start(ids, identify.load_config(self.db)))
+        self.assertIn("5 matched", task["detail"])
+        self.assertEqual(sorted(p["name"] for p in self.db.performer_names()), sorted(names))
+        for mid in ids:
+            self.assertEqual([p["name"] for p in self.db.get_movie(mid)["performers"]], names)
+
+    def test_a_movie_removed_during_identify_is_passed_over(self) -> None:
+        mid = self._add("Shift #1", 2001)
+        self.sites["iafd"] = [{"title": "Shift 1", "year": 2001, "scraper_id": "http://iafd/1"}]
+
+        def details(*args: object) -> tuple[dict, str]:
+            with self.db.connect() as conn:
+                conn.execute("DELETE FROM movies WHERE id = ?", (mid,))
+            return self._details(*args)
+
+        with mock.patch.object(autoscrape, "fetch_movie_preview", details):
+            task = self._wait(self.scraper.start([mid], identify.load_config(self.db)))
+        self.assertNotIn("failed", task["detail"])
 
     def test_cancel(self) -> None:
         ids = [self._add(f"Shift #{n}", 2000) for n in range(1, 30)]
@@ -915,26 +1106,42 @@ class AutoScrapeTests(AutoScrapeCase):
         self.assertEqual((third["year"], third["studio"]), (2003, "Site Studio"))
         self.assertEqual(self.db.list_series()[0]["wanted"], [2, 3])
 
-    def test_chosen_movies_go_ahead_of_an_automatic_run(self) -> None:
-        for n in range(1, 6):
+    def _chosen_during_an_automatic_run(self, cancel: bool) -> tuple[list[int], dict, dict]:
+        """Returns (movies in the order they were started, the automatic task, the task of the chosen movie)."""
+        for n in range(1, 13):
             self._add(f"Shift #{n}", 2000)
         order: list[int] = []
-        entered, go = threading.Event(), threading.Event()
+        entered, go, chosen_entered, chosen_go = (threading.Event() for _ in range(4))
 
         def scrape(movie_id: int) -> tuple[str, bool]:
             order.append(movie_id)
-            entered.set()
+            if movie_id == 999:
+                chosen_entered.set()
+                chosen_go.wait(5)
+            elif len(order) >= autoscrape.PARALLEL_MOVIES:
+                entered.set()
             go.wait(5)
             return "matched", False
 
         with mock.patch.object(self.scraper, "scrape_movie", scrape):
             automatic = self.scraper.start()
             entered.wait(5)
-            chosen = self.scraper.start([999])
+            chosen = self.scraper.start([999, 999_999] if cancel else [999])
             go.set()
-            self.assertEqual(self._wait(chosen)["status"], "done")
-            self.assertEqual(self._wait(automatic)["done"], 5)
-        self.assertEqual(order.index(999), 1)
+            chosen_entered.wait(5)
+            if cancel:
+                self.assertTrue(self.scraper.cancel(chosen))
+            chosen_go.set()
+            return order, self._wait(automatic), self._wait(chosen)
+
+    def test_chosen_movies_go_ahead_of_an_automatic_run(self) -> None:
+        order, automatic, chosen = self._chosen_during_an_automatic_run(cancel=False)
+        self.assertEqual((automatic["status"], automatic["done"], chosen["status"]), ("done", 12, "done"))
+        self.assertEqual(order.index(999), autoscrape.PARALLEL_MOVIES)  # after those in progress
+
+    def test_cancelling_chosen_movies_does_not_stop_the_automatic_run(self) -> None:
+        _, automatic, _ = self._chosen_during_an_automatic_run(cancel=True)
+        self.assertEqual((automatic["status"], automatic["done"]), ("done", 12))
 
     # ---------- Order, performers, review ----------
     def test_titles_with_and_without_a_hash_are_in_order(self) -> None:

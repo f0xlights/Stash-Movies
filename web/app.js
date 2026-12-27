@@ -674,7 +674,7 @@ function renderMovieDetailView() {
                   <div class="field"><span>Tags</span><div id="movieTagPicker"></div></div>
                   <div class="field"><label for="moviePageLink">Get the data from a movie page</label>
                     <div class="row gap-sm">
-                      <input id="moviePageLink" class="input mono flex-1" style="min-width:0" placeholder="https://www.iafd.com/title.rme/..." />
+                      <input id="moviePageLink" class="input mono flex-1" style="min-width:0" placeholder="iafd.com/title.rme/... or adultempire.com/..." />
                       <button type="button" id="moviePageBtn" class="btn btn-secondary">Get Data</button>
                     </div>
                   </div>
@@ -1093,14 +1093,14 @@ function renderSettingsView() {
             <div class="list-item">
               <div class="stack gap-xs" style="min-width:0;flex:1">
                 <div class="row wrap gap-xs">
-                  <input type="checkbox" data-toggle-scraper="${s.id}" ${s.enabled ? "checked" : ""} />
+                  ${s.scope === "links" ? "" : `<input type="checkbox" data-toggle-scraper="${s.id}" ${s.enabled ? "checked" : ""} />`}
                   <strong>${esc(s.name)}</strong>
                   <span class="badge">${esc(s.type)}</span>
-                  <select class="select" data-scraper-scope="${s.id}" style="min-width:110px;padding:3px 6px;font-size:11.5px" title="Scraper scope">
+                  ${s.scope === "links" ? `<span class="muted small">Reads links to movie pages, through the proxy</span>` : `<select class="select" data-scraper-scope="${s.id}" style="min-width:110px;padding:3px 6px;font-size:11.5px" title="Scraper scope">
                     <option value="both" ${(s.scope || "both") === "both" ? "selected" : ""}>Movies + Performers</option>
                     <option value="movies" ${s.scope === "movies" ? "selected" : ""}>Movies only</option>
                     <option value="performers" ${s.scope === "performers" ? "selected" : ""}>Performers only</option>
-                  </select>
+                  </select>`}
                 </div>
                 <div class="mono muted small" style="word-break:break-all">${esc(s.source)}</div>
                 ${NEEDS_KEY.includes(s.type) ? `
@@ -1113,7 +1113,7 @@ function renderSettingsView() {
                   </details>` : ""}
               </div>
               <div class="row gap-xs">
-                <button type="button" class="btn btn-secondary" data-test-scraper="${s.id}">Test</button>
+                ${s.scope === "links" ? "" : `<button type="button" class="btn btn-secondary" data-test-scraper="${s.id}">Test</button>`}
                 ${!s.builtin ? `<button type="button" class="icon-btn" data-del-scraper="${s.id}" title="Remove">×</button>` : ""}
               </div>
             </div>`;
@@ -1559,7 +1559,7 @@ async function refreshOpenMovie() {
 
 function bindCancel(root) {
   root.querySelectorAll("[data-cancel-task]").forEach((b) => (b.onclick = async () => {
-    try { await api(`/api/tasks/${b.dataset.cancelTask}/cancel`, { method: "POST", body: "{}" }); toast("Stopping after the current movie"); } catch (e) { toast(e.message); }
+    try { await api(`/api/tasks/${b.dataset.cancelTask}/cancel`, { method: "POST", body: "{}" }); toast("Stopping after the current movies"); } catch (e) { toast(e.message); }
     refreshSummary();
   }));
 }
@@ -1882,7 +1882,7 @@ function bindEvents() {
   if (pageLink) {
     const getData = () => {
       if (isLink(pageLink.value)) openScrapeModal("movie", state.selectedMovie, pageLink.value.trim());
-      else toast("Paste the address of a movie page on iafd.com");
+      else toast("Paste the address of a movie page on iafd.com or adultempire.com");
     };
     document.getElementById("moviePageBtn").onclick = getData;
     pageLink.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); getData(); } };
@@ -2171,7 +2171,7 @@ function sortedResults(items) {
 
 const resultCardHtml = (r, i, selected) => `
       <button type="button" class="wl-card ${selected ? "selected" : ""}" data-pick-wl="${i}" aria-pressed="${selected}">
-        <div class="wl-thumb">${r.poster_url ? `<img src="${esc(r.poster_url)}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
+        <div class="wl-thumb">${r.poster_url ? `<img src="${esc(imgSrc(r.poster_url))}" alt="" />` : esc((r.title || "?").slice(0, 2).toUpperCase())}</div>
         <div style="min-width:0;flex:1">
           <div class="wl-title">${esc(r.title)}</div>
           <div class="muted small">${r.year || "—"} ${r.studio ? "· " + esc(r.studio) : ""}</div>
@@ -2356,7 +2356,7 @@ document.getElementById("addWishlistBtn").onclick = async () => {
   renderSelectedWl();
   document.getElementById("wlSearchInput").value = "";
   document.getElementById("wishlistModal").classList.remove("hidden");
-  const scrapers = ((await api("/api/scrapers").catch(() => ({}))).items || []).filter((x) => x.enabled && x.scope !== "performers");
+  const scrapers = ((await api("/api/scrapers").catch(() => ({}))).items || []).filter((x) => x.enabled && !["performers", "links"].includes(x.scope));
   document.getElementById("wlScraperSelect").innerHTML = `<option value="ALL">All Scrapers</option>` + scrapers.map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
   runWishlistSearch();
   setTimeout(() => document.getElementById("wlSearchInput").focus(), 40);
@@ -2484,7 +2484,7 @@ async function runScrapeSearch() {
     }
     box.innerHTML = ctx.candidates.map((c, i) => `
       <button type="button" class="wl-card" data-sm-pick="${i}">
-        <div class="wl-thumb">${(c.poster_url || c.image_url) ? `<img src="${esc(c.poster_url || c.image_url)}" alt="" />` : esc((c.title || c.name || "?").slice(0, 2).toUpperCase())}</div>
+        <div class="wl-thumb">${(c.poster_url || c.image_url) ? `<img src="${esc(imgSrc(c.poster_url || c.image_url))}" alt="" />` : esc((c.title || c.name || "?").slice(0, 2).toUpperCase())}</div>
         <div style="min-width:0;flex:1">
           <div style="font-weight:700;font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c.title || c.name)}</div>
           <div class="muted small">${esc(c.year || c.born || "—")} ${c.studio || c.country ? "· " + esc(c.studio || c.country) : ""}</div>
@@ -2561,7 +2561,7 @@ async function previewScrapeCandidate(idx) {
 
           <div class="row wrap gap-md" style="align-items:flex-start">
             <div class="wl-thumb" style="width:92px;height:138px">
-              <img id="smChosenCoverImg" src="${esc(res.poster_url || "")}" alt="" style="${res.poster_url ? "" : "display:none"}" />
+              <img id="smChosenCoverImg" src="${esc(imgSrc(res.poster_url))}" alt="" style="${res.poster_url ? "" : "display:none"}" />
               <span id="smNoCoverTxt" class="muted small" style="${res.poster_url ? "display:none" : ""}">No Cover</span>
             </div>
             ${cur.poster_url ? `
@@ -2723,8 +2723,8 @@ document.getElementById("applyScrapeBtn").onclick = async () => {
         if (k in ctx.preview) payload[k] = ctx.preview[k];
       });
       state.selectedMovie = await api(`/api/movies/${ctx.id}`, { method: "PATCH", body: JSON.stringify(payload) });
-      // If user picked a cover inline from online search, download & cache it locally in /config/posters
-      if (ctx.pickedInlineCover && checked.has("poster_url") && payload.poster_url && payload.poster_url.startsWith("http")) {
+      // Save a cover picked from the online search, or one the browser cannot open without the proxy, in /config/posters
+      if ((ctx.pickedInlineCover || PROXIED.test(payload.poster_url || "")) && checked.has("poster_url") && payload.poster_url && payload.poster_url.startsWith("http")) {
         try {
           state.selectedMovie = await api(`/api/movies/${ctx.id}/cover-from-url`, {
             method: "POST",

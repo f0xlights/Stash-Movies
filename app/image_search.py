@@ -243,17 +243,20 @@ def search_cover_images(query: str, order: Sequence[str] = COVER_ORDER, limit: i
 
 # ---------- Pacing for unattended searches ----------
 class Pacer:
-    """Keeps a minimum time between two unattended requests to the same site."""
+    """Keeps a minimum time between unattended requests, also when several movies are looked up at once."""
 
     def __init__(self, seconds: float) -> None:
         self.seconds = seconds
-        self._last = 0.0
+        self._next = 0.0
+        self._lock = threading.Lock()
 
     def wait(self, stop: threading.Event) -> None:
-        delay = self._last + self.seconds - time.monotonic()
-        if delay > 0:
-            stop.wait(delay)
-        self._last = time.monotonic()
+        with self._lock:  # everyone takes a turn of their own, and waits for it without holding up the others
+            now = time.monotonic()
+            turn = max(now, self._next)
+            self._next = turn + self.seconds
+        if turn > now:
+            stop.wait(turn - now)
 
 
 # ---------- Download ----------

@@ -80,8 +80,8 @@ def _linked_movie(db: Database, link: str) -> dict[str, Any]:
         movie = found[0] if found else fetch_scene_by_url_yaml(s["source"], link)
         if not movie or not movie.get("title"):
             raise ValueError(f"No movie found on this {s['name']} page")
-        return {**movie, "scraper_db_id": s["id"], "scraper_id": link}
-    raise ValueError("This link is not supported. Paste the address of a movie page on iafd.com")
+        return {**movie, "scraper_db_id": s["id"], "scraper_id": movie.get("scraper_id") or link}
+    raise ValueError("This link is not supported. Paste the address of a movie page on iafd.com or adultempire.com")
 
 
 def search_movies(db: Database, query: str, scraper_name: str = "ALL", year: int | None = None) -> list[dict[str, Any]]:
@@ -860,7 +860,9 @@ def _yaml_exec_only(
     cmd = spec.get("exec")
     if isinstance(cmd, list) and cmd:
         payload = json.dumps({"mode": mode, "query": query, "skip_performers": skip_performers or []})
-        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent), env=net.script_env())
+        proxied = next((page for page in movie_page_patterns(path_str) if net.is_proxy_only(f"https://{page}")), "")
+        env = net.script_env(f"https://{proxied}" if proxied else "")
+        proc = subprocess.run(cmd, input=payload, text=True, capture_output=True, timeout=60, cwd=str(p.parent), env=env)
         if proc.returncode == 0 and proc.stdout.strip():
             parsed = json.loads(proc.stdout)
             return parsed if isinstance(parsed, list) else [parsed]

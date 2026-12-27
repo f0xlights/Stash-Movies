@@ -541,7 +541,7 @@ class Database:
                     source TEXT NOT NULL,
                     api_key TEXT DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
-                    scope TEXT NOT NULL DEFAULT 'both',  -- both | movies | performers
+                    scope TEXT NOT NULL DEFAULT 'both',  -- both | movies | performers | links (reads pasted links, is never searched)
                     priority INTEGER NOT NULL DEFAULT 10,
                     detail TEXT DEFAULT '',
                     builtin INTEGER NOT NULL DEFAULT 0,
@@ -706,23 +706,28 @@ class Database:
                         now,
                     ),
                 )
-            # Ensure bundled IAFD scraper is registered for existing & new DBs
-            iafd_yml = Path(__file__).resolve().parent.parent / "scrapers" / "IAFD" / "IAFD.yml"
-            if iafd_yml.exists():
+            # Ensure bundled scrapers are registered for existing & new DBs
+            bundled = Path(__file__).resolve().parent.parent / "scrapers"
+            for name, file, scope, detail in (
+                ("IAFD", "IAFD/IAFD.yml", "both", "Bundled Stash-compatible IAFD scraper (movie details, cast, headshots, birthdays)"),
+                ("Adult Empire", "AdultEmpire/AdultEmpire.yml", "links", "Bundled scraper for links to movie pages (details, cast, covers, description, tags)"),
+            ):
+                if not (bundled / file).exists():
+                    continue
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO scrapers (name, type, source, api_key, enabled, scope, priority, detail, builtin, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        "IAFD",
+                        name,
                         "YAML",
-                        str(iafd_yml),
+                        str(bundled / file),
                         "",
                         1,
-                        "both",
+                        scope,
                         3,
-                        "Bundled Stash-compatible IAFD scraper (movie details, cast, headshots, birthdays)",
+                        detail,
                         1,
                         now,
                     ),
@@ -1360,8 +1365,8 @@ class Database:
             if urls_to_cache:
                 def _dl(u: str) -> tuple[str, str]:
                     return u, _cache_performer_image(self.performers_dir, u)
-                with ThreadPoolExecutor(max_workers=4) as ex:
-                    for u, fname in ex.map(_dl, urls_to_cache[:24]):
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for u, fname in ex.map(_dl, urls_to_cache[:80]):  # compilations have a large cast
                         if fname:
                             cached_images[u] = fname
 
@@ -1484,7 +1489,11 @@ class Database:
                 self._measure_cover(conn, movie_id, poster_path)
 
             if isinstance(data.get("performers"), list):
-                cast = frozenset(r["performer_id"] for r in conn.execute("SELECT performer_id FROM movie_performers WHERE movie_id = ?", (movie_id,)))
+                tags_before = {
+                    r["performer_id"]: r["tags_json"]
+                    for r in conn.execute("SELECT performer_id, tags_json FROM movie_performers WHERE movie_id = ?", (movie_id,))
+                }
+                cast = frozenset(tags_before)
                 conn.execute("DELETE FROM movie_performers WHERE movie_id = ?", (movie_id,))
                 for idx, p in enumerate(data["performers"]):
                     pname = (p.get("name") if isinstance(p, dict) else str(p)).strip()
@@ -1560,6 +1569,8 @@ class Database:
                             """,
                             (pname, pborn, pcountry, pheight, pgender, paliases, pimg, cached_pimg, json.dumps(init_purls), psrc, pid_ext, now, now),
                         ).lastrowid
+                    if isinstance(p, dict) and "tags" not in p:  # only IAFD has tags for each performer
+                        ptags_json = tags_before.get(perf_id) or "[]"
                     conn.execute(
                         """
                         INSERT OR REPLACE INTO movie_performers (movie_id, performer_id, role, billing_order, tags_json)
@@ -2749,7 +2760,9 @@ class Database:
             api_key = row["api_key"] if "api_key" not in data else str(data["api_key"]).strip()
             source = row["source"] if "source" not in data else str(data["source"]).strip()
             scope = row["scope"] if "scope" not in data else str(data["scope"]).strip().lower()
-            if scope not in ("both", "movies", "performers"):
+            if row["scope"] == "links":
+                scope = "links"
+            elif scope not in ("both", "movies", "performers"):
                 scope = "both"
             conn.execute(
                 "UPDATE scrapers SET enabled=?, api_key=?, source=?, scope=? WHERE id=?",

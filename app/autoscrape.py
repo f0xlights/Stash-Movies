@@ -11,7 +11,8 @@ import json
 import threading
 import time
 from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -40,7 +41,10 @@ from .transcode import prune_previews
 RETRY_AFTER = timedelta(days=30)
 MIN_COVER_WIDTH = 150
 SAME_TITLE_SCORE = 80  # the same title without a number, on a site that does not say the year
-MAX_FAILURES = 5  # movies in a row that no source answered for
+MAX_FAILURES = 5  # in a row, for work done one at a time
+PARALLEL_MOVIES = 5  # nearly all the time is spent waiting for the sites
+# Movies in a row that no source answered for. A short interruption fails all those in progress at once
+MAX_MOVIE_FAILURES = MAX_FAILURES + PARALLEL_MOVIES
 PAGE_GONE = "no longer exists"  # from the IAFD script
 FILL_FIELDS = ("studio", "director", "runtime", "rating", "summary")
 
@@ -113,9 +117,8 @@ class AutoScraper:
         self._current: int | None = None
         self._worker: threading.Thread | None = None
         self._stop = threading.Event()  # cancels the current job
-        self._source_pace = Pacer(1)  # metadata sites
-        self._search_pace = {source: Pacer(2) for source in COVER_SOURCES}  # each site on its own
-        self._image_pace = Pacer(1)
+        self._source_pace = Pacer(0.3)  # metadata sites
+        self._image_pace = Pacer(0.3)
 
     # ---------- Jobs ----------
     def start(
@@ -145,7 +148,7 @@ class AutoScraper:
         with self._cond:
             if task_id == self._current:
                 self._stop.set()
-                update_task(task_id, detail="Stopping after the current movie")
+                update_task(task_id, detail="Stopping after the current movies")
                 return True
             for job in list(self._jobs):
                 if job[0] == task_id:
@@ -187,6 +190,36 @@ class AutoScraper:
                 self._current = automatic_tid
                 self._stop.clear()
 
+    def _in_parallel(
+        self, items: Iterable[Any], work: Callable[[Any], Any], automatic_tid: int | None = None, enough: Callable[[], bool] = lambda: False
+    ) -> Iterator[Future[Any]]:
+        """Do the work for several movies at once, and give each result as soon as it is there.
+
+        After a cancel, or when enough() says so, no other movie is started and those in progress are finished.
+        In an automatic run, movies chosen by the user wait for those in progress and then go ahead of the rest.
+        """
+        waiting = deque(items)
+        running: set[Future[Any]] = set()
+
+        def _may_start() -> bool:
+            if automatic_tid is not None and not self._stop.is_set():
+                with self._cond:
+                    requested = any(job[1] is not None for job in self._jobs)
+                if requested:
+                    if running:
+                        return False  # a cancel of that job must not reach the movies of this one
+                    self._run_requested(automatic_tid)
+            return not self._stop.is_set() and not enough()
+
+        with ThreadPoolExecutor(max_workers=PARALLEL_MOVIES) as pool:
+            while True:
+                while waiting and len(running) < PARALLEL_MOVIES and _may_start():
+                    running.add(pool.submit(work, waiting.popleft()))
+                if not running:
+                    return
+                done, running = wait(running, return_when=FIRST_COMPLETED)
+                yield from done
+
     @staticmethod
     def _retry_before() -> str:
         return (datetime.now(timezone.utc) - RETRY_AFTER).isoformat(timespec="seconds")
@@ -197,6 +230,7 @@ class AutoScraper:
         automatic = ids is None
         if automatic:
             ids = self.db.movies_to_scrape(self._retry_before())
+        ids = list(dict.fromkeys(ids or []))  # never the same movie twice at once
         if ids and picks is None:  # new wishes change no other movie
             log("INFO", "auto-scrape", f"Database saved as {self.db.backup()}")
         update_task(tid, total=len(ids), detail="Starting")
@@ -207,22 +241,30 @@ class AutoScraper:
             f"{counts['matched']} matched, {counts['covers']} covers added, {counts['review']} to review, "
             f"{counts['missing']} not found" + (f", {counts['skipped']} organized and skipped" if counts["skipped"] else "") + (f", {counts['failed']} failed (see logs)" if counts["failed"] else "")
         )
-        down_in_a_row = 0
-        for i, movie_id in enumerate(ids):
-            if automatic:
-                self._run_requested(tid)
-            if self._stop.is_set():
-                return finish_task(tid, "cancelled", summary())
+
+        def _one(movie_id: int) -> tuple[str, bool]:
             try:
                 if picks is not None:
-                    status, cover = self.complete_wish(movie_id, picks.get(movie_id) or {})
-                elif config:
-                    status, cover = self.identify_movie(movie_id, config)
-                else:
-                    status, cover = self.scrape_movie(movie_id)
-                    if not automatic:
-                        self.improve_cover(movie_id)
-                down_in_a_row = 0
+                    return self.complete_wish(movie_id, picks.get(movie_id) or {})
+                if config:
+                    return self.identify_movie(movie_id, config)
+                result = self.scrape_movie(movie_id)
+                if not automatic:
+                    self.improve_cover(movie_id)
+                return result
+            except SourcesDown:
+                raise
+            except Exception as exc:
+                raise RuntimeError(f"Could not update movie #{movie_id}: {exc}") from exc
+
+        done = down_in_a_row = 0
+        down = lambda: down_in_a_row >= MAX_MOVIE_FAILURES
+        for job in self._in_parallel(ids, _one, tid if automatic else None, down):
+            done += 1
+            try:
+                status, cover = job.result()
+                if not down():
+                    down_in_a_row = 0
                 counts["covers"] += cover
                 if status in counts:
                     counts[status] += 1
@@ -230,12 +272,14 @@ class AutoScraper:
                 counts["failed"] += 1
                 down_in_a_row += 1
                 log("WARN", "auto-scrape", str(exc))
-                if down_in_a_row >= MAX_FAILURES:
-                    return finish_task(tid, "error", f"The sources are not answering, the next run will continue. {summary()}")
             except Exception as exc:
                 counts["failed"] += 1
-                log("ERROR", "auto-scrape", f"Could not update movie #{movie_id}: {exc}")
-            update_task(tid, done=i + 1, detail=summary())
+                log("ERROR", "auto-scrape", str(exc))
+            update_task(tid, done=done, detail=summary())
+        if down():
+            return finish_task(tid, "error", f"The sources are not answering, the next run will continue. {summary()}")
+        if self._stop.is_set() and done < len(ids):
+            return finish_task(tid, "cancelled", summary())
         if automatic:
             self._maintain(tid, summary())
             extra = self._improve_all(tid, summary()) if self.db.get_settings()["improve_covers"] else ""
@@ -437,6 +481,8 @@ class AutoScraper:
         cover_added = False
         if strategy != "ignore":
             movie = self.db.get_movie(movie_id)
+            if not movie:
+                return status, False  # a wish that was joined to its file in the meantime
             if not movie["poster_url"] or (details and strategy == "overwrite"):
                 now = status
                 if not details and movie["scraper_source"]:  # only its cover was still open
@@ -803,43 +849,49 @@ class AutoScraper:
             with self._cond:  # new movies are more important, the next run continues from here
                 return self._stop.is_set() or any(job[1] is None for job in self._jobs)
 
-        movies = self.db.movies_without_back()
-        for i, movie in enumerate(movies):
-            self._run_requested(tid)
-            if waiting():
-                break
-            update_task(tid, done=i, total=len(movies), detail=f"{summary}. Back covers: {backs} added")
+        def _back(movie: dict[str, Any]) -> bool:
+            saved = False
             if back_cover_url(movie["poster_url"]):
                 self._image_pace.wait(self._stop)
                 try:
-                    backs += save_back_cover(self.db, movie["id"], movie["poster_url"])
+                    saved = save_back_cover(self.db, movie["id"], movie["poster_url"])
                 except Exception as exc:
                     log("WARN", "cover", f"Could not look for the back cover of '{movie['title']}': {exc}")
-                    continue  # tried again on the next run
+                    return False  # tried again on the next run
             self.db.set_match(movie["id"], back_checked_url=movie["poster_url"])
+            return saved
+
+        movies = self.db.movies_without_back()
+        for i, job in enumerate(self._in_parallel(movies, _back, tid, waiting)):
+            backs += job.result()
+            update_task(tid, done=i + 1, total=len(movies), detail=f"{summary}. Back covers: {backs} added")
 
         order = self.cover_order()
         sources = [s for s in order if s in COVER_SOURCES]
         movies = [m for m in self.db.covers_to_improve() if self._sites_to_search(m, order)]
         movies.sort(key=lambda m: (m["poster_width"] >= SMALL_COVER_WIDTH, -self._rank(m["poster_url"], order)))
         failing = dict.fromkeys(sources, 0)
+
+        def _improve(movie: dict[str, Any]) -> tuple[tuple[bool, bool], list[str], set[str]]:
+            active = [s for s in self._sites_to_search(movie, order) if failing[s] < MAX_MOVIE_FAILURES]
+            failed: set[str] = set()
+            return self.improve_cover(movie["id"], failed, active), active, failed
+
+        enough = lambda: waiting() or all(count >= MAX_MOVIE_FAILURES for count in failing.values())
         started = time.monotonic()
-        for i, movie in enumerate(movies):
-            self._run_requested(tid)
-            if waiting() or all(count >= MAX_FAILURES for count in failing.values()):
-                break
-            active = [s for s in self._sites_to_search(movie, order) if failing[s] < MAX_FAILURES]
-            left = f", {_duration((time.monotonic() - started) / i * (len(movies) - i))} left" if i >= 5 else ""
+        update_task(tid, done=0, total=len(movies), detail=f"Looking for better and back covers. {summary}")
+        for i, job in enumerate(self._in_parallel(movies, _improve, tid, enough), 1):
+            res, active, failed = job.result()
+            better += res[0]
+            backs += res[1]
+            for s in active:
+                if failing[s] < MAX_MOVIE_FAILURES:  # given up for this run
+                    failing[s] = failing[s] + 1 if s in failed else 0
+            left = f", {_duration((time.monotonic() - started) / i * (len(movies) - i))} left" if 5 <= i < len(movies) else ""
             update_task(
                 tid, done=i, total=len(movies),
                 detail=f"Looking for better and back covers{left}. {better} better, {backs} backs so far. {summary}",
             )
-            failed: set[str] = set()
-            res = self.improve_cover(movie["id"], failed, active)
-            better += res[0]
-            backs += res[1]
-            for s in active:
-                failing[s] = failing[s] + 1 if s in failed else 0
         return f", {better} better covers, {backs} back covers" if better or backs else ""
 
     def _search_covers(self, source: str, movie: dict[str, Any]) -> list[dict[str, Any]]:
@@ -848,10 +900,8 @@ class AutoScraper:
             queries = [queries[0], queries[-1]]  # the first volume is often listed without its number
         else:
             queries = queries[:1]
-        pace = self._search_pace[source]
         found: list[dict[str, Any]] = []
         for query in queries:
-            pace.wait(self._stop)
             if self._stop.is_set():
                 break
             found += COVER_SOURCES[source](query)

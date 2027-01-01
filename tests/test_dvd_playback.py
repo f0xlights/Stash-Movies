@@ -298,6 +298,23 @@ class PlaybackTest(unittest.TestCase):
         path.write_bytes(b"x")
         self.assertTrue(transcode.probe_file(path)["error"])
 
+    def test_picture_shape_comes_from_the_index_of_the_disc(self):
+        # The video says 4:3, as on many 16:9 discs
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=720x480:r=30000/1001", "-t", "2", "-aspect", "4:3",
+                        "-target", "ntsc-dvd", str(folder / "a.vob")], check=True)
+        data = (folder / "a.vob").read_bytes()
+        for code, aspect, width in ((0b01001100, "16:9", 852), (0b01000000, "4:3", 640)):
+            ifo = bytearray(make_ifo([[(0, len(data) // SECTOR - 1, 2)]]))
+            ifo[0x200] = code
+            image = DvdImage(make_iso(folder / "a.iso", bytes(ifo), [data]))
+            out = subprocess.run(transcode._stream_command(transcode._CPU_ARGS, image), input=data, capture_output=True, check=True).stdout
+            (folder / "a.mp4").write_bytes(out)
+            self.assertEqual(transcode.probe_file(folder / "a.mp4")["video"]["aspect"], aspect)
+            (folder / "a.jpg").write_bytes(transcode._disc_frame(image, 0, 2, transcode._SQUARE_PIXELS))
+            self.assertAlmostEqual(transcode.probe_file(folder / "a.jpg")["video"]["width"], width, delta=2)
+
     def test_unusable_gpu_falls_back_to_cpu(self):
         with mock.patch.object(transcode, "gpu_args", return_value=transcode._vaapi_args("/dev/dri/none", False)):
             status, body = self.get(f"/api/stream/{self.ids['Good']}?start=15")

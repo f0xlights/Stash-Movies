@@ -94,9 +94,16 @@ def _find_gpu() -> tuple[list[str], list[str]] | None:
     return None
 
 
-def _stream_command(args: tuple[list[str], list[str]], bluray: bool = False) -> list[str]:
+def _shape_filter(image: DvdImage | BlurayImage | None) -> str:
+    """Use the picture shape in the index of a DVD, as players do: the video of many 16:9 discs says 4:3."""
+    aspect = image.video["aspect"] if isinstance(image, DvdImage) and image.video else ""
+    return f"setdar={aspect.replace(':', '/')}," if aspect else ""
+
+
+def _stream_command(args: tuple[list[str], list[str]], image: DvdImage | BlurayImage | None = None) -> list[str]:
     before, encoder = args
-    filters = "bwdif=mode=send_frame:deint=interlaced"
+    bluray = isinstance(image, BlurayImage)
+    filters = _shape_filter(image) + "bwdif=mode=send_frame:deint=interlaced"
     if bluray:  # the CPU alone may be too slow for full HD
         filters += f",scale=-2:'min({1080 if before else 720},ih)'"
     if before:
@@ -124,9 +131,10 @@ def client_gone(conn: socket.socket) -> bool:
 
 
 def _run_stream(
-    args: tuple[list[str], list[str]], source: Iterable[bytes], conn: socket.socket, errors: collections.deque, bluray: bool
+    args: tuple[list[str], list[str]], source: Iterable[bytes], conn: socket.socket, errors: collections.deque,
+    image: DvdImage | BlurayImage | None,
 ) -> Iterator[bytes]:
-    proc = subprocess.Popen(_stream_command(args, bluray), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = subprocess.Popen(_stream_command(args, image), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert proc.stdin and proc.stdout and proc.stderr
 
     def feed() -> None:
@@ -170,13 +178,15 @@ def _run_stream(
         proc.stdout.close()
 
 
-def stream_mp4(name: str, open_source: Callable[[], Iterable[bytes]], conn: socket.socket, bluray: bool = False) -> Iterator[bytes]:
+def stream_mp4(
+    name: str, open_source: Callable[[], Iterable[bytes]], conn: socket.socket, image: DvdImage | BlurayImage | None = None
+) -> Iterator[bytes]:
     """Yield a fragmented MP4. Falls back to the CPU when the iGPU produces nothing."""
     gpu = gpu_args()
     for args in ([gpu] if gpu else []) + [_CPU_ARGS]:
         errors: collections.deque[str] = collections.deque(maxlen=5)
         started = False
-        for chunk in _run_stream(args, open_source(), conn, errors, bluray):
+        for chunk in _run_stream(args, open_source(), conn, errors, image):
             started = True
             yield chunk
         if started or client_gone(conn):
@@ -208,7 +218,7 @@ def _disc_frame(image: DvdImage | BlurayImage, seconds: float, duration: float, 
         if len(data) >= (BLURAY_FRAME_BYTES if bluray else FRAME_BYTES):
             break
     # Not "nokey": on interlaced discs the second half of a key frame is a P picture, and its lines would stay green
-    return _jpeg(["-skip_frame", "bidir", "-f", "mpegts" if bluray else "mpeg", "-i", "pipe:0"], filters, data)
+    return _jpeg(["-skip_frame", "bidir", "-f", "mpegts" if bluray else "mpeg", "-i", "pipe:0"], _shape_filter(image) + filters, data)
 
 
 def _poster(path: Path, image: DvdImage | BlurayImage | None, duration: float) -> bytes:
@@ -242,7 +252,10 @@ def cached_preview(folder: Path, file_id: int, kind: str) -> Path | None:
 def preview_file(folder: Path, file_id: int, kind: str, path: Path, image: DvdImage | BlurayImage | None, duration: float) -> Path | None:
     """Cached "poster" or "sprite" JPEG of a media file, created on first use."""
     st = path.stat()
-    version = hashlib.sha1(f"{PREVIEW_VERSION}|{path}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+    key = f"{PREVIEW_VERSION}|{path}|{st.st_size}|{st.st_mtime_ns}"
+    if "16/9" in _shape_filter(image):  # saved before the index was used, some of these have the wrong shape
+        key += "|16:9"
+    version = hashlib.sha1(key.encode()).hexdigest()[:12]
     target = folder / f"{file_id}-{kind}-{version}.jpg"
     with _preview_locks[f"{file_id}-{kind}"]:
         if target.exists():

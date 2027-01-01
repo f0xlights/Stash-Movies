@@ -406,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         duration, _ = self._dvd_duration(mf, disc.image)
         log("INFO", "dvd-stream", f"Streaming {fp.name} from {int(start_sec)}s of {int(duration)}s")
         started = False
-        chunks = stream_mp4(fp.name, lambda: disc.read_from(start_sec, duration), self.connection, isinstance(disc.image, BlurayImage))
+        chunks = stream_mp4(fp.name, lambda: disc.read_from(start_sec, duration), self.connection, disc.image)
         try:
             for chunk in chunks:
                 if not started:

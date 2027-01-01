@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import APP_NAME, __version__, identify, labels, maintenance, net
+from . import APP_NAME, __version__, downloads, identify, labels, maintenance, net
 from .autoscrape import AutoScraper, cache_cover, run_scan, save_back_cover
 from .bluray import BlurayImage
 from .db import MISSING_KINDS, Database, DuplicateMovieError
@@ -81,7 +81,15 @@ def _public_scraper(row: dict[str, Any] | None) -> dict[str, Any] | None:
 def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
     proxy = settings["proxy"]
     shown = {k: v for k, v in proxy.items() if k != "password"}
-    return {**settings, "proxy": {**shown, "has_password": bool(proxy.get("password"))}}
+    return {
+        **settings,
+        "proxy": {**shown, "has_password": bool(proxy.get("password"))},
+        "downloads": downloads.public_settings(settings["downloads"]),
+    }
+
+
+def _public_download(row: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in row.items() if k != "client_id"}
 
 
 def _int(text: str, default: int = 0) -> int:
@@ -608,6 +616,9 @@ class Handler(BaseHTTPRequestHandler):
                 pages = max(1, -(-total // per_page))
                 page = min(max(1, _int(q("page"), 1)), pages)
                 movies = movies[(page - 1) * per_page : page * per_page]
+            if q("wishlist") == "1":
+                latest = {d["movie_id"]: _public_download(d) for d in reversed(self.server.db.list_downloads())}
+                movies = [{**m, "download": latest.get(m["id"])} for m in movies]
             return self._send_json({"items": movies, "total": total, "ids": ids, "missing_counts": missing_counts})
 
         m = re.fullmatch(r"/api/movies/(\d+)", path)
@@ -663,6 +674,21 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/settings":
             return self._send_json(_public_settings(self.server.db.get_settings()))
+
+        if path == "/api/releases":
+            movie = self.server.db.get_movie(_int(q("movie")))
+            if not movie or q("source") not in downloads.SOURCES:
+                return self._send_json({"error": "Not found"}, 404)
+            try:
+                items = downloads.search(self.server.db, movie, q("source"), q("q"), q("all") == "1")
+            except downloads.ServiceError as exc:
+                return self._send_json({"error": str(exc)}, 502)
+            return self._send_json({"items": items})
+
+        if path == "/api/downloads":
+            problems = downloads.refresh(self.server.db, 4)
+            items = self.server.db.list_downloads(_int(q("movie")) if q("movie") else None)
+            return self._send_json({"items": [_public_download(d) for d in items], "problems": list(problems.values())})
 
         if path == "/api/images/remote":
             return self._send_remote_image(q("url"))
@@ -840,6 +866,26 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             ok = self.server.scraper.cancel(int(m.group(1)))
             return self._send_json({"cancelled": ok}, 200 if ok else 404)
+
+        m = re.fullmatch(r"/api/downloads/test/(\w+)", path)
+        if m:
+            if m.group(1) not in downloads.NAMES:
+                return self._send_json({"error": "Not found"}, 404)
+            try:
+                return self._send_json({"ok": True, "detail": downloads.test_service(self.server.db, m.group(1))})
+            except downloads.ServiceError as exc:
+                return self._send_json({"ok": False, "detail": str(exc)})
+
+        if path == "/api/downloads":
+            movie = self.server.db.get_movie(_int(str(body.get("movie_id") or "")))
+            if not movie:
+                return self._send_json({"error": "This movie no longer exists"}, 404)
+            try:
+                row = downloads.grab(self.server.db, movie, str(body.get("release_id") or ""))
+            except downloads.ServiceError as exc:
+                log("ERROR", "downloads", f"'{movie['title']}': {exc}")
+                return self._send_json({"error": str(exc)}, 502)
+            return self._send_json(_public_download(row), 201)
 
         if path == "/api/proxy/test":
             return self._send_json({"items": test_sites()})
@@ -1174,6 +1220,11 @@ class Handler(BaseHTTPRequestHandler):
                 if net.proxy_enabled() and not before["proxy"]["enabled"]:
                     # The sites that needed it are now of use
                     db.set_setting("cover_sources", list(dict.fromkeys([*before["cover_sources"], *PROXY_ONLY])))
+            if isinstance(body.get("downloads"), dict):
+                try:
+                    db.set_setting("downloads", downloads.checked_settings(body["downloads"], db.get_settings()["downloads"]))
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
             if isinstance(body.get("cover_sources"), list):
                 db.set_setting("cover_sources", [c for c in COVER_ORDER if c in body["cover_sources"]])
             if isinstance(body.get("cover_order"), list):
@@ -1227,6 +1278,11 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             updated = self.server.db.remove_movie_performer(int(m.group(1)), int(m.group(2)))
             return self._send_json(updated, 200 if updated else 404)
+
+        m = re.fullmatch(r"/api/downloads/(\d+)", path)
+        if m:
+            ok = self.server.db.delete_download(int(m.group(1)))
+            return self._send_json({"deleted": ok}, 200 if ok else 404)
 
         m = re.fullmatch(r"/api/wishlist/(\d+)", path)
         if m:

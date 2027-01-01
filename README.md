@@ -25,7 +25,7 @@ A lightweight, **Stash-inspired full-movie organizer** built for large libraries
 | **Movies** | Clean poster grid or compact table view, format filters (`All`, `Blu-ray`, `DVD9`, `DVD5`, `MP4 Only`, `DVD + MP4`), a **Filters** panel (several tags at once, performer, studio, missing data, Organized, file type), `2 Discs` badges, sorting, also by clicking the table columns, and **Select** to identify, tag or mark several movies. |
 | **Movie Detail** *(full-page Stash-style)* | Source switcher next to the title (`Disc 1`, `Disc 2 · Extras`, `MP4`), built-in video/DVD player, full description, cast portrait cards (clickable to open performer pages) with their own tags, clickable tags, a `File Info` tab with length, picture format, audio and subtitle languages read from the disc, and an `Edit & Scrape` tab. **‹ ›** go through the list the movie was opened from. |
 | **Performers & Performer Detail** *(full-page Stash-style)* | Portrait grid with movie counts; dedicated performer page with portrait, bio, birthdate, country, height, aliases, movie grid, and per-performer scraping. |
-| **Wishlist** | Movies you do not own yet, organized like the others: search, pick one or more, and they are added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. |
+| **Wishlist** | Movies you do not own yet, organized like the others: search, pick one or more, and they are added with details, cast and cover, but no player. Each has a target (`DVD9`, `DVD5`, `Any DVD`), a priority and notes. When a scan or a scrape recognizes the file, the entry moves to **Movies**. A `DVD9` target stays listed until a DVD9 arrives. **Search Downloads** looks for the movie on torrent and NZB indexers. |
 | **Review** | Movies that need you: several possible matches or covers to pick from, movies not found on any site, and movies without a cover. |
 | **Discs with several movies** | **This disc has more movies…** on the movie page gives one file to several movies. Each has its own page, cast and collection, and links to the others. |
 | **Collections** | Numbered series with the covers of the volumes you own and the numbers of the missing ones, which can be added to the Wishlist together. |
@@ -119,6 +119,24 @@ After files are added and at startup, the app looks up movies without metadata, 
 - Adult Empire and AEBN are searched only through the proxy set in **Settings → Covers & Proxy** (HTTP or SOCKS5, user name and password optional). The proxy can also be used for all scraping. Adult Empire's `robots.txt` also asks automated clients not to use its search, so it can be turned off like the others. The password is stored in the database in `/config`, and is included in its backups.
 - A long run shows its progress at the top of the page and can be stopped. It continues from there the next time.
 - The database is saved to `/config/backups` before each scrape or Identify and before other large changes, such as **Clear Database**. The latest 5 copies are kept, and the last one of each day for two weeks. In **Settings → Backups** you can restore them, download them as a ZIP, or delete the old ones. They contain your API keys and passwords, but no images. **Download Full Backup** makes one ZIP that also has the covers, performer photos and installed scrapers. **Restore from File…** accepts both kinds of ZIP, also on a new installation, which then only needs the same `/media` folders.
+
+---
+
+## Downloads
+
+**Search Downloads**, on the page of a movie in the Wishlist, works like the interactive search of Radarr. Set up the services you use in **Settings → Downloads**, each with its address and API key:
+
+| Service | What it does |
+| --- | --- |
+| **Jackett** | Searches torrents in all its indexers |
+| **NZBHydra** | Searches NZB files in all its indexers |
+| **qBittorrent** | Downloads the torrents. Logs in with user name and password, or with an API key from version 5.2 |
+| **SABnzbd** | Downloads the NZB files. Use the API key, not the NZB key, which cannot read the progress |
+
+- The results are sorted by how well they fit the title, the year and the wanted format. What speaks against one is shown next to it, for example `Volume 12`, `Too small for a DVD9` or `No seeders`, but you can download it anyway. If nothing is found, change the text or search all categories.
+- **Download** sends the file to the client with the category you chose. The progress is shown on the movie page and in the Wishlist.
+- Finished downloads are not moved or renamed. Put the movie in your library folder, and it is added as usual. DVDs as a `VIDEO_TS` folder and packed `.rar` files are not recognized by the library.
+- The app talks to these services directly, without the proxy. The API keys and passwords are stored in the database in `/config` and are included in its backups.
 
 ---
 

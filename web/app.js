@@ -326,6 +326,7 @@ function movieCardHtml(m, { wishlist = false, selecting = false } = {}) {
         <div class="card-foot">
           ${wishlist || !m.files.length ? `<span class="${priorityClass(m.wanted_priority)}">${esc(m.wanted_priority)}</span>` : `<span class="mono">${st.total_size_gb.toFixed(2)} GB</span>`}
           <div class="card-badges">
+            ${downloadBadge(m.download)}
             ${formatBadge(m)}
             ${st.dvd_count > 1 ? `<span class="badge">${st.dvd_count} Discs</span>` : ""}
             ${discMoviesBadge(m.movies_on_disc)}
@@ -603,6 +604,7 @@ function renderMovieDetailView() {
           </button>`}
           ${m.files.length ? `<button id="shareDiscBtn" class="btn btn-secondary">This ${m.files[0].disc_type === "MP4" ? "file" : "disc"} has more movies…</button>` : ""}
           <button id="scrapeMovieBtn" class="btn btn-primary">Scrape with…</button>
+          ${m.wanted ? `<button id="searchReleasesBtn" class="btn btn-primary">Search Downloads</button>` : ""}
           ${m.wanted ? `<button id="removeWishBtn" class="btn btn-secondary">Remove from Wishlist</button>` : ""}
           ${!st.has_bd && !st.has_dvd9 && !m.wanted ? `<button id="movieToWishlistBtn" class="btn btn-secondary">${st.has_dvd5 ? "Seek DVD9 Upgrade" : "Add Full DVD to Wishlist"}</button>` : ""}
         </div>
@@ -613,6 +615,8 @@ function renderMovieDetailView() {
           ${m.files.length ? `
             <div id="playerMount"></div>
           ` : ""}
+
+          <div id="movieDownloads" class="panel stack gap-sm hidden"></div>
 
           <div class="panel" style="padding:0">
             <div class="subtabs">
@@ -1065,7 +1069,7 @@ function renderTasksView() {
     </div>`;
 }
 
-const SETTINGS_TABS = [["library", "Library"], ["scrapers", "Scrapers"], ["covers", "Covers &amp; Proxy"], ["maintenance", "Maintenance"], ["backups", "Backups"]];
+const SETTINGS_TABS = [["library", "Library"], ["scrapers", "Scrapers"], ["covers", "Covers &amp; Proxy"], ["downloads", "Downloads"], ["maintenance", "Maintenance"], ["backups", "Backups"]];
 const CLEAN_KINDS = [["covers", "Covers", "Front and back covers that were replaced, or whose movie is gone"], ["photos", "Performer photos", "Photos that were replaced, or whose performer is gone"], ["previews", "Video previews", "Player previews of files that are no longer in the library"]];
 const fileSize = (n) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(2)} GB` : n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
 
@@ -1308,6 +1312,7 @@ function renderSettingsView() {
         </div>
         <div id="proxyTestResult" class="stack gap-xs small"></div>
       </form>`,
+    downloads: downloadSettingsHtml,
     maintenance: () => {
       const { kinds, keep, results, busy } = state.clean;
       const unused = (results || []).reduce((n, r) => n + r.unused, 0);
@@ -1422,6 +1427,7 @@ function render() {
   mountPlayer(state.selectedMovie ? state.selectedMovie.files[state.selectedFileIdx] : null);
   bindEvents();
   bindLabels();
+  bindDownloads();
   syncAddress();
   syncSearch();
   if (state.shownTab !== state.tab) {

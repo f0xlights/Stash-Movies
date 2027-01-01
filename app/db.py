@@ -50,6 +50,7 @@ DEFAULT_SETTINGS = {
     "cover_order": list(COVER_ORDER),  # all of them, the preferred one first
     "improve_covers": True,
     "proxy": net.DEFAULT_PROXY,
+    "downloads": {},  # the services to search and download with, see downloads.py
 }
 MANUAL_BACK = "manual"  # in back_checked_url: the user chose the back cover, or removed it
 SMALL_COVER_WIDTH = 300  # narrower covers look blurred on the movie page
@@ -579,6 +580,24 @@ class Database:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                -- Releases sent to a download client for a wanted movie
+                CREATE TABLE IF NOT EXISTS downloads (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    movie_id INTEGER NOT NULL,
+                    release_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    protocol TEXT NOT NULL,          -- torrent | nzb
+                    indexer TEXT DEFAULT '',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    client_id TEXT NOT NULL,         -- in qBittorrent its possible hashes, separated by |
+                    status TEXT NOT NULL DEFAULT 'downloading',  -- downloading | completed | failed | removed
+                    progress INTEGER NOT NULL DEFAULT 0,
+                    detail TEXT DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (movie_id) REFERENCES movies(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS downloads_movie ON downloads (movie_id);
                 """
             )
             # Safe migrations for existing Unraid SQLite databases
@@ -1171,6 +1190,7 @@ class Database:
             )
         if not conn.execute("SELECT 1 FROM movie_performers WHERE movie_id = ?", (movie["id"],)).fetchone():
             conn.execute("UPDATE movie_performers SET movie_id = ? WHERE movie_id = ?", (movie["id"], wish["id"]))
+        conn.execute("UPDATE downloads SET movie_id = ? WHERE movie_id = ?", (movie["id"], wish["id"]))
         conn.execute("DELETE FROM movies WHERE id = ?", (wish["id"],))
         return True
 
@@ -2091,6 +2111,34 @@ class Database:
             )
             if cur.rowcount:
                 self._delete_movie_if_empty(conn, movie_id)
+            conn.commit()
+            return cur.rowcount > 0
+
+    # ---------- Downloads ----------
+    def list_downloads(self, movie_id: int | None = None) -> list[dict[str, Any]]:
+        """The releases sent to a download client, the latest first."""
+        where, args = ("WHERE movie_id = ?", (movie_id,)) if movie_id is not None else ("", ())
+        with self.connect() as conn:
+            return [dict(r) for r in conn.execute(f"SELECT * FROM downloads {where} ORDER BY id DESC", args)]
+
+    def add_download(self, movie_id: int, release: dict[str, Any], client_id: str) -> dict[str, Any]:
+        values = (movie_id, *(release[k] for k in ("id", "title", "protocol", "indexer", "size_bytes")), client_id, utc_now())
+        with _lock, self.connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO downloads (movie_id, release_id, title, protocol, indexer, size_bytes, client_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                values,
+            )
+            conn.commit()
+            return dict(conn.execute("SELECT * FROM downloads WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    def update_download(self, download_id: int, status: str, progress: int, detail: str) -> None:
+        with _lock, self.connect() as conn:
+            conn.execute("UPDATE downloads SET status=?, progress=?, detail=? WHERE id=?", (status, progress, detail, download_id))
+            conn.commit()
+
+    def delete_download(self, download_id: int) -> bool:
+        with _lock, self.connect() as conn:
+            cur = conn.execute("DELETE FROM downloads WHERE id = ?", (download_id,))
             conn.commit()
             return cur.rowcount > 0
 

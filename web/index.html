@@ -169,6 +169,27 @@
     </div>
   </div>
 
+  <!-- Search Downloads Modal -->
+  <div id="releasesModal" class="modal-backdrop hidden">
+    <div class="modal-card wishlist-card" role="dialog" aria-modal="true" aria-labelledby="releasesTitle">
+      <div class="modal-head">
+        <div>
+          <h3 id="releasesTitle">Search Downloads</h3>
+          <p id="releasesFor" class="muted small"></p>
+        </div>
+        <button id="closeReleases" class="icon-btn" aria-label="Close">×</button>
+      </div>
+      <form id="releasesForm" class="row gap-sm wrap">
+        <input id="releasesQuery" class="input flex-1" type="text" aria-label="Search text" placeholder="Title, as it may be written in the release" />
+        <label class="row gap-xs small" style="cursor:pointer" title="Otherwise only the adult categories of the indexers"><input id="releasesAll" type="checkbox" /> All categories</label>
+        <button type="submit" class="btn btn-secondary">Search</button>
+      </form>
+      <div id="releasesStatus" class="row wrap gap-md small" role="status"></div>
+      <div id="releasesFilters" class="row wrap gap-xs"></div>
+      <div id="releasesList" class="releases-list"></div>
+    </div>
+  </div>
+
   <!-- Folder Browser Modal (/media) -->
   <div id="folderBrowserModal" class="modal-backdrop hidden">
     <div class="modal-card modal-sm">
@@ -368,6 +389,7 @@
   <script src="/identify.js"></script>
   <script src="/labels.js"></script>
   <script src="/app.js"></script>
+  <script src="/downloads.js"></script>
   <script src="/sharedisc.js"></script>
 </body>
 </html>

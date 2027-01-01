@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app import transcode  # noqa: E402
+from app import server as server_mod, transcode  # noqa: E402
 from app.db import Database  # noqa: E402
 from app.disc import open_disc  # noqa: E402
 from app.dvd import SECTOR, DvdError, DvdImage  # noqa: E402
@@ -306,15 +306,21 @@ class PlaybackTest(unittest.TestCase):
 
     def test_unreadable_disc_returns_an_error(self):
         self.assertEqual(self.get(f"/api/stream/{self.ids['Brok']}")[0], 422)
-        self.assertEqual(self.get(f"/api/files/{self.ids['Brok']}/poster.jpg")[0], 404)
+        self.assertEqual(self.get(f"/api/files/{self.ids['Brok']}/poster.jpg?create=1")[0], 404)
 
     def test_previews_are_cached_and_pruned(self):
         for kind in ("poster", "sprite"):
-            status, body = self.get(f"/api/files/{self.ids['Good']}/{kind}.jpg")
+            address = f"/api/files/{self.ids['Good']}/{kind}.jpg"
+            # Opening the page of a movie must not start its hard disk, before and after the preview exists
+            with mock.patch.object(server_mod.Handler, "_movie_file", side_effect=AssertionError("file read")):
+                self.assertEqual(self.get(address)[0], 404)
+            status, body = self.get(f"{address}?create=1")
             self.assertEqual((status, body[:2]), (200, b"\xff\xd8"))
+            with mock.patch.object(server_mod.Handler, "_movie_file", side_effect=AssertionError("file read")):
+                self.assertEqual(self.get(address), (200, body))
         self.assertEqual(len(list(self.db.previews_dir.iterdir())), 2)
         with mock.patch.object(transcode, "_jpeg", side_effect=AssertionError("not cached")):
-            self.assertEqual(self.get(f"/api/files/{self.ids['Good']}/sprite.jpg")[0], 200)
+            self.assertEqual(self.get(f"/api/files/{self.ids['Good']}/sprite.jpg?create=1")[0], 200)
         with mock.patch.dict("os.environ", PREVIEWS="off"):
             self.assertEqual(self.get(f"/api/files/{self.ids['Good']}/poster.jpg")[0], 404)
         transcode.prune_previews(self.db.previews_dir, set())

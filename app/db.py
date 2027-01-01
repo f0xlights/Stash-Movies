@@ -44,7 +44,8 @@ TAG_SYNONYMS = {
 }
 DEFAULT_SETTINGS = {
     "auto_scrape": True,
-    "scan_interval_hours": 24,
+    "scan_interval_hours": 0,  # a scan reads every folder, which starts all hard disks
+    "watch_library": True,  # add new files as they arrive
     "cover_sources": list(COVER_ORDER),  # the ones switched on
     "cover_order": list(COVER_ORDER),  # all of them, the preferred one first
     "improve_covers": True,
@@ -1309,7 +1310,7 @@ class Database:
 
     def list_media_file_paths(self) -> list[dict[str, Any]]:
         with self.connect() as conn:
-            return [dict(r) for r in conn.execute("SELECT id, movie_id, path FROM media_files").fetchall()]
+            return [dict(r) for r in conn.execute("SELECT id, movie_id, path, size_bytes, disc_type, COALESCE(detected_by, '') AS detected_by FROM media_files").fetchall()]
 
     def remove_media_files(self, file_ids: list[int], added_paths: set[str]) -> int:
         """Remove deleted files, and movies left without any file.

@@ -44,6 +44,7 @@ from .scrapers import (
 from .transcode import (
     SPRITE_COLS,
     SPRITE_ROWS,
+    cached_preview,
     gpu_args,
     preview_file,
     previews_enabled,
@@ -766,6 +767,9 @@ class Handler(BaseHTTPRequestHandler):
 
         m = re.fullmatch(r"/api/files/(\d+)/(playback|info|poster\.jpg|sprite\.jpg)", path)
         if m:
+            if m.group(2).endswith(".jpg") and q("create") != "1":  # only the player has them created
+                saved = cached_preview(self.server.db.previews_dir, int(m.group(1)), m.group(2).removesuffix(".jpg")) if previews_enabled() else None
+                return self._serve_file(saved, content_type="image/jpeg") if saved else self._send_json({"error": "No preview yet"}, 404)
             found = self._movie_file(int(m.group(1)))
             if not found:
                 return None
@@ -1149,6 +1153,8 @@ class Handler(BaseHTTPRequestHandler):
             db = self.server.db
             if "auto_scrape" in body:
                 db.set_setting("auto_scrape", bool(body["auto_scrape"]))
+            if "watch_library" in body:
+                db.set_setting("watch_library", bool(body["watch_library"]))
             if "scan_interval_hours" in body:
                 db.set_setting("scan_interval_hours", max(0, min(168, int(body["scan_interval_hours"] or 0))))
             if "improve_covers" in body:

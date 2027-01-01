@@ -1,6 +1,6 @@
 # <img src="web/logo.svg" width="32" alt=""> Stash-Movies
 
-A lightweight, **Stash-inspired full-movie organizer** built for large libraries of `.mp4` files and full DVD disc images (`.iso`, `.img`, `.bin`, `.mds`). Preview images are small, created only for the discs you open, and can be turned off.
+A lightweight, **Stash-inspired full-movie organizer** built for large libraries of `.mp4` files and full DVD disc images (`.iso`, `.img`, `.bin`, `.mds`). Preview images are small, created only for the films you play, and can be turned off.
 
 [![Build and Publish Docker Image](https://github.com/f0xlights/Stash-Movies/actions/workflows/docker-publish.yml/badge.svg)](https://github.com/f0xlights/Stash-Movies/actions/workflows/docker-publish.yml)
 
@@ -103,7 +103,11 @@ Add the device only if `/dev/dri` exists on the server, otherwise the container 
 
 ## Automation
 
-After each scan and at startup, the app looks up movies without metadata, then covers and performer details. **Settings → Library** has the switch for automatic scraping and the schedule for scans, **Settings → Covers & Proxy** the cover sites.
+New files are added about half a minute after they are complete, without a scan. Linux reports them to the app, so no hard disk is started. Use **Scan** for what cannot be seen this way: files added while the container was stopped, a second disc put in the folder of a movie you already have, and files written directly to a disk (`/mnt/disk1`) instead of the share (`/mnt/user`). A scan reads every folder, which starts all hard disks, but opens only files that are new or have another size. It runs on a schedule only if you choose one in **Settings → Library**.
+
+Opening a movie does not read its file either. The still frame and the thumbnails are created the first time it plays, and kept in `/config/previews`. **File Info** reads the file when you open that tab.
+
+After files are added and at startup, the app looks up movies without metadata, then covers and performer details. **Settings → Library** has the switch for automatic scraping and the schedule for scans, **Settings → Covers & Proxy** the cover sites.
 
 - Only empty fields are filled in. Titles and years from your files are kept, except for the `#` before a volume number, which is written as on the site. Movies marked **Organized** are skipped.
 - Volumes that no site has recognized yet are written like the rest of their series: `Title #2` becomes `Title 2` when the recognized volumes have no `#`, and the other way round. Missing volumes added to the Wishlist follow the same rule, then take the title of the site. File names are not changed.
@@ -169,7 +173,7 @@ Then register them in **Settings → Scrapers → Add a scraper by address or fi
 | `/media` | `/media` | Root media path mounted read-only (only selected subfolders are scanned) |
 | `PORT` | `9998` | Web UI & API port |
 | `HWACCEL` | `auto` | `auto` uses the iGPU when `/dev/dri` is available and working; `off` always uses the CPU |
-| `PREVIEWS` | `auto` | `auto` creates a still frame and seek-bar thumbnails on first use in `/config/previews`; `off` disables them |
+| `PREVIEWS` | `auto` | `auto` creates a still frame and seek-bar thumbnails the first time a film plays, in `/config/previews`; `off` disables them |
 
 ---
 

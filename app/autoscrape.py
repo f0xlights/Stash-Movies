@@ -34,7 +34,7 @@ from .image_search import (
 )
 from .logger import finish_task, log, start_task, update_task
 from .matching import ACCEPT_SCORE, confident, parse_title, rank, search_queries, without_hash
-from .scanner import scan_library
+from .scanner import scan_files, scan_library
 from .scrapers import fetch_movie_preview, fetch_performer_preview, find_movie, iafd_scraper, search_movies, search_performers
 from .transcode import prune_previews
 
@@ -72,6 +72,19 @@ def run_scan(db: Database) -> dict[str, Any]:
         )
         finish_task(tid, "done", "; ".join([detail, *res["errors"]]))
         return res
+
+
+def run_update(db: Database, paths: list[str], added_before: set[str]) -> dict[str, Any]:
+    """Update the library for files that changed, without a scan."""
+    with _scan_lock:
+        res = scan_files(db, paths, added_before)
+        if res["files_removed"]:
+            prune_previews(db.previews_dir, {r["id"] for r in db.list_media_file_paths()})
+    for path in res["added_paths"]:
+        log("INFO", "library", f"Added {path}")
+    if res["files_added"] or res["files_removed"]:
+        finish_task(start_task("Update Library"), "done", f"+{res['files_added']} added, {res['files_removed']} removed")
+    return res
 
 
 def cache_cover(db: Database, movie: dict[str, Any]) -> bool:

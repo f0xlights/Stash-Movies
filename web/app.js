@@ -542,7 +542,7 @@ function bindMovieNav() {
     try {
       const movie = await api(`/api/movies/${b.dataset.goMovie}`);
       Object.assign(state, { selectedMovie: movie, selectedFileIdx: 0 });
-      if (state.detailTab === "files" && !movie.files.length) state.detailTab = "details";
+      if (state.detailTab === "files") state.detailTab = "details"; // File Info reads the file, which starts its hard disk
       history.replaceState(history.state, "", pageAddress()); // Back returns to the list, not to the previous movie
       render();
     } catch (e) { toast(e.message); }
@@ -1160,12 +1160,14 @@ function renderSettingsView() {
           <h2 style="margin:0;font-size:16px">Automatic Scan and Scrape</h2>
           <p class="muted small" style="margin:2px 0 0">Scraping finds metadata, covers and performer details. Only empty fields are filled in, and movies marked Organized are skipped. Uncertain matches go to Review.</p>
         </div>
-        <label class="row gap-sm small">Scan the library
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="watchLibraryChk" ${auto.watch_library ? "checked" : ""} /> Add new files as they arrive, without a scan</label>
+        <label class="row gap-sm small">Scan the whole library
           <select id="scanIntervalSelect" class="select">
             ${[[0, "only when I click Scan"], [6, "every 6 hours"], [12, "every 12 hours"], [24, "every day"], [168, "every week"]].map(([h, lbl]) => `<option value="${h}" ${Number(auto.scan_interval_hours) === h ? "selected" : ""}>${lbl}</option>`).join("")}
           </select>
         </label>
-        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="autoScrapeChk" ${auto.auto_scrape ? "checked" : ""} /> Scrape automatically after each scan and at startup</label>
+        <p class="muted small" style="margin:0">A scan reads every folder, so it starts all hard disks that are in standby.</p>
+        <label class="row gap-sm small" style="cursor:pointer"><input type="checkbox" id="autoScrapeChk" ${auto.auto_scrape ? "checked" : ""} /> Scrape automatically when files are added and at startup</label>
       </div>`,
     scrapers: () => `
       <div class="panel stack gap-md">
@@ -1578,6 +1580,7 @@ function bindAutomation() {
   const post = (url, body = {}) => api(url, { method: "POST", body: JSON.stringify(body) });
   const save = async (body) => { state.settings = await api("/api/settings", { method: "PATCH", body: JSON.stringify(body) }); toast("Saved"); };
 
+  on("watchLibraryChk", (el) => save({ watch_library: el.checked }));
   on("autoScrapeChk", (el) => save({ auto_scrape: el.checked }));
   on("scanIntervalSelect", (el) => save({ scan_interval_hours: Number(el.value) }));
   each("[data-cover-source]", () => save({ cover_sources: [...document.querySelectorAll("[data-cover-source]")].filter((c) => c.checked).map((c) => c.dataset.coverSource) }));

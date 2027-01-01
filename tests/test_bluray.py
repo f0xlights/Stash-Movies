@@ -242,7 +242,7 @@ class BlurayPlaybackTest(unittest.TestCase):
 
     def test_previews(self) -> None:
         for kind in ("poster", "sprite"):
-            status, body = self.get(f"/api/files/{self.file_id}/{kind}.jpg")
+            status, body = self.get(f"/api/files/{self.file_id}/{kind}.jpg?create=1")
             self.assertEqual((status, body[:2]), (200, b"\xff\xd8"))
 
     def test_stream_from_a_position(self) -> None:

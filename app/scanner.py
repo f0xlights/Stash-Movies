@@ -205,21 +205,60 @@ def _find_deleted_files(db: Database, root: str, seen: set[str], errors: list[st
     return deleted
 
 
+def _allowed_exts(folder: dict[str, Any]) -> set[str]:
+    return {"DVD Images": DVD_EXTS, "MP4": {".mp4"}}.get(folder["label"], SUPPORTED_EXTS)
+
+
+def library_folder(folders: list[dict[str, Any]], path: str) -> dict[str, Any] | None:
+    """The enabled library folder that a path belongs to."""
+    found = [f for f in folders if f["enabled"] and path.startswith(os.path.join(f["path"], ""))]
+    return max(found, key=lambda f: len(f["path"]), default=None)
+
+
+def _new_summary() -> dict[str, Any]:
+    return {"folders_scanned": 0, "files_found": 0, "files_added": 0, "files_updated": 0, "files_removed": 0, "errors": []}
+
+
+def _index_file(db: Database, fpath: Path, siblings: Collection[str], known: dict[str, dict[str, Any]], summary: dict[str, Any], added: set[str]) -> None:
+    summary["files_found"] += 1
+    paired, total_bytes = find_paired_file(fpath)
+    before = known.get(str(fpath))
+    if before and total_bytes and before["size_bytes"] == total_bytes and not before["detected_by"].startswith("Raw Disc Image"):
+        disc_type, detected_by = before["disc_type"], before["detected_by"]  # opening it would start its disk
+    else:
+        disc_type, detected_by = classify_disc(fpath, total_bytes)
+    title, year, disc_label = parse_filename(fpath, siblings)
+    if not _repair_merged_part(db, fpath, title, year):
+        return
+
+    file_info = {
+        "path": str(fpath),
+        "ext": fpath.suffix.lower().lstrip(".").upper(),
+        "size_bytes": total_bytes,
+        "disc_type": disc_type,
+        "disc_label": disc_label,
+        "paired_file": str(paired) if paired else "",
+        "codec": {"MP4": "H.264/MP4", "BD": ""}.get(disc_type, "MPEG-2"),
+        "resolution": {"MP4": "", "BD": "Blu-ray"}.get(disc_type, "DVD"),
+        "audio": "",
+        "detected_by": detected_by,
+    }
+    _movie_id, created = db.upsert_movie_with_file(title, year, file_info)
+    if created:
+        summary["files_added"] += 1
+        added.add(str(fpath))
+    else:
+        summary["files_updated"] += 1
+
+
 def scan_library(db: Database) -> dict[str, Any]:
     """Scan ONLY enabled folders registered in library_folders (never scans all of /media)."""
     # Clean up any previously indexed .mds descriptor files (they are link files, not discs)
     db.remove_mds_files()
 
     folders = [f for f in db.list_folders() if f["enabled"]]
-    summary = {
-        "folders_scanned": 0,
-        "files_found": 0,
-        "files_added": 0,
-        "files_updated": 0,
-        "files_removed": 0,
-        "errors": [],
-    }
-
+    summary = _new_summary()
+    known = {r["path"]: r for r in db.list_media_file_paths()}
     seen: set[str] = set()
     added: set[str] = set()
     scanned_roots: list[str] = []
@@ -235,12 +274,7 @@ def scan_library(db: Database) -> dict[str, Any]:
 
         summary["folders_scanned"] += 1
         folder_files = 0
-        allowed_exts = SUPPORTED_EXTS
-        if folder["label"] == "DVD Images":
-            allowed_exts = DVD_EXTS
-        elif folder["label"] == "MP4":
-            allowed_exts = {".mp4"}
-
+        allowed_exts = _allowed_exts(folder)
         scanned_roots.append(str(root))
         for dirpath, dirnames, filenames in os.walk(root, onerror=_on_walk_error):
             if not folder["recursive"]:
@@ -248,37 +282,11 @@ def scan_library(db: Database) -> dict[str, Any]:
             siblings = {Path(name).stem.lower() for name in filenames}
             for fname in sorted(filenames):
                 fpath = Path(dirpath) / fname
-                ext = fpath.suffix.lower()
-                if ext not in allowed_exts:
+                if fpath.suffix.lower() not in allowed_exts:
                     continue
-
                 folder_files += 1
-                summary["files_found"] += 1
-                paired, total_bytes = find_paired_file(fpath)
-                disc_type, detected_by = classify_disc(fpath, total_bytes)
-                title, year, disc_label = parse_filename(fpath, siblings)
                 seen.add(str(fpath))
-                if not _repair_merged_part(db, fpath, title, year):
-                    continue
-
-                file_info = {
-                    "path": str(fpath),
-                    "ext": ext.lstrip(".").upper(),
-                    "size_bytes": total_bytes,
-                    "disc_type": disc_type,
-                    "disc_label": disc_label,
-                    "paired_file": str(paired) if paired else "",
-                    "codec": {"MP4": "H.264/MP4", "BD": ""}.get(disc_type, "MPEG-2"),
-                    "resolution": {"MP4": "", "BD": "Blu-ray"}.get(disc_type, "DVD"),
-                    "audio": "",
-                    "detected_by": detected_by,
-                }
-                _movie_id, created = db.upsert_movie_with_file(title, year, file_info)
-                if created:
-                    summary["files_added"] += 1
-                    added.add(str(fpath))
-                else:
-                    summary["files_updated"] += 1
+                _index_file(db, fpath, siblings, known, summary, added)
 
         db.update_folder(folder["id"], file_count=folder_files)
 
@@ -288,3 +296,29 @@ def scan_library(db: Database) -> dict[str, Any]:
         summary["files_removed"] += db.remove_media_files(deleted, added)
 
     return summary
+
+
+def scan_files(db: Database, paths: list[str], added_before: Collection[str] = ()) -> dict[str, Any]:
+    """Index or remove only these files and folders, which are known to have changed. Nothing else is looked up on the disks.
+
+    added_before are files added a moment ago: a file that is gone now may have been moved there.
+    """
+    folders = db.list_folders()
+    summary = _new_summary()
+    rows = db.list_media_file_paths()
+    known = {r["path"]: r for r in rows}
+    added: set[str] = set()
+    gone: list[str] = []
+    for path in sorted(paths):
+        folder = library_folder(folders, path)
+        if not folder:
+            continue
+        if _is_gone(path):
+            gone.append(path)
+        elif os.path.isfile(path) and Path(path).suffix.lower() in _allowed_exts(folder):
+            parent = os.path.dirname(path)
+            siblings = {Path(p).stem.lower() for p in [*known, *paths] if os.path.dirname(p) == parent}
+            _index_file(db, Path(path), siblings, known, summary, added)
+    ids = [r["id"] for r in rows if any(r["path"] == p or r["path"].startswith(os.path.join(p, "")) for p in gone)]
+    summary["files_removed"] = db.remove_media_files(ids, {*added, *added_before})
+    return {**summary, "added_paths": sorted(added)}

@@ -26,8 +26,18 @@ function closeVideo(video) {
   video.load(); // closes the connection, which stops FFmpeg on the server
 }
 
+// The still frame and the thumbnails are created once the film plays, as its hard disk is running then
+const createPreview = (file, kind) => new Promise((done) => {
+  const img = new Image();
+  img.onload = () => done(img);
+  img.onerror = () => done(null);
+  img.src = `/api/files/${file.id}/${kind}.jpg?create=1`;
+});
+
 function createMp4Player(file) {
-  const el = playerShell(`<video controls preload="metadata" poster="/api/files/${file.id}/poster.jpg" src="/api/stream/${file.id}"></video>`);
+  // Nothing is read from the file before it plays
+  const el = playerShell(`<video controls preload="none" poster="/api/files/${file.id}/poster.jpg" src="/api/stream/${file.id}"></video>`);
+  el.querySelector("video").addEventListener("playing", () => createPreview(file, "poster"), { once: true });
   return { key: file.id, el, stop: () => closeVideo(el.querySelector("video")) };
 }
 
@@ -225,13 +235,12 @@ function startDvd(instance, file, info) {
 
   if (info.previews) {
     // Requested once the film plays, so that creating thumbnails never delays the start
-    video.addEventListener("playing", () => {
-      const sprite = new Image();
-      sprite.onload = () => {
-        thumbImg.style.backgroundImage = `url(${sprite.src})`;
-        thumbImg.classList.remove("hidden");
-      };
-      sprite.src = `/api/files/${file.id}/sprite.jpg`;
+    video.addEventListener("playing", async () => {
+      await createPreview(file, "poster");
+      const sprite = await createPreview(file, "sprite");
+      if (!sprite) return;
+      thumbImg.style.backgroundImage = `url(${sprite.src})`;
+      thumbImg.classList.remove("hidden");
     }, { once: true });
   }
 

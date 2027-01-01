@@ -234,6 +234,11 @@ def _sprite(image: DvdImage | BlurayImage, duration: float) -> bytes:
     return _jpeg(["-f", "image2pipe", "-c:v", "mjpeg", "-i", "pipe:0"], f"tile={SPRITE_COLS}x{SPRITE_ROWS}", b"".join(tiles))
 
 
+def cached_preview(folder: Path, file_id: int, kind: str) -> Path | None:
+    """The saved preview, found without looking at the media file: that would start its hard disk."""
+    return next(folder.glob(f"{file_id}-{kind}-*.jpg"), None)
+
+
 def preview_file(folder: Path, file_id: int, kind: str, path: Path, image: DvdImage | BlurayImage | None, duration: float) -> Path | None:
     """Cached "poster" or "sprite" JPEG of a media file, created on first use."""
     st = path.stat()

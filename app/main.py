@@ -10,6 +10,7 @@ from .autoscrape import start_scheduler
 from .db import Database
 from .logger import persist_to
 from .server import AppServer
+from .watcher import start_watcher
 
 
 def main() -> None:
@@ -23,6 +24,7 @@ def main() -> None:
     server = AppServer((host, port), db=db, media_dir=media_dir)
     print(f"{APP_NAME} {__version__} listening on http://{host}:{port} (config={config_dir}, media={media_dir})", flush=True)
     start_scheduler(db, server.scraper)
+    start_watcher(db, server.scraper)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

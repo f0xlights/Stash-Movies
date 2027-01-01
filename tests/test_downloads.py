@@ -73,6 +73,9 @@ class ReleaseNameTests(unittest.TestCase):
                 result = self.judge(title, **kwargs)
                 self.assertEqual(result["notes"], notes)
                 self.assertEqual(result["suitable"], not notes)
+        two_discs = self.judge("[Studio] Example Movie 13 DVD9 (2009)", size=15.8, wanted="Any DVD")
+        self.assertEqual((two_discs["suitable"], two_discs["notes"], two_discs["info"]), (True, [], "Several discs"))
+        self.assertEqual(self.judge("Example Movie 13 (2009)", size=15.8)["notes"], ["Larger than one DVD"])
         self.assertTrue(self.judge("Lonely.Title.DVD9", movie="Lonely Title")["suitable"])
         self.assertGreater(self.judge("Example Movie 13 DVD9")["rank"], self.judge("Example Movie 12 DVD9")["rank"])
 

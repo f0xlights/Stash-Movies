@@ -42,6 +42,7 @@ MAX_FILE_BYTES = 64 * 1024 * 1024  # of a .torrent or .nzb file
 KEPT_RELEASES = 3000
 REFRESH_SECONDS = 30
 MISSING_AFTER = timedelta(minutes=2)  # a client may need a moment to list a new download
+MAX_DISCS = 4  # of one movie, with its extras. Anything larger is a collection
 USABLE_SCORE = 80  # the same title, in a release without a year
 
 
@@ -215,23 +216,26 @@ def judge(release: dict[str, Any], movie: dict[str, Any]) -> dict[str, Any]:
             notes.append("Another title")
     title_level = 2 if score >= USABLE_SCORE else 1 if score >= 60 else 0
 
-    kind, problem = release["format"], ""
+    kind, problem, info = release["format"], "", ""
+    several_discs = size > DVD9_MAX_BYTES * 1.15
     if kind == "Rip":
         problem = "Not a full DVD"
     elif kind != "BD":
-        if size > DVD9_MAX_BYTES * 1.15:
+        if several_discs and (not kind or size > DVD9_MAX_BYTES * 1.15 * MAX_DISCS):
             problem = "Larger than one DVD"
         elif target == "DVD9" and (kind == "DVD5" or 0 < size <= DVD5_MAX_BYTES):
             problem = "Too small for a DVD9" if kind != "DVD5" else "DVD5, not DVD9"
         elif not kind and 0 < size < 2_000_000_000:
             problem = "Small for a full DVD"
+        elif several_discs:
+            info = "Several discs"
     if problem:
         notes.append(problem)
     dead = release["protocol"] == "torrent" and release["seeders"] == 0
     if dead:
         notes.append("No seeders")
     rank = title_level * 10 + (0 if problem else 4) + (2 if kind and not problem else 0) - (3 if dead else 0)
-    return {"notes": notes, "rank": rank, "suitable": title_level == 2 and not problem and not dead}
+    return {"notes": notes, "info": info, "rank": rank, "suitable": title_level == 2 and not problem and not dead}
 
 
 # ---------- Search ----------

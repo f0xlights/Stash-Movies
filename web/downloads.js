@@ -201,6 +201,7 @@ function renderReleases() {
               <div class="release-name">${r.page ? `<a href="${esc(r.page)}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>` : esc(r.title)}</div>
               <div class="row wrap gap-xs">
                 ${r.format ? `<span class="${badgeClass(r.format)}">${esc(r.format)}</span>` : ""}
+                ${r.info ? `<span class="badge" title="Larger than one DVD, so probably with a second disc">${esc(r.info)}</span>` : ""}
                 ${r.notes.map((n) => `<span class="badge badge-high">${esc(n)}</span>`).join("")}
                 ${r.grabbed === "failed" ? `<span class="badge badge-high">Failed before</span>` : ""}
               </div>
